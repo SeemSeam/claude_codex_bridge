@@ -61,11 +61,14 @@ def render_queue(payload: Mapping[str, object]) -> tuple[str, ...]:
     )
     wait = agent.get('delivery_wait')
     if isinstance(wait, Mapping):
-        lines.append(f'delivery_wait: job={wait.get("job_id")} reason={wait.get("reason")} '
-                     f'elapsed_seconds={wait.get("elapsed_seconds")} '
-                     f'wait_seconds={wait.get("wait_seconds")} clear_attempted={wait.get("clear_attempted")}')
-        lines.append('delivery_wait_notice: 180s applies only to observed nonempty idle input; '
-                     'unknown/busy does not authorize clearing or sending')
+        summary = f'delivery_wait: job={wait.get("job_id")} reason={wait.get("reason")}'
+        if 'wait_seconds' in wait:
+            summary += (f' elapsed_seconds={wait.get("elapsed_seconds")} '
+                        f'wait_seconds={wait.get("wait_seconds")} clear_attempted={wait.get("clear_attempted")}')
+        lines.append(summary)
+        if 'wait_seconds' in wait:
+            lines.append('delivery_wait_notice: 180s applies only to observed nonempty idle input; '
+                         'unknown/busy does not authorize clearing or sending')
     if agent.get('summary_error') is not None:
         lines.append(f'summary_error: {agent.get("summary_error")}')
     if agent.get('summary_status') == 'missing':

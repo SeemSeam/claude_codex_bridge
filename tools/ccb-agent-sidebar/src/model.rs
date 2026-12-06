@@ -160,9 +160,16 @@ pub struct AgentView {
     #[serde(default)]
     pub queue_depth: u64,
     #[serde(default)]
+    pub delivery_wait: Option<DeliveryWaitView>,
+    #[serde(default)]
     pub reload_drain: Option<ReloadDrainView>,
     #[serde(default)]
     pub dispatch_blocked_by_reload_drain: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+pub struct DeliveryWaitView {
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]

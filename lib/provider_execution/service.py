@@ -82,6 +82,23 @@ class ExecutionService(ExecutionServiceStateMixin):
                 'elapsed_seconds': max(0.0, guard.clock() - guard.since) if guard.since is not None else None,
                 'clear_attempted': guard.clear_attempted}
 
+    def delivery_wait_snapshot(self, agent_name: str, *, active_job_id: str | None,
+                               queued_job_id: str | None) -> dict:
+        """Report cached delivery evidence for the job that owns the next send."""
+        if active_job_id is None:
+            return self.draft_wait_snapshot(agent_name, queued_job_id) if queued_job_id else {}
+        with self._active_transition_lock:
+            submission = self._active.get(active_job_id)
+            if submission is None or submission.agent_name != agent_name:
+                return {}
+            state = submission.runtime_state
+            if state.get('draft_guard_pending') and state.get('prompt_sent') is False:
+                return {'job_id': active_job_id, 'reason': state.get('draft_guard_reason') or 'pending'}
+            if (state.get('prompt_sent') is True and state.get('delivery_state') == 'pending_anchor'
+                    and not state.get('draft_guard_send_unknown')):
+                return {'job_id': active_job_id, 'reason': 'waiting_for_provider_confirmation'}
+        return {}
+
     def start(self, job: JobRecord, *, runtime_context: ProviderRuntimeContext | None = None) -> ProviderSubmission | None:
         start_token = object()
         with self._active_transition_lock:

@@ -1555,6 +1555,16 @@ pub(crate) fn agent_row_spans(agent: &AgentView, theme: SidebarTheme) -> Vec<Spa
             format!(" {label}"),
             Style::default().fg(theme.warning),
         ));
+    } else if let Some(wait) = &agent.delivery_wait {
+        let label = match wait.reason.as_str() {
+            "waiting_for_draft" | "clear_unconfirmed" | "clear_failed" => "draft",
+            "waiting_for_provider_confirmation" => "ack",
+            _ => "input",
+        };
+        spans.push(Span::styled(
+            format!(" [{label}]"),
+            Style::default().fg(theme.warning),
+        ));
     }
     spans
 }
@@ -4045,7 +4055,10 @@ mod tests {
             Some("job_7deaebaf8043"),
         );
         let text = spans_text(&agent_row_spans(&agent, SidebarTheme::default_dark()));
-        assert!(text.contains("·3"), "should include queue depth, got: {text}");
+        assert!(
+            text.contains("·3"),
+            "should include queue depth, got: {text}"
+        );
         assert!(
             text.contains("#8043"),
             "should include active jobid short, got: {text}"
@@ -4054,6 +4067,22 @@ mod tests {
             text.contains("[claude]"),
             "should still include provider tag, got: {text}"
         );
+    }
+
+    #[test]
+    fn agent_row_distinguishes_delivery_wait_reasons() {
+        let mut agent = agent_fixture("agent1", "codex", "pending", "◐", "yellow", 1, None);
+        for (reason, label) in [
+            ("composer_layout_unknown", "[input]"),
+            ("waiting_for_draft", "[draft]"),
+            ("waiting_for_provider_confirmation", "[ack]"),
+        ] {
+            agent.delivery_wait = Some(crate::model::DeliveryWaitView {
+                reason: reason.into(),
+            });
+            let text = spans_text(&agent_row_spans(&agent, SidebarTheme::default_dark()));
+            assert!(text.contains(label), "missing {label} in {text}");
+        }
     }
 
     #[test]

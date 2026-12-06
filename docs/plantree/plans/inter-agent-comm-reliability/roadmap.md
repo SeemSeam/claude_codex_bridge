@@ -2,7 +2,18 @@
 
 Date: 2026-06-14
 
-Last updated: 2026-10-22
+Last updated: 2026-12-06
+
+## Codex 0.174.0 composer compatibility
+
+2026-12-06: The local fix recognizes the bordered empty composer and the
+observed wrapped status line. Queue details and the sidebar expose why
+delivery is waiting. [Installed Linux verification](evidence/codex-bordered-composer-20261206.md)
+covers narrow panes with the sidebar, queued asks, draft preservation,
+cross-agent reply delivery, cancellation, and restart.
+Native App Server transport remains a separate slice. Its acceptance requires
+thread and turn ownership, prompt deduplication after reconnect, and
+coordination with manual input in the visible TUI.
 
 ## OMP Python ask identity — Local repair verified
 

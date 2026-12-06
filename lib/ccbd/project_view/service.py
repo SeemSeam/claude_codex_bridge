@@ -959,6 +959,11 @@ def _agent_view(
     }
     if provider_runtime is not None:
         record['provider_runtime'] = provider_runtime
+    delivery_wait = getattr(deps.dispatcher, 'delivery_wait_for_agent', None)
+    if job is not None and callable(delivery_wait):
+        wait = delivery_wait(agent_name)
+        if wait.get('job_id') == job.job_id:
+            record['delivery_wait'] = wait
     projection = build_herdr_runtime_surface_projection(runtime)
     if projection is not None:
         record['herdr_surface_projection'] = projection
