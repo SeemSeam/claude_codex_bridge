@@ -6,7 +6,7 @@
 **Codex, Claude, Gemini 등 CLI Agent를 보이고 제어 가능하며 직접 이어받을 수 있는 워크플로로 조율**
 
 <p>
-  <img src="https://img.shields.io/badge/version-8.7.25-orange.svg" alt="version">
+  <img src="https://img.shields.io/badge/version-8.7.26-orange.svg" alt="version">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL-lightgrey.svg" alt="platform">
   <img src="https://img.shields.io/badge/providers-16%20CLI%20families-0B7285.svg" alt="providers">
 </p>
@@ -184,7 +184,7 @@ ccb update mobile
 
 CCB 8.6.6은 Flutter CCB Mobile 소스를 [`mobile/`](../mobile/)에 포함하며 Android APK를 GitHub Releases로 배포합니다.
 
-- [CCB Mobile v8.7.25 APK 다운로드](https://github.com/SeemSeam/claude_codex_bridge/releases/download/v8.7.25/ccb-mobile-v8.7.25.apk)
+- [CCB Mobile v8.7.26 APK 다운로드](https://github.com/SeemSeam/claude_codex_bridge/releases/download/v8.7.26/ccb-mobile-v8.7.26.apk)
 - 앱 소스: [`mobile/app`](../mobile/app)
 - 서버 gateway 소스: [`lib/mobile_gateway`](../lib/mobile_gateway)
 
@@ -243,7 +243,6 @@ CCB는 전문 agent를 패키징하기 위한 host-neutral 명세인 [Agent Role
 ## 연락처
 
 - Email: `bfly123@126.com`
-- [Telegram group & contact / TG 群与联系](https://t.me/+BKn03v8I_ehmYzRk)
 - WeChat: `seemseam-com`
 
 <p align="center">
@@ -261,6 +260,13 @@ sidebar 아이디어와 영감을 준 [tmux-agent-sidebar](https://github.com/hi
 <a id="release-notes"></a>
 
 ## 릴리스 노트
+
+<details>
+<summary><b>v8.7.26</b></summary>
+
+[English / 中文](../docs/releases/v8.7.26.md)
+
+</details>
 
 <details>
 <summary><b>v8.7.25</b></summary>

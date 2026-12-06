@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v8.7.26 (2026-12-06)
+
+- Restore Codex CLI 0.174.0 delivery in bordered and narrow panes, expose delivery wait reasons, preserve model ID case (#407), and remove Telegram invitation links. [English / 中文](docs/releases/v8.7.26.md)
+- 修复 Codex CLI 0.174.0 边框及窄窗格下的投递问题，显示投递等待原因，保留模型 ID 大小写（#407），并移除 Telegram 邀请链接。 [English / 中文](docs/releases/v8.7.26.md)
+
 ## v8.7.25 (2026-11-23)
 
 - Recognize the Codex footer with the agent navigation hint so automatic messages can reach an empty composer again (#405). See the [bilingual release notes](docs/releases/v8.7.25.md).
