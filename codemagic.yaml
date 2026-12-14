@@ -1,0 +1,49 @@
+# CCB iOS 16 compile check. Start manually on the dedicated validation branch.
+workflows:
+  ccb-ios16-unsigned:
+    name: CCB iOS 16 (unsigned compilation)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      flutter: '3.44.2'
+      xcode: '26.3'
+    scripts:
+      - name: Verify build branch and toolchain
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          test "$CM_BRANCH" = ccb-ios16/codemagic-20261214
+          test "$(xcodebuild -version | sed -n '1p')" = 'Xcode 26.3'
+          xcodebuild -version
+          flutter --version
+          pod --version
+      - name: Resolve locked dependencies and test mobile behavior
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR/mobile/app"
+          flutter pub get --enforce-lockfile
+          flutter test --no-pub \
+            test/gateway_pairing_test.dart \
+            test/gateway_pairing_scanner_screen_test.dart \
+            test/gateway_mobile_ccb_repository_test.dart \
+            test/gateway_terminal_transport_test.dart \
+            test/project_home_lifecycle_coordinator_test.dart \
+            test/project_home_onboarding_widget_test.dart \
+            test/project_home_connection_details_panel_host_test.dart \
+            test/project_home_task_completion_widget_test.dart \
+            test/app_theme_widget_test.dart
+      - name: Compile and verify the unsigned iPhone app
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR/mobile/app"
+          flutter build ios --release --no-codesign --no-pub
+          app=build/ios/iphoneos/Runner.app
+          minimum=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app/Info.plist")
+          platform=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleSupportedPlatforms:0' "$app/Info.plist")
+          echo "MinimumOSVersion=$minimum; platform=$platform"
+          test "$minimum" = '16.0'
+          test "$platform" = 'iPhoneOS'
+          xcrun lipo -verify_arch arm64 "$app/Runner"
+          xcrun lipo -archs "$app/Runner"
