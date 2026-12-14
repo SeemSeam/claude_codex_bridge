@@ -1,0 +1,49 @@
+# Manually build and retain an unsigned CCB preview. GitHub is not used for compilation.
+workflows:
+  ccb-ios16-package:
+    name: CCB iOS 16 unsigned IPA packaging
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      flutter: '3.44.2'
+      xcode: '26.3'
+    scripts:
+      - name: Compile original CCB device app without signing
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          test "$CM_BRANCH" = ccb-ios16/codemagic-package-20261214
+          test "$(xcodebuild -version | sed -n '1p')" = 'Xcode 26.3'
+          cd "$CM_BUILD_DIR/mobile/app"
+          flutter pub get --enforce-lockfile
+          flutter build ios --release --no-codesign --no-pub
+      - name: Validate and retain the unsigned IPA and checksum
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR/mobile/app"
+          app=build/ios/iphoneos/Runner.app
+          plist="$app/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$plist")" = '16.0'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleSupportedPlatforms:0' "$plist")" = 'iPhoneOS'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = '8.7.26'
+          archs=$(xcrun lipo "$app/Runner" -archs)
+          [[ " $archs " == *" arm64 "* ]]
+          echo "Validated unsigned Runner.app: iOS 16.0; architectures $archs"
+          forbidden=$(find "$app" \( -name embedded.mobileprovision -o -iname '*.mobileprovision' -o -iname '*.p12' -o -name GoogleService-Info.plist \) -print)
+          test -z "$forbidden"
+          work=$(mktemp -d)
+          out="$CM_BUILD_DIR/ccb-preview"
+          name=ccb-mobile-8.7.26-ios16-arm64-unsigned.ipa
+          mkdir -p "$work/Payload" "$out"
+          ditto "$app" "$work/Payload/Runner.app"
+          ditto -c -k --keepParent "$work/Payload" "$out/$name"
+          unzip -tq "$out/$name"
+          unzip -p "$out/$name" Payload/Runner.app/Info.plist > "$work/Info.plist"
+          cmp "$plist" "$work/Info.plist"
+          cd "$out"
+          shasum -a 256 "$name" > "$name.sha256"
+          cat "$name.sha256"
+    artifacts:
+      - ccb-preview/ccb-mobile-8.7.26-ios16-arm64-unsigned.ipa
+      - ccb-preview/ccb-mobile-8.7.26-ios16-arm64-unsigned.ipa.sha256
