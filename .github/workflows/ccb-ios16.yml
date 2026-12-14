@@ -78,8 +78,9 @@ jobs:
             echo "::error::Expected an iPhoneOS device build with minimum iOS 16.0."
             exit 1
           fi
-          xcrun lipo -verify_arch arm64 "$app/Runner"
-          xcrun lipo -archs "$app/Runner"
+          architectures=$(xcrun lipo "$app/Runner" -archs)
+          echo "Architectures: $architectures"
+          [[ " $architectures " == *" arm64 "* ]]
 
       - name: Zip Runner.app without changing bundle permissions
         if: inputs.upload_unsigned

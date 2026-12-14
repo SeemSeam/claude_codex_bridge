@@ -45,5 +45,6 @@ workflows:
           echo "MinimumOSVersion=$minimum; platform=$platform"
           test "$minimum" = '16.0'
           test "$platform" = 'iPhoneOS'
-          xcrun lipo -verify_arch arm64 "$app/Runner"
-          xcrun lipo -archs "$app/Runner"
+          architectures=$(xcrun lipo "$app/Runner" -archs)
+          echo "Architectures: $architectures"
+          [[ " $architectures " == *" arm64 "* ]]

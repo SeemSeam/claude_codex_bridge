@@ -49,7 +49,9 @@ app="$1"
 test -f "$app/embedded.mobileprovision"
 codesign --verify --deep --strict "$app"
 test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app/Info.plist")" = 16.0
-xcrun lipo -verify_arch arm64 "$app/Runner"
+architectures=$(xcrun lipo "$app/Runner" -archs)
+echo "Architectures: $architectures"
+[[ " $architectures " == *" arm64 "* ]]
 ```
 
 ## iOS 16 真机必测
