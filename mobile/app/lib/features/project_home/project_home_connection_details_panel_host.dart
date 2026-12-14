@@ -128,8 +128,10 @@ class _ProjectHomeConnectionDetailsPanelHostState
           onCheckRoute: _checkRoute,
           onLifecycleAction: widget.onLifecycleAction,
         ),
-        const SizedBox(height: 12),
-        const ProjectHomeUpdatePanel(),
+        if (defaultTargetPlatform == TargetPlatform.android) ...[
+          const SizedBox(height: 12),
+          const ProjectHomeUpdatePanel(),
+        ],
       ],
     );
   }

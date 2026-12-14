@@ -101,6 +101,7 @@ void main() {
     'notification stream stops in background and resumes once in foreground',
     (tester) async {
       final streamClient = _LifecycleTaskCompletionStreamClient();
+      final backgroundConnection = _RecordingBackgroundConnectionPlatform();
       final profileStore = await _profileStoreWith([
         _pairedHost(scopes: const {'view', 'focus', 'notify'}),
       ]);
@@ -111,6 +112,10 @@ void main() {
             repository: FakeMobileCcbRepository.demo(),
             profileStore: profileStore,
             autoActivateStoredProfile: true,
+            // Even a stale opt-in must not launch an Android service on iOS.
+            backgroundConnectionEnabled:
+                defaultTargetPlatform == TargetPlatform.iOS,
+            backgroundConnectionPlatform: backgroundConnection,
             gatewayRepositoryFactory: (_) => RecordingGatewayRepository(),
             gatewayTerminalTransportFactory:
                 (_) => RecordingTerminalTransport(),
@@ -146,7 +151,15 @@ void main() {
 
       expect(streamClient.subscribeCalls, 2);
       expect(streamClient.hasListener, isTrue);
+      expect(backgroundConnection.startCalls, 0);
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        expect(backgroundConnection.readStatusCalls, 0);
+      }
     },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }),
   );
 
   testWidgets(
@@ -850,6 +863,7 @@ class _RecordingBackgroundConnectionPlatform
     implements BackgroundConnectionPlatform {
   var startCalls = 0;
   var stopCalls = 0;
+  var readStatusCalls = 0;
   var running = false;
 
   @override
@@ -867,6 +881,7 @@ class _RecordingBackgroundConnectionPlatform
 
   @override
   Future<BackgroundConnectionSystemStatus> readSystemStatus() async {
+    readStatusCalls += 1;
     return const BackgroundConnectionSystemStatus(
       backgroundRestricted: false,
       batteryOptimizationExempt: true,

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
 import '../../app/app_theme.dart';
@@ -58,7 +59,10 @@ class ProjectHomeOnboardingScaffold extends StatelessWidget {
       _OnboardingStep(
         icon: Icons.qr_code_scanner,
         title: strings.scanQrTitle,
-        body: strings.scanQrBody,
+        body:
+            defaultTargetPlatform == TargetPlatform.iOS
+                ? '${strings.scanQrBody}\n${strings.iosLanPairingHint}'
+                : strings.scanQrBody,
       ),
     ];
     return Scaffold(
@@ -145,16 +149,19 @@ class ProjectHomeOnboardingScaffold extends StatelessWidget {
               ],
               const SizedBox(height: 16),
               const TerminalShortcutSettingsSection(),
-              const SizedBox(height: 16),
-              _BackgroundConnectionSection(
-                enabled: backgroundConnectionEnabled,
-                onChanged: onBackgroundConnectionEnabledChanged,
-                systemStatus: backgroundConnectionSystemStatus,
-                systemStatusLoading: backgroundConnectionSystemStatusLoading,
-                onOpenSystemSettings: onOpenBackgroundConnectionSystemSettings,
-              ),
-              const SizedBox(height: 16),
-              const ProjectHomeUpdatePanel(),
+              if (defaultTargetPlatform == TargetPlatform.android) ...[
+                const SizedBox(height: 16),
+                _BackgroundConnectionSection(
+                  enabled: backgroundConnectionEnabled,
+                  onChanged: onBackgroundConnectionEnabledChanged,
+                  systemStatus: backgroundConnectionSystemStatus,
+                  systemStatusLoading: backgroundConnectionSystemStatusLoading,
+                  onOpenSystemSettings:
+                      onOpenBackgroundConnectionSystemSettings,
+                ),
+                const SizedBox(height: 16),
+                const ProjectHomeUpdatePanel(),
+              ],
             ],
           ),
         ),

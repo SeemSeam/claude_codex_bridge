@@ -10,6 +10,8 @@ CCB and provider CLIs run on the server; the mobile app is a controller for
 project discovery, agent switching, terminal access, Markdown reading,
 notifications, local/Tailnet gateway access, and file transfer.
 
+[iOS 16 build and device testing / iOS 16 编译与真机验收](ios16-build.md)
+
 ## v8.7.19: readable complete content / 可读完整内容
 
 “Complete content” replaces the raw JSON original viewer with a full-screen Markdown reader. Assistant prose is shown first; reasoning, tool calls and tool results are independently folded. Server content schema v2 sends semantic fragments with stable block identities, continuation markers and immutable versions, never the original serialized item envelope. Pages carry at most 32 KiB of source text within the existing 192 KiB response budget; the phone retains only the current page and refetches previous pages by fenced cursor. Split Markdown code fences receive display-only context without modifying source text. Update gateway and app together; schema v1 JSON slices are deliberately not rendered as fallback.
