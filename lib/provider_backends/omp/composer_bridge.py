@@ -20,6 +20,17 @@ Signed ancestry_page/history_page cursors bind an immutable anchor to the owner,
 runtime, session and branch generation; appends preserve them, tree/session
 changes invalidate them. Pages carry bounded raw records or base64 JSON byte
 chunks for oversized records, including non-message metadata without omission.
+
+Residency v1 is the cooperative native sleep protocol of an opt-in exclusive
+worker: ``residency_probe``/``residency_exit``/``residency_cancel`` exist only
+when CCB_OMP_WORKER_NONCE is set and the request repeats it. A probe reports
+the inspect binding plus session_path, activity_epoch and ingress_ready, the
+fresh-worker claim gate that neither implies nor is implied by ``idle``; idle
+needs affirmative native evidence on every gate. An exit must repeat the exact
+probed snapshot, is serialized with delivery admission, flushes the session and
+reobserves the owner after every yield before refusing further CCB mutations
+and leaving through the documented ctx.shutdown() once its reply is written. A
+cancel aborts only the running turn of the exact request anchor.
 """
 
 IMPORTS = '''import { createServer, createConnection } from "node:net";
@@ -29,7 +40,7 @@ import { open as replyOpen } from "node:fs/promises";
 import { openSync as replyOpenSync, closeSync as replyCloseSync, fstatSync as replyFstatSync,
   readFileSync as replyReadSync, writeSync as replyWriteSync, fsyncSync as replyFsyncSync,
   constants as replyFsConstants } from "node:fs";
-import { dirname as replyDirname } from "node:path";
+import { dirname as replyDirname, resolve as residencyResolve } from "node:path";
 '''
 
 BRIDGE = r'''
@@ -113,9 +124,11 @@ BRIDGE = r'''
   pi.on("agent_start", async (_event: any, ctx: any) => {
     editorContext = ctx; statusSession = String(ctx.sessionManager?.getSessionId?.() || "");
     statusStartedAt = new Date().toISOString(); statusStartedTick = performance.now(); statusStep = null;
+    idleGcCancel();
   });
   pi.on("agent_end", async (_event: any, ctx: any) => {
     editorContext = ctx; statusStartedAt = null; statusStartedTick = null; statusStep = null;
+    idleGcArm();
   });
   pi.on("tool_execution_start", async (event: any, ctx: any) => {
     editorContext = ctx;
@@ -311,6 +324,8 @@ BRIDGE = r'''
     }
     if (request.runtime_instance_id !== runtimeInstanceId || request.session_id !== sessionId)
       return unknown("reply_binding_changed");
+    if (residencyExiting && request.operation !== "reply_status")
+      return { ...base, state: "blocked", reason: "owner_exiting" };
     const id = request.delivery_id;
     if (typeof id !== "string" || !id || id.length > 256)
       return unknown("invalid_delivery_id", 400);
@@ -404,6 +419,7 @@ BRIDGE = r'''
         attempt.failed = true;
         return unknown("task_dispatch_binding_missing");
       }
+      if (task) residencyTrackTask(request.body);
       const processing = pi.sendMessage({ customType, content: request.body,
         display: true, details: { delivery_id: id, body_sha256: hash } },
         { deliverAs: task ? "nextTurn" : "aside", triggerTurn: true });
@@ -413,6 +429,216 @@ BRIDGE = r'''
     return { ...base, state: attempt.failed ? "unknown" : "pending", delivery_id: id, body_sha256: hash,
       ...(attempt.failed ? { reason: "reply_processing_unknown" } : {}) };
   };
+  // Cooperative residency v1: an opt-in exclusive worker answers probe, exit
+  // and cancel on the editor socket. The wrapper gives the process a nonce and
+  // the controller repeats it on every request; without it nothing is
+  // registered and the operations stay unsupported. A worker is idle only on
+  // affirmative native evidence at every gate: anything unproven blocks.
+  const workerNonce = process.env.CCB_OMP_WORKER_NONCE || "";
+  const residencyExitAction = Symbol("residency.exit");
+  let activityEpoch = 0;
+  let residencyExiting = false;
+  let residencyAgentActive = false;
+  let residencyTurnOpen = false;
+  let residencyCompacting = 0;
+  let residencyActiveTask: string | null = null;
+  const residencyOpenTools = new Set<string>();
+  const residencyBump = () => { activityEpoch++; };
+  // The request anchor names the task a turn belongs to; the completion
+  // template binds the same line before the native send.
+  const residencyTrackTask = (text: unknown) => {
+    const match = /^CCB_REQ_ID:\s*(\S+)\s*$/.exec(String(text ?? "").split(/\r?\n/, 1)[0].trim());
+    if (match) residencyActiveTask = match[1];
+  };
+  const residencySessionOnDisk = (path: string) => {
+    try { return lstatSync(path).isFile(); } catch { return false; }
+  };
+  const residencyReceipt = (entry: any, customType: string, id: string, hash: string) =>
+    entry.type === "custom_message" && entry.customType === customType && entry.details?.delivery_id === id &&
+    entry.details?.body_sha256 === hash && typeof entry.content === "string" && replyHash(entry.content) === hash;
+  // Every delivery admitted into this session must be receipted by its native
+  // entry. Exit re-reads those receipts from the flushed file: memory is not
+  // persistence.
+  const residencyDeliveries = (ctx: any, sessionId: string) => {
+    const matches: Record<string, any[]> = { "ccb-reply": [], "ccb-task": [] };
+    const native = new Map<string, any[]>();
+    let entries: any;
+    try { entries = ctx.sessionManager?.getEntries?.(); } catch { return { reason: "unknown_state", matches }; }
+    if (!Array.isArray(entries)) return { reason: "unknown_state", matches };
+    for (const entry of entries) {
+      const id = entry?.details?.delivery_id;
+      if (entry?.type !== "custom_message" || typeof id !== "string") continue;
+      const key = entry.customType + "\0" + id;
+      if (!native.has(key)) native.set(key, []);
+      native.get(key)!.push(entry);
+    }
+    let reason = "";
+    for (const [key, attempt] of replyAttempts) {
+      const [ingress, session, id] = JSON.parse(key);
+      if (session !== sessionId) continue;
+      const customType = ingress === "task" ? "ccb-task" : "ccb-reply";
+      const receipt = (native.get(customType + "\0" + id) ?? [])
+        .filter((entry: any) => residencyReceipt(entry, customType, id, attempt.hash));
+      matches[customType].push(...receipt);
+      reason ||= attempt.processing || (!attempt.failed && !receipt.length) ? "delivery_pending"
+        : receipt.length ? "" : "delivery_unconfirmed";
+    }
+    return { reason, matches };
+  };
+  // One consistent observation of the live binding. ingress_ready is the
+  // fresh-worker claim gate, the condition under which a first task is
+  // admissible; it never implies idle, because a session that is not yet on
+  // disk cannot be resumed after an exit.
+  const residencyObserve = (exiting = residencyExiting) => {
+    const ctx = editorContext;
+    const sessionId = String(ctx?.sessionManager?.getSessionId?.() || "");
+    const leaf = ctx?.sessionManager?.getLeafId?.();
+    const file = ctx?.sessionManager?.getSessionFile?.();
+    const sessionPath = typeof file === "string" && file
+      ? residencyResolve(typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd(), file) : null;
+    const snapshot: any = { runtime_instance_id: runtimeInstanceId, session_id: sessionId, pid: process.pid,
+      leaf_id: typeof leaf === "string" && leaf ? leaf : null,
+      branch_id: runtimeInstanceId + ":" + historyGeneration, branch_generation: historyGeneration,
+      session_path: sessionPath, activity_epoch: activityEpoch, residency_version: 1,
+      ingress_ready: false, state: "blocked", reason: "unknown_state" };
+    try {
+      const idle = typeof ctx?.isIdle === "function" ? ctx.isIdle() : undefined;
+      const pending = typeof ctx?.hasPendingMessages === "function" ? ctx.hasPendingMessages() : undefined;
+      const gate = (): string => {
+        if (!ctx || !sessionId) return "binding_unavailable";
+        if (typeof pi.sendMessage !== "function" || typeof bindDispatchedInput !== "function") return "ingress_unavailable";
+        if (idle !== true) return idle === false ? "native_busy" : "unknown_state";
+        if (pending !== false) return pending === true ? "pending_messages" : "unknown_state";
+        if (residencyAgentActive || residencyTurnOpen) return "native_busy";
+        if (residencyOpenTools.size) return "native_tool";
+        if (residencyCompacting) return "background_work";
+        if (typeof ctx.getAsyncJobSnapshot !== "function" || typeof ctx.getPendingToolApprovals !== "function" ||
+            typeof ctx.getPendingPlanReview !== "function") return "unknown_state";
+        const jobs = ctx.getAsyncJobSnapshot();
+        if (!jobs || !Array.isArray(jobs.running)) return "unknown_state";
+        if (jobs.running.length) return "background_work";
+        const approvals = ctx.getPendingToolApprovals();
+        if (!Array.isArray(approvals)) return "unknown_state";
+        if (approvals.length || ctx.getPendingPlanReview() != null) return "interactive_wait";
+        if (modelControlBusy) return "model_busy";
+        if (ctx.hasUI !== true || typeof ctx.ui?.getEditorText !== "function") return "unknown_state";
+        const draft = ctx.ui.getEditorText();
+        return typeof draft !== "string" ? "unknown_state" : draft === "" ? "" : "editor_draft";
+      };
+      let reason = exiting ? "exit_in_progress" : gate();
+      snapshot.ingress_ready = reason === "";
+      if (!reason) {
+        if (!sessionPath) reason = "session_path_unavailable";
+        else if (!residencySessionOnDisk(sessionPath)) reason = "session_not_persisted";
+        else if (!(typeof leaf === "string" && leaf)) reason = "unknown_state";
+        else reason = residencyDeliveries(ctx, sessionId).reason;
+      }
+      snapshot.state = reason ? "blocked" : "idle";
+      if (reason) snapshot.reason = reason; else delete snapshot.reason;
+    } catch { snapshot.ingress_ready = false; }
+    return snapshot;
+  };
+  const residencyMatches = (request: any, snapshot: any) =>
+    request.session_id === snapshot.session_id && request.runtime_instance_id === snapshot.runtime_instance_id &&
+    request.leaf_id === snapshot.leaf_id && request.branch_generation === snapshot.branch_generation &&
+    request.activity_epoch === snapshot.activity_epoch;
+  // Admission is serialized: the exit runs on the same tail as deliveries, so
+  // none can be admitted between the recheck and the shutdown request. Once
+  // accepted the owner refuses every later CCB mutation whatever happens. The
+  // process leaves through the documented ctx.shutdown() only after this reply
+  // is on the socket: a lost reply still exits, a refusal never does.
+  const residencyExit = async (request: any) => {
+    const ctx = editorContext;
+    if (residencyExiting) {
+      const { reason: _reason, ...current } = residencyObserve();
+      return { ...current, state: "exiting" };
+    }
+    const snapshot = residencyObserve();
+    if (snapshot.state !== "idle") return snapshot;
+    if (!residencyMatches(request, snapshot)) return { ...snapshot, state: "blocked", reason: "snapshot_conflict" };
+    if (typeof ctx.shutdown !== "function") return { ...snapshot, state: "blocked", reason: "shutdown_unavailable" };
+    residencyExiting = true;
+    try { if (typeof ctx.sessionManager.flush === "function") await ctx.sessionManager.flush(); }
+    catch { residencyExiting = false; return { ...snapshot, state: "blocked", reason: "session_flush_failed" }; }
+    const fresh = residencyObserve(false);
+    let reason = fresh.state === "idle" ? "" : fresh.reason;
+    if (!reason && (editorContext !== ctx || !residencyMatches(request, fresh))) reason = "snapshot_conflict";
+    for (const customType of ["ccb-reply", "ccb-task"]) {
+      if (reason) break;
+      const receipt = residencyDeliveries(ctx, fresh.session_id).matches[customType];
+      if (!receipt.length) continue;
+      try { if (!await replyOnDisk(fresh.session_path, receipt, customType)) reason = "delivery_unconfirmed"; }
+      catch { reason = "delivery_unconfirmed"; }
+    }
+    // The receipt read yielded: observe once more, so the shutdown request
+    // never follows a state this reply does not describe.
+    const last = residencyObserve(false);
+    if (!reason && last.state !== "idle") reason = last.reason;
+    if (!reason && (editorContext !== ctx || !residencyMatches(request, last))) reason = "snapshot_conflict";
+    if (reason) { residencyExiting = false; return { ...last, state: "blocked", reason }; }
+    return { ...last, ingress_ready: false, state: "exiting",
+      [residencyExitAction]: () => { try { ctx.shutdown(); } catch { residencyExiting = false; } } };
+  };
+  // Aborts only the running turn of the exact request anchor, so a stale
+  // cancel never stops a newer task; an idle owner has nothing to abort.
+  const residencyCancel = (request: any) => {
+    const { state: _state, reason: _reason, ...base } = residencyObserve();
+    if (residencyExiting) return { ...base, state: "blocked", reason: "exit_in_progress" };
+    const ctx = editorContext;
+    if (!ctx || request.runtime_instance_id !== runtimeInstanceId || request.session_id !== base.session_id)
+      return { ...base, state: "blocked", reason: "binding_changed" };
+    if (typeof request.request_id !== "string" || !request.request_id || request.request_id.length > 80)
+      return { ...base, state: "blocked", reason: "invalid_request_id" };
+    if (typeof ctx.abort !== "function") return { ...base, state: "blocked", reason: "abort_unavailable" };
+    let idle: unknown;
+    try { idle = ctx.isIdle(); } catch { idle = undefined; }
+    if (idle !== false) return { ...base, state: "blocked", reason: idle === true ? "no_active_task" : "unknown_state" };
+    if (residencyActiveTask !== request.request_id)
+      return { ...base, state: "blocked", reason: residencyActiveTask === null ? "no_active_task" : "task_mismatch" };
+    try { ctx.abort(); } catch { return { ...base, state: "blocked", reason: "abort_failed" }; }
+    return { ...base, state: "abort_requested" };
+  };
+  if (workerNonce) {
+    // Every input, work, turn, tool or branch transition invalidates a probe:
+    // the controller compares epochs, never its own clock, to detect activity.
+    for (const event of ["input", "before_agent_start", "session_before_tree", "session_compact", "session_stop",
+        "auto_retry_start", "auto_retry_end", "tool_approval_requested", "tool_approval_resolved",
+        "plan_review_requested", "plan_review_resolved"])
+      pi.on(event, async () => { residencyBump(); });
+    // A rebound session abandons the work tracked for the previous one.
+    for (const event of ["session_start", "session_switch", "session_branch", "session_tree", "session_clear"])
+      pi.on(event, async () => {
+        residencyBump(); residencyAgentActive = false; residencyTurnOpen = false; residencyCompacting = 0;
+        residencyOpenTools.clear(); residencyActiveTask = null;
+      });
+    pi.on("input", async (event: any) => { residencyTrackTask(event?.text); });
+    pi.on("agent_start", async () => {
+      residencyBump(); residencyAgentActive = true; residencyTurnOpen = false; residencyCompacting = 0;
+      residencyOpenTools.clear();
+    });
+    pi.on("agent_end", async (event: any) => {
+      residencyBump();
+      const last = Array.isArray(event?.messages)
+        ? event.messages.findLast((message: any) => message?.role === "assistant") : undefined;
+      // A settle that announces a continuation, or ends on a tool call, is no
+      // terminal settle: the run stays active until a later clean settle.
+      residencyAgentActive = event?.willContinue === true || event?.awaitingAsyncWork === true ||
+        ["tool_use", "toolUse"].includes(last?.stopReason ?? last?.stop_reason);
+      if (!residencyAgentActive) {
+        residencyOpenTools.clear(); residencyTurnOpen = false; residencyActiveTask = null;
+      }
+    });
+    pi.on("turn_start", async () => { residencyBump(); residencyTurnOpen = true; });
+    pi.on("turn_end", async () => { residencyBump(); residencyTurnOpen = false; });
+    pi.on("tool_execution_start", async (event: any) => {
+      residencyBump(); residencyOpenTools.add(typeof event?.toolCallId === "string" ? event.toolCallId : "?");
+    });
+    pi.on("tool_execution_end", async (event: any) => {
+      residencyBump(); if (typeof event?.toolCallId === "string") residencyOpenTools.delete(event.toolCallId);
+    });
+    pi.on("auto_compaction_start", async () => { residencyBump(); residencyCompacting++; });
+    pi.on("auto_compaction_end", async () => { residencyBump(); residencyCompacting = Math.max(0, residencyCompacting - 1); });
+  }
   const modelSnapshot = (ctx: any) => {
     const available = ctx.modelRegistry?.getAvailable?.();
     if (!Array.isArray(available) || available.length > 4096)
@@ -436,6 +662,23 @@ BRIDGE = r'''
     };
   };
   const editorReply = async (request: any) => {
+    if (workerNonce && request?.worker_nonce === workerNonce &&
+        ["residency_probe", "residency_exit", "residency_cancel"].includes(request.operation)) {
+      // Once an exit is accepted nothing can be admitted, so reads answer at
+      // once instead of waiting behind a slow flush; a repeated exit still
+      // waits for the first one and reports how it ended.
+      const queued = !(residencyExiting && request.operation !== "residency_exit");
+      const result = (queued ? replyAdmission : Promise.resolve()).then(() => {
+        if (request.actor !== actor || request.launch_session_id !== launchSessionId)
+          return { runtime_instance_id: runtimeInstanceId,
+            session_id: String(editorContext?.sessionManager?.getSessionId?.() || ""),
+            state: "unknown", reason: "residency_binding_unavailable" };
+        return request.operation === "residency_exit" ? residencyExit(request)
+          : request.operation === "residency_cancel" ? residencyCancel(request) : residencyObserve();
+      });
+      if (queued) replyAdmission = result.then(() => {}, () => {});
+      return await result;
+    }
     if (["reply_capabilities", "reply_deliver", "reply_status", "task_capabilities", "task_deliver", "task_status"].includes(request?.operation)) {
       const task = request.operation.startsWith("task_");
       const normalized = { ...request, operation: request.operation.replace(/^task_/, "reply_") };
@@ -470,7 +713,7 @@ BRIDGE = r'''
       if (previous) return previous.signature === signature ? await previous.result
         : { ...base, error: "OMP model idempotency conflict", status_code: 409 };
       if (current.error) return { ...base, ...current };
-      if (modelControlBusy || modelAttempts.size >= 256 || !ctx.isIdle() || ctx.hasPendingMessages?.() || ctx.ui.getEditorText() !== "")
+      if (residencyExiting || modelControlBusy || modelAttempts.size >= 256 || !ctx.isIdle() || ctx.hasPendingMessages?.() || ctx.ui.getEditorText() !== "")
         return { ...base, error: "OMP owner busy or editor draft pending", status_code: 409 };
       if (request.runtime_instance_id !== runtimeInstanceId || request.session_id !== sessionId ||
           request.expected_model?.provider !== current.model?.provider || request.expected_model?.id !== current.model?.id ||
@@ -507,6 +750,7 @@ BRIDGE = r'''
     }
     if (!ctx.isIdle() || ctx.hasPendingMessages?.()) return { ...base, state: "unknown", reason: "provider_busy" };
     if (request.operation === "clear") {
+      if (residencyExiting) return { ...base, state: "unknown", reason: "owner_exiting" };
       if (request.runtime_instance_id !== runtimeInstanceId || request.session_id !== sessionId)
         return { ...base, state: "unknown", reason: "editor_binding_changed" };
       ctx.ui.setEditorText("");
@@ -516,11 +760,47 @@ BRIDGE = r'''
     // Never expose draft contents, even to the CCB daemon or its logs.
     return { ...base, state: ctx.ui.getEditorText() === "" ? "empty" : "nonempty" };
   };
+  // Light idle tier: one cooperative Bun heap collection after sustained verified
+  // idle. An episode opens when the agent loop stops or the session is (re)bound
+  // and closes at the next agent_start or shutdown, so a resting runtime is
+  // collected once per episode and never polled. Opening one also lets the
+  // chunked-record cache go before the sustained idle: signed cursors and records
+  // never depended on it and it is re-serialized on demand. The unref'd timer
+  // captures no session context; the gates demand affirmative native evidence at
+  // fire time, and anything unknown spends the episode without a retry.
+  // CCB_OMP_IDLE_GC_SECONDS: a non-positive value opts out, a non-numeric one
+  // uses the default and every other value is clamped, so it cannot thrash.
+  const idleGcSetting = (process.env.CCB_OMP_IDLE_GC_SECONDS || "").trim();
+  const idleGcMs = (!idleGcSetting ? 300 : Number(idleGcSetting) <= 0 ? 0
+    : Math.min(Math.max(Number(idleGcSetting) || 300, 10), 86400)) * 1000;
+  let idleGcTimer: ReturnType<typeof setTimeout> | null = null;
+  const idleGcCancel = () => {
+    if (idleGcTimer === null) return;
+    clearTimeout(idleGcTimer); idleGcTimer = null;
+  };
+  const idleGcArm = () => {
+    idleGcCancel();
+    if (!idleGcMs || typeof Bun === "undefined" || typeof Bun.gc !== "function") return;
+    historySerialized = null;
+    idleGcTimer = setTimeout(() => {
+      idleGcTimer = null;
+      // Instrumentation must never end the session: an unknown state skips the collection.
+      try {
+        const ctx = editorContext;
+        if (!ctx || modelControlBusy || ctx.isIdle?.() !== true || ctx.hasPendingMessages?.() !== false ||
+            (ctx.hasUI !== false && (ctx.hasUI !== true || typeof ctx.ui?.getEditorText !== "function" ||
+             ctx.ui.getEditorText() !== ""))) return;
+        Bun.gc(true);
+      } catch {}
+    }, idleGcMs);
+    idleGcTimer.unref();
+  };
   pi.on("session_start", async (_event: any, ctx: any) => {
     historyGeneration++;
     historySerialized = null;
     resetNativeStatus();
     editorContext = ctx;
+    idleGcArm();
     if (!editorPath || editorServer) return;
     // A killed process leaves its socket behind. Only remove an unchanged,
     // same-owner socket that explicitly refuses connections; never displace
@@ -562,10 +842,16 @@ BRIDGE = r'''
         if (!chunk.includes(10)) return;
         const input = Buffer.concat(chunks).toString("utf8");
         handled = true;
-        try { client.end(JSON.stringify(await editorReply(JSON.parse(input))) + "\n"); }
-        catch { client.end(JSON.stringify({ state: "unknown", reason: "editor_error",
-          runtime_instance_id: runtimeInstanceId,
-          session_id: String(editorContext?.sessionManager?.getSessionId?.() || "") }) + "\n"); }
+        let reply: any;
+        try { reply = await editorReply(JSON.parse(input)); }
+        catch {
+          reply = { state: "unknown", reason: "editor_error", runtime_instance_id: runtimeInstanceId,
+            session_id: String(editorContext?.sessionManager?.getSessionId?.() || "") };
+        }
+        // An accepted exit must not depend on its reply write succeeding.
+        try { client.end(JSON.stringify(reply) + "\n"); } catch {}
+        const exit = reply?.[residencyExitAction];
+        if (typeof exit === "function") exit();
       });
     });
     server.on("error", () => {});
@@ -574,6 +860,6 @@ BRIDGE = r'''
     editorServer = server;
   });
   for (const event of ["session_switch", "session_branch", "session_tree"] as const)
-    pi.on(event, async (_event: any, ctx: any) => { historyGeneration++; historySerialized = null; resetNativeStatus(); editorContext = ctx; });
-  pi.on("session_shutdown", async () => { historyGeneration++; historySerialized = null; resetNativeStatus(); editorContext = null; editorServer?.close(); });
+    pi.on(event, async (_event: any, ctx: any) => { historyGeneration++; historySerialized = null; resetNativeStatus(); editorContext = ctx; idleGcArm(); });
+  pi.on("session_shutdown", async () => { historyGeneration++; historySerialized = null; resetNativeStatus(); editorContext = null; editorServer?.close(); idleGcCancel(); });
 '''

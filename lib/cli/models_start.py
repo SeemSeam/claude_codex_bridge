@@ -235,6 +235,10 @@ class ParsedCleanupCommand:
     project: str | None
     legacy_provider_caches: bool = False
     kind: str = 'cleanup'
+    dry_run: bool = False
+    json_output: bool = False
+    selected_categories: tuple[str, ...] = ()
+    confirm_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -295,7 +299,11 @@ class ParsedDoctorCommand:
     output_path: str | None = None
     storage: bool = False
     json_output: bool = False
+    allocated: bool = False
+    resources: bool = False
     kind: str = 'doctor'
+    projects: tuple[str, ...] = ()
+    include_global: bool = False
 
 
 @dataclass(frozen=True)

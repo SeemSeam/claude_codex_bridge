@@ -40,18 +40,11 @@ def resolve_existing_delivery_job(dispatcher, agent_name: str, head, *, reply_id
         )
     if current.status in PENDING_JOB_STATUSES or current.status.value == 'running':
         return False
-    if current.status.value == 'completed':
+    if current.status in TERMINAL_JOB_STATUSES:
         from .terminal import resolve_reply_delivery_terminal
 
         resolve_reply_delivery_terminal(dispatcher, current, finished_at=current.updated_at)
         return None
-    if current.status in TERMINAL_JOB_STATUSES:
-        return reset_stale_reply_head(
-            dispatcher,
-            head,
-            reply_id=reply_id,
-            agent_name=agent_name,
-        )
     return head
 
 

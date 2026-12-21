@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -214,11 +215,13 @@ def current_ccbd_service_graph(app) -> CcbdServiceGraph:
 
 def publish_ccbd_service_graph(app, graph: CcbdServiceGraph) -> CcbdServiceGraph:
     lock = getattr(app, '_service_graph_publish_lock', None)
-    if lock is None:
+    with lock if lock is not None else nullcontext():
+        previous = getattr(app, 'dispatcher', None)
         _publish_service_graph_fields(app, graph)
-        return graph
-    with lock:
-        _publish_service_graph_fields(app, graph)
+    if previous is not graph.dispatcher:
+        coordinator = getattr(previous, '_residency', None)
+        if coordinator is not None:
+            coordinator.close()
     return graph
 
 

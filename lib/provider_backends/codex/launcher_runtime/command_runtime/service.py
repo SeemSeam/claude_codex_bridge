@@ -82,7 +82,10 @@ def build_start_cmd(
     if exports:
         prefix_parts.append(f'export {exports}')
     managed_enabled = bool(
-        not str(spec.provider_command_template or '').strip()
+        # A residency worker owns app-server itself and its pane runs the supervisor,
+        # so the interactive remote/local bridge program is never emitted for it.
+        not launch_context.get('ccb_worker_launch')
+        and not str(spec.provider_command_template or '').strip()
         # Codex 0.145.0 advertises both `--remote` and `fork`, but combining
         # them can open a fresh thread whose session metadata has no
         # `forked_from_id`.  That silently drops the context while CCB records

@@ -73,6 +73,25 @@ def render_restart_command(template: str, path: object = None) -> str:
     return template.replace(OMP_RESTART_SESSION_MARKER, args).strip()
 
 
+def never_used(session_file: Path, status: str) -> bool:
+    """Whether no launch ever used this Agent, from the sidecar and the binding status just read of it.
+    True when the project never wrote the sidecar, or when the launch that wrote it started childless
+    (``omp_worker_cold``) and never observed a session: that launch was itself proven never used, and
+    nothing it opened exists. ``fresh_no_binding`` alone proves nothing, as
+    :func:`resume_binding_for_launch` answers it for a sidecar it cannot read alike; a record that is
+    not a childless launch's, or any other status, proves nothing either.
+    """
+    from provider_backends.omp.worker import NEVER_OPENED
+    try:
+        session_file.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if status != NEVER_OPENED:
+        return False
+    return read_session_json(session_file).get('omp_worker_cold') is True
+
 def resume_binding_for_launch(
     session_file: Path, *, agent_name: str, project_id: str,
     work_dir: Path, session_dir: Path,

@@ -2,9 +2,22 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
+
+from agents.config_loader import validate_project_config
+from agents.config_loader_runtime.io_runtime.documents import parse_config_document_text
+
+
+linux_only = pytest.mark.skipif(sys.platform != 'linux', reason='workers exist on Linux tmux only')
+
+
+def _loaded_agents(text: str) -> dict[str, object]:
+    path = Path('ccb.config')
+    config = validate_project_config(parse_config_document_text(text, path=path), source_path=path)
+    return dict(config.agents)
 
 
 def _load_project_clear_module():
@@ -363,3 +376,35 @@ def test_project_clear_dsh_rotates_native_session_without_pane_input(monkeypatch
     ]
     assert calls == [session_file]
     assert backend.calls == []
+
+
+@linux_only
+def test_project_clear_blocks_auto_worker_pane_but_still_clears_ordinary_panes(monkeypatch) -> None:
+    """A worker's pane only shows its status and reads no keyboard input, so a clear typed into
+    it would be lost while looking delivered. The project ``auto`` default must refuse such an
+    Agent before any key and leave ordinary panes as before."""
+    backend = _FakeBackend()
+    monkeypatch.setattr(project_clear, 'TmuxBackend', lambda *, socket_path: backend)
+    handler = build_project_clear_context_handler(
+        _app(
+            agents=_loaded_agents('worker:codex, plain:gemini\n\n[residency]\ndefault_mode = "auto"\n'),
+            runtimes={
+                'worker': SimpleNamespace(active_pane_id='%1'),
+                'plain': SimpleNamespace(active_pane_id='%2'),
+            },
+        )
+    )
+
+    payload = handler({})
+
+    assert payload['status'] == 'blocked'
+    assert payload['results'] == [
+        {'agent': 'worker', 'status': 'blocked', 'reason': 'residency_worker_pane'},
+        {'agent': 'plain', 'status': 'cleared', 'pane_id': '%2', 'command': '/clear', 'confirmed': 'input_delivered'},
+    ]
+    assert backend.calls == [
+        ('copy-mode-quit', '%2'),
+        ('send-keys', '-t', '%2', 'C-u'),
+        ('send-keys', '-t', '%2', '-l', '/clear'),
+        ('send-keys', '-t', '%2', 'Enter'),
+    ]

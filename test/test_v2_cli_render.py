@@ -28,6 +28,7 @@ from cli.render import (
     render_watch_batch,
 )
 from message_bureau.control_trace_runtime.summaries import job_summary
+from cli.services.daemon import KillSummary
 
 
 def test_render_ask_includes_submission_and_jobs() -> None:
@@ -1346,6 +1347,22 @@ def test_render_kill_surfaces_runtime_recovery_actions_and_warnings() -> None:
         'kill_warning: runtime_accelerator_corrupt_owner_preserved:exact_legacy_identity_not_found'
         in lines
     )
+
+
+def test_render_kill_reports_a_refused_stop() -> None:
+    summary = KillSummary(
+        project_id='proj-1',
+        state='worker_not_settled',
+        socket_path='/tmp/repo/.ccb/ccbd/ccbd.sock',
+        forced=False,
+        runtime_warnings=('worker_not_settled:demo:background_work',),
+    )
+
+    lines = render_kill(summary)
+
+    assert 'kill_status: refused' in lines
+    assert 'state: worker_not_settled' in lines
+    assert 'kill_warning: worker_not_settled:demo:background_work' in lines
 
 
 def test_render_start_includes_layout_identity_summary() -> None:

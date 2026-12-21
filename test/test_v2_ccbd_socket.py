@@ -22,12 +22,13 @@ from ccbd.services.lifecycle import build_lifecycle
 from ccbd.services.project_namespace_state import ProjectNamespaceEvent, ProjectNamespaceState
 from ccbd.socket_client import CcbdClient, CcbdClientError
 from ccbd.socket_server import CcbdSocketServer
-from completion.models import CompletionConfidence, CompletionDecision, CompletionStatus
+from completion.models import CompletionConfidence, CompletionDecision, CompletionSourceKind, CompletionStatus
 from message_bureau import AttemptStore, MessageStore
 from message_bureau.reply_payloads import delivery_job_id_from_payload
 from mailbox_kernel import InboundEventStatus, InboundEventStore, InboundEventType
 from project.ids import compute_project_id
 from project.resolver import ProjectContext
+from provider_execution.base import ProviderSubmission
 from provider_execution.registry import build_default_execution_registry
 from provider_execution.service import ExecutionService
 from provider_execution.state_store import ExecutionStateStore
@@ -66,7 +67,7 @@ def _runtime(agent_name: str, *, project_id: str, workspace_path: str, pid: int)
         pid=pid,
         started_at='2026-03-18T00:00:00Z',
         last_seen_at='2026-03-18T00:00:00Z',
-        runtime_ref=f'{agent_name}-runtime',
+        runtime_ref=f'socket-test:{agent_name}',
         session_ref=f'{agent_name}-session',
         workspace_path=workspace_path,
         project_id=project_id,
@@ -176,6 +177,28 @@ def noninteractive_socket_transport(monkeypatch):
     # Model their unprotected fake transport at the new pre-claim boundary;
     # actual empty/draft/unknown FIFO behavior is in test_input_draft_fifo.py.
     monkeypatch.setattr('provider_execution.draft_guard.resolve_job_target', lambda job, context: None)
+    start = ExecutionService.start
+
+    class SocketAdapter:
+        def start(self, job, *, context, now):
+            return ProviderSubmission(
+                job_id=job.job_id, agent_name=job.agent_name, provider=job.provider,
+                accepted_at=now, ready_at=now, source_kind=CompletionSourceKind.SESSION_EVENT_LOG,
+                reply='', runtime_state={'mode': 'active', 'prompt_sent': False, 'pending_prompt': 'test'},
+            )
+
+        def poll(self, submission, *, now):
+            return None
+
+        def export_runtime_state(self, submission):
+            return dict(submission.runtime_state)
+
+    def dispatch(service, job, *, runtime_context, **options):
+        if (runtime_context.runtime_ref or '').startswith('socket-test:'):
+            service._registry._adapters[job.provider.lower()] = SocketAdapter()
+        return start(service, job, runtime_context=runtime_context, **options)
+
+    monkeypatch.setattr(ExecutionService, 'start', dispatch)
 
 
 @pytest.mark.usefixtures('noninteractive_socket_transport')
@@ -355,6 +378,7 @@ def test_ccbd_socket_get_and_watch_resolve_callback_root_final_reply(tmp_path: P
     assert not thread.is_alive()
 
 
+@pytest.mark.usefixtures('noninteractive_socket_transport')
 def test_ccbd_control_plane_metrics_record_queue_wait_and_handler_durations(tmp_path: Path) -> None:
     project_root = tmp_path / 'repo-metrics'
     ctx = _prepare_project(project_root, _single_agent_config_text('codex', 'codex'))
@@ -1335,6 +1359,7 @@ def test_ccbd_queue_reports_registered_agent_mailboxes(tmp_path: Path) -> None:
     assert running_queue['target'] == 'codex'
     assert running_queue['agent']['mailbox_state'] == 'delivering'
     assert running_queue['agent']['active']['job_id'] == job_id
+    assert running_queue['agent']['residency']['mode'] == 'observe-only'
 
     app.dispatcher.complete(job_id, _decision(reply='done queue'))
 
@@ -1342,6 +1367,7 @@ def test_ccbd_queue_reports_registered_agent_mailboxes(tmp_path: Path) -> None:
     assert reply_queue_summary['target'] == 'claude'
     assert reply_queue_summary['agent']['pending_reply_count'] == 1
     assert 'queued_events' not in reply_queue_summary['agent']
+    assert 'residency' not in reply_queue_summary['agent']
 
     reply_queue = client.queue('claude', detail=True)
     assert reply_queue['target'] == 'claude'
@@ -1353,6 +1379,7 @@ def test_ccbd_queue_reports_registered_agent_mailboxes(tmp_path: Path) -> None:
     assert not thread.is_alive()
 
 
+@pytest.mark.usefixtures('noninteractive_socket_transport')
 def test_ccbd_trace_returns_attempt_reply_and_mailbox_events(tmp_path: Path) -> None:
     project_root = tmp_path / 'repo-trace'
     ctx = _prepare_project(
@@ -1418,6 +1445,7 @@ def test_ccbd_trace_returns_attempt_reply_and_mailbox_events(tmp_path: Path) -> 
     assert not thread.is_alive()
 
 
+@pytest.mark.usefixtures('noninteractive_socket_transport')
 def test_ccbd_inbox_and_ack_roundtrip_reply_delivery(tmp_path: Path) -> None:
     project_root = tmp_path / 'repo-inbox-ack'
     ctx = _prepare_project(

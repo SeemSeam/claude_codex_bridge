@@ -42,7 +42,11 @@ def mount_agent_from_policy(app, agent_name: str) -> None:
         policy = None
     if policy is None:
         return
-    restore, auto_permission = recovery_start_options(app)
+    restore, auto_permission = recovery_start_options_impl(policy)
+    # No interactive layout is prepared, but the flow still binds the agent to
+    # its exact preallocated topology pane (rediscovered read-only) and never
+    # relabels a legacy pane; a failed mount stays failed until supervision
+    # recovers it, so dispatch never revives it as binding-less idle.
     _start_runtime_supervisor(
         app,
         agent_names=(agent_name,),

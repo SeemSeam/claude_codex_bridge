@@ -5394,3 +5394,235 @@ def test_activity_resolver_ignores_stale_working_history_after_tail_prompt() -> 
     assert activity.state == 'idle'
     assert activity.source == 'pane_liveness'
     assert activity.reason == 'pane_alive'
+
+
+class _CachedResidencyCoordinator:
+    """Stand-in for the dispatcher's residency coordinator: cached reads only."""
+
+    def __init__(self, states: dict[str, str]) -> None:
+        self._states = states
+        self.observed_for: list[str] = []
+        self.manual_calls: list[tuple[object, ...]] = []
+
+    def observation_for(self, agent_name: str) -> dict[str, object]:
+        self.observed_for.append(agent_name)
+        payload: dict[str, object] = {'agent_name': agent_name, 'mode': 'demand', 'busy': False}
+        state = self._states.get(agent_name)
+        if state is not None:
+            payload['residency_state'] = state
+        return payload
+
+    def panel(self, action: str, agent: str | None = None) -> dict[str, object]:
+        self.manual_calls.append((action, agent))
+        raise AssertionError('project view must not run manual residency operations')
+
+
+def _residency_view_setup(tmp_path: Path, name: str):
+    project_root = tmp_path / name
+    project_root.mkdir()
+    layout = PathLayout(project_root)
+    project_id = compute_project_id(project_root)
+    config = _config()
+    registry = AgentRegistry(layout, config)
+    for agent_name in config.agents:
+        registry.upsert(_runtime(agent_name, project_id=project_id))
+    mount_manager = MountManager(layout, clock=lambda: NOW)
+    mount_manager.mark_mounted(
+        project_id=project_id,
+        pid=123,
+        socket_path=layout.ccbd_socket_path,
+        generation=7,
+        started_at=NOW,
+    )
+    dispatcher = JobDispatcher(layout, config, registry, clock=lambda: NOW)
+    deps = ProjectViewDependencies(
+        project_root=project_root,
+        project_id=project_id,
+        config=config,
+        registry=registry,
+        mount_manager=mount_manager,
+        namespace_state_store=ProjectNamespaceStateStore(layout),
+        dispatcher=dispatcher,
+        paths=layout,
+        clock=lambda: NOW,
+        cache_ttl_ms=0,
+    )
+    return deps, dispatcher
+
+
+def _view_agent(response: dict, agent_name: str) -> dict:
+    return next(
+        agent for agent in response['view']['agents'] if agent['name'] == agent_name
+    )
+
+
+def test_project_view_projects_cached_residency_state_without_changing_activity(tmp_path: Path) -> None:
+    deps, dispatcher = _residency_view_setup(tmp_path, 'repo-residency-cached')
+    dispatcher._residency = _CachedResidencyCoordinator(
+        {'agent1': 'hibernated', 'agent2': 'cold', 'agent3': 'resident'}
+    )
+
+    with_residency = ProjectViewService(deps).build_response()
+    agent1 = _view_agent(with_residency, 'agent1')
+    agent2 = _view_agent(with_residency, 'agent2')
+    agent3 = _view_agent(with_residency, 'agent3')
+    assert agent1['residency_state'] == 'hibernated'
+    assert agent2['residency_state'] == 'cold'
+    # resident/always/absent stay unchanged: no field at all.
+    assert 'residency_state' not in agent3
+
+    # The badge is independent of activity: dropping the coordinator changes
+    # no activity field, only removes the projected state.
+    del dispatcher._residency
+    without_residency = ProjectViewService(deps).build_response()
+    for name in ('agent1', 'agent2', 'agent3'):
+        cached = _view_agent(with_residency, name)
+        plain = _view_agent(without_residency, name)
+        for field in ('activity_state', 'activity_source', 'activity_reason', 'activity_symbol', 'activity_color'):
+            assert cached[field] == plain[field], (name, field)
+        assert 'residency_state' not in plain
+
+
+def test_project_view_omits_residency_state_without_coordinator_or_worker(tmp_path: Path) -> None:
+    deps, _dispatcher = _residency_view_setup(tmp_path, 'repo-residency-absent')
+
+    response = ProjectViewService(deps).build_response()
+    assert response['view']['agents']
+    assert all('residency_state' not in agent for agent in response['view']['agents'])
+
+    # An agent a coordinator knows but gave no worker: no allowlisted state, no field.
+    dispatcher = deps.dispatcher
+    dispatcher._residency = _CachedResidencyCoordinator({})
+    response = ProjectViewService(deps).build_response()
+    assert all('residency_state' not in agent for agent in response['view']['agents'])
+    # Unknown phases are equally omitted.
+    dispatcher._residency = _CachedResidencyCoordinator({'agent1': 'unknown', 'agent2': 'always'})
+    response = ProjectViewService(deps).build_response()
+    assert all('residency_state' not in agent for agent in response['view']['agents'])
+
+
+def test_project_view_projects_residency_states_and_refused_wake_as_blocked(tmp_path: Path) -> None:
+    deps, dispatcher = _residency_view_setup(tmp_path, 'repo-residency-states')
+    dispatcher._residency = _CachedResidencyCoordinator(
+        {'agent1': 'wake_blocked', 'agent2': 'quiescing', 'agent3': 'waking'}
+    )
+
+    response = ProjectViewService(deps).build_response()
+    agents = {agent['name']: agent for agent in response['view']['agents']}
+    # A refused wake leaves the worker where it was: callers see blocked (panel rename).
+    assert agents['agent1']['residency_state'] == 'blocked'
+    assert agents['agent2']['residency_state'] == 'quiescing'
+    assert agents['agent3']['residency_state'] == 'waking'
+
+
+def test_project_view_residency_read_schedules_nothing(tmp_path: Path) -> None:
+    deps, dispatcher = _residency_view_setup(tmp_path, 'repo-residency-readonly')
+    coordinator = _CachedResidencyCoordinator({'agent1': 'hibernated', 'agent2': 'waking'})
+    dispatcher._residency = coordinator
+
+    first = ProjectViewService(deps).build_response()
+    second = ProjectViewService(deps).build_response()
+
+    assert coordinator.manual_calls == []
+    assert set(coordinator.observed_for) == {'agent1', 'agent2', 'agent3'}
+    assert _view_agent(first, 'agent1')['residency_state'] == 'hibernated'
+    assert _view_agent(second, 'agent2')['residency_state'] == 'waking'
+
+
+def test_project_view_hibernated_worker_ignores_frozen_pane_evidence(tmp_path: Path) -> None:
+    project_root = tmp_path / 'repo-frozen-pane'
+    project_root.mkdir()
+    layout = PathLayout(project_root)
+    project_id = compute_project_id(project_root)
+    config = _config()
+    config.agents['agent2'] = _spec('agent2', 'pi')
+    registry = AgentRegistry(layout, config)
+    registry.upsert(_runtime('agent2', project_id=project_id))
+    mount_manager = MountManager(layout, clock=lambda: NOW)
+    mount_manager.mark_mounted(
+        project_id=project_id,
+        pid=123,
+        socket_path=layout.ccbd_socket_path,
+        generation=1,
+        started_at=NOW,
+    )
+    ProjectNamespaceStateStore(layout).save(
+        ProjectNamespaceState(
+            project_id=project_id,
+            namespace_epoch=3,
+            tmux_socket_path=str(layout.ccbd_tmux_socket_path),
+            tmux_session_name='ccb-frozen-pane',
+            layout_version=2,
+        )
+    )
+    dispatcher = JobDispatcher(layout, config, registry, clock=lambda: NOW)
+    # The hook's last write predates the sleep: the worker was active when it hibernated.
+    write_activity(
+        provider='pi',
+        project_id=project_id,
+        agent_name='agent2',
+        runtime_dir=layout.agent_provider_runtime_dir('agent2', 'pi'),
+        state='active',
+        source='pi_hook',
+        event_name='UserPromptSubmit',
+        pane_id='%2',
+        workspace_path='/tmp/workspace',
+        updated_at=NOW,
+    )
+
+    class FrozenPaneBackend(_SnapshotBackend):
+        # The retained frame still shows the pre-sleep working markers.
+        def _tmux_run(self, args: list[str], *, capture=False, check=False, timeout=None):
+            self.calls.append(list(args))
+            if args[:3] == ['capture-pane', '-p', '-t']:
+                return type(
+                    'CP',
+                    (),
+                    {
+                        'returncode': 0,
+                        'stdout': '● Working (28s • esc to interrupt)\nrunning…\n',
+                        'stderr': '',
+                    },
+                )()
+            return self._snapshot_run(args, capture=capture, check=check, timeout=timeout)
+
+    backend = FrozenPaneBackend()
+    controller = ProjectNamespaceController(
+        layout,
+        project_id,
+        backend_factory=lambda socket_path=None: backend,
+    )
+
+    def build() -> dict:
+        return ProjectViewService(
+            ProjectViewDependencies(
+                project_root=project_root,
+                project_id=project_id,
+                config=config,
+                registry=registry,
+                mount_manager=mount_manager,
+                namespace_state_store=ProjectNamespaceStateStore(layout),
+                dispatcher=dispatcher,
+                namespace_controller=controller,
+                paths=layout,
+                clock=lambda: NOW,
+                cache_ttl_ms=0,
+            )
+        ).build_response()
+
+    del backend.calls[:]
+    dispatcher._residency = _CachedResidencyCoordinator({'agent2': 'hibernated'})
+    agent = _view_agent(build(), 'agent2')
+    assert agent['residency_state'] == 'hibernated'
+    # Consumer-visible: the frozen frame reports neither activity nor failure,
+    # and the retained pane is never read at all.
+    assert agent['activity_state'] not in {'active', 'failed'}
+    assert agent['activity_source'] not in {'provider_pane', 'provider_activity'}
+    assert not any(call[:1] == ['capture-pane'] or call[:3] == ['capture-pane', '-p', '-t'] for call in backend.calls)
+
+    # The same evidence without the cached residency does report active: the
+    # difference is the frozen-pane gate, not missing evidence.
+    del dispatcher._residency
+    live = _view_agent(build(), 'agent2')
+    assert live['activity_state'] == 'active'
+    assert 'residency_state' not in live

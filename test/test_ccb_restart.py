@@ -337,7 +337,7 @@ def test_project_restart_agent_socket_targets_one_agent(tmp_path: Path, monkeypa
     monkeypatch.setattr(
         app,
         'execute_project_stop',
-        lambda **kwargs: SimpleNamespace(to_record=lambda: {'status': 'ok'}),
+        lambda **kwargs: SimpleNamespace(to_record=lambda: {'status': 'ok'}, unsettled_workers=()),
     )
     calls: list[tuple[str, ...]] = []
 

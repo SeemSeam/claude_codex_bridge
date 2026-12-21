@@ -38,6 +38,7 @@ def resolve_runtime_binding_state(
     provider_prepared: bool = False,
     effective_command=None,
     reused_pane_identity_current: bool = False,
+    worker_gate_fn=None,
     timings_ms: dict[str, float] | None = None,
 ) -> RuntimeBindingState:
     stage_started_ns = monotonic_ns()
@@ -60,6 +61,7 @@ def resolve_runtime_binding_state(
             launch_binding_hint_fn=launch_binding_hint_fn,
             provider_prepared=provider_prepared,
             effective_command=effective_command,
+            worker_gate_fn=worker_gate_fn,
         )
     except Exception as exc:
         _merge_launch_timings(
@@ -137,6 +139,7 @@ def launch_or_reuse_binding(
     launch_binding_hint_fn,
     provider_prepared: bool = False,
     effective_command=None,
+    worker_gate_fn=None,
 ):
     if binding is not None and not _is_herdr_assigned_pane_ref(assigned_pane_ref):
         return binding, 'attached', {}
@@ -155,25 +158,36 @@ def launch_or_reuse_binding(
         launch_kwargs['namespace_backend_impl'] = namespace_backend_impl
     if effective_command is not None:
         launch_kwargs['effective_command'] = effective_command
-    launch = ensure_agent_runtime_fn(
-        context,
-        command,
-        spec,
-        plan,
-        launch_binding_hint_fn(
-            binding=binding,
-            raw_binding=raw_binding,
-            stale_binding=stale_binding,
-            assigned_pane_id=assigned_pane_id,
-            tmux_socket_path=tmux_socket_path,
-        ),
-        **launch_kwargs,
-    )
-    binding = launch.binding
-    launch_timings_ms = getattr(launch, 'timings_ms', None)
-    if stale_binding and launch.launched:
+
+    def launch():
+        return ensure_agent_runtime_fn(
+            context,
+            command,
+            spec,
+            plan,
+            launch_binding_hint_fn(
+                binding=binding,
+                raw_binding=raw_binding,
+                stale_binding=stale_binding,
+                assigned_pane_id=assigned_pane_id,
+                tmux_socket_path=tmux_socket_path,
+            ),
+            **launch_kwargs,
+        )
+
+    # A fresh launch replaces whatever lives in the assigned pane — including a managed
+    # worker whose native session the respawn would kill uncheckpointed. Every other
+    # pane-destroying path settles a worker first; the start flow runs the launch behind
+    # that same gate. A busy or unproven worker refuses before anything is replaced.
+    if worker_gate_fn is not None:
+        launch_result = worker_gate_fn(spec.name, launch)
+    else:
+        launch_result = launch()
+    binding = launch_result.binding
+    launch_timings_ms = getattr(launch_result, 'timings_ms', None)
+    if stale_binding and launch_result.launched:
         return binding, 'relaunched', launch_timings_ms
-    if launch.launched:
+    if launch_result.launched:
         return binding, 'launched', launch_timings_ms
     return binding, 'attached', launch_timings_ms
 

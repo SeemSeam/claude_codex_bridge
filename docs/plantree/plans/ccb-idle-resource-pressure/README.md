@@ -53,6 +53,11 @@ project manually.
 
 ## Reading Path
 
+For multi-project disk accounting, cleanup preview and process memory, see
+[resource governance (中文)](topics/resource-governance.zh.md) and its
+[isolated test matrix (中文)](topics/resource-governance-tests.zh.md).
+These are proposals, not shipped CLI options.
+
 For the owner's 2026-10-21 request to release unused mounted Agents and wake
 them on demand, start with [Agent hibernation](topics/agent-hibernation.md).
 This is a source-backed proposal; automatic hibernation is not claimed implemented.

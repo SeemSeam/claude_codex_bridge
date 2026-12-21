@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from completion.models import CompletionConfidence, CompletionDecision, CompletionStatus
 
+from .admission import recover_admission
 from .records import get_job
 
 _TERMINAL_JOB_STATUSES = frozenset({'completed', 'cancelled', 'failed', 'incomplete'})
@@ -15,7 +16,7 @@ def terminate_nonterminal_jobs(
     forced: bool,
 ) -> tuple:
     terminated = []
-    for job_id in _latest_nonterminal_job_ids(dispatcher):
+    for job_id in _shutdown_candidates(dispatcher):
         current = get_job(dispatcher, job_id)
         if current is None or current.status.value in _TERMINAL_JOB_STATUSES:
             continue
@@ -31,6 +32,18 @@ def terminate_nonterminal_jobs(
         except Exception:
             continue
     return tuple(terminated)
+
+
+def _shutdown_candidates(dispatcher):
+    # Interrupt running providers without waiting for a concurrent admission.
+    # Then include jobs whose write-ahead slot predates the shutdown fence.
+    initial = _latest_nonterminal_job_ids(dispatcher)
+    yield from initial
+    with dispatcher._chain_transition_lock:
+        recover_admission(dispatcher)
+        remaining = _latest_nonterminal_job_ids(dispatcher)
+    seen = set(initial)
+    yield from (job_id for job_id in remaining if job_id not in seen)
 
 
 def _latest_nonterminal_job_ids(dispatcher) -> tuple[str, ...]:

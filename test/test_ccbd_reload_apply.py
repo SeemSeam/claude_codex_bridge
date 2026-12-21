@@ -11,7 +11,16 @@ from ccbd.models import CcbdStartupAgentResult
 from ccbd.reload_apply import run_additive_reload_apply
 from ccbd.reload_apply_runtime import run_runtime_mount
 from ccbd.reload_handoff import ReloadHandoffStore
+from ccbd.reload_move_recovery import (
+    MoveRecoveryMarker,
+    MoveRecoveryStore,
+    begin_move_recovery_intent,
+    clear_move_recovery,
+    fence_move_recovery,
+    move_recovery_fenced,
+)
 from ccbd.reload_runtime_mount import AdditiveRuntimeMountResult
+from fault_injection import FaultInjectionService, FaultInjectionStore
 from ccbd.services.lifecycle import build_lifecycle
 from ccbd.services.project_namespace import ProjectNamespaceController
 from ccbd.services.project_namespace_runtime import NamespacePatchApplyResult, build_namespace_topology_plan
@@ -21,11 +30,17 @@ from cli.render import render_reload
 from project_command_trust import approve_project_commands
 
 
+# Ordinary panes only. Every runtime in these rigs is hand-built without a worker launch
+# record, so the project names `always` instead of taking the implicit `auto` that the
+# unload and replace gates would have to settle.
 BASE_CONFIG = """version = 2
 entry_window = "main"
 
 [windows]
 main = "agent1:codex, agent2:claude"
+
+[residency]
+default_mode = "always"
 
 [ui.sidebar]
 mode = "every_window"
@@ -107,6 +122,9 @@ entry_window = "main"
 [windows]
 main = "agent1:codex, agent2:claude"
 review = "agent3:codex"
+
+[residency]
+default_mode = "always"
 
 [ui.sidebar]
 mode = "every_window"
@@ -371,6 +389,144 @@ def test_additive_reload_apply_dynamic_agent_overlay_materializes_new_window_bef
     assert backend.pane_options['%4']['@ccb_window'] == 'review'
     assert calls[0]['namespace_agent_panes'] == {'agent3': '%4'}
     assert app.service_graph.registry.get('agent3').pane_id == '%4'
+
+
+MOVE_AGENT3_STATE = {
+    'agent': 'agent3',
+    'provider': 'codex',
+    'role': 'agentroles.general',
+}
+
+
+def test_effective_overlay_sequence_advances_namespace_layout_signature(tmp_path: Path) -> None:
+    """Dynamic publication hands the persisted namespace the effective target.
+
+    add (overlay) -> move the dynamic agent to main -> move it back to its
+    generated window -> unload: after every successful publish the persisted
+    signature equals that target's effective topology signature and no other
+    namespace field moves. The overlay signature differs from the base-only
+    read, and moving the dynamic agent back to the entry window does not return
+    to the base signature while it stays an active dynamic agent.
+    """
+    app = _started_app(tmp_path / 'repo-signature-sequence', BASE_CONFIG)
+    state_store = ProjectNamespaceStateStore(app.paths)
+    seeded = state_store.load().to_record()
+    base_only_signature = load_project_config(
+        app.project_root,
+        include_loop_overlays=False,
+    ).config.topology_signature
+
+    # 1. Effective dynamic-agent overlay add: agent3 owns a generated review window.
+    _write_dynamic_agent_state(app.project_root, window_name='review', **MOVE_AGENT3_STATE)
+    add_config = load_project_config(app.project_root).config
+    assert add_config.topology_signature != base_only_signature
+
+    result = run_additive_reload_apply(
+        app,
+        add_config,
+        apply_namespace_patch_fn=lambda **_kwargs: _namespace_patch_result(
+            created_windows=('review',),
+            created_panes=('%3', '%4'),
+            agent_panes={'agent3': '%4'},
+            sidebar_panes={'review': '%3'},
+        ),
+        run_start_flow_fn=_mounting_start_flow(app, []),
+    )
+
+    assert result.status == 'published'
+    assert result.plan_class == 'add_window'
+    assert result.diagnostics['namespace_signature_handoff']['written'] is True
+    assert state_store.load().layout_signature == add_config.topology_signature
+
+    # 2. Move the dynamic agent review -> main; it stays an active dynamic
+    # agent, so the effective signature does not return to the base-only read.
+    _write_dynamic_agent_state(app.project_root, window_name=None, **MOVE_AGENT3_STATE)
+    move_to_main_config = load_project_config(app.project_root).config
+    assert move_to_main_config.topology_signature != add_config.topology_signature
+    assert move_to_main_config.topology_signature != base_only_signature
+
+    result = run_additive_reload_apply(
+        app,
+        move_to_main_config,
+        apply_namespace_patch_fn=lambda **_kwargs: NamespacePatchApplyResult(
+            status='applied',
+            agent_panes={'agent3': '%4'},
+            moved_agents={'agent3': '%4'},
+            moved_agent_windows={'agent3': 'main'},
+            removed_windows=('review',),
+            preserved_before={'agent1': '%1', 'agent2': '%2', 'agent3': '%4'},
+            preserved_after={'agent1': '%1', 'agent2': '%2', 'agent3': '%4'},
+            diagnostics={
+                'graph_published': False,
+                'runtime_authority_written': False,
+                'lease_or_lifecycle_written': False,
+            },
+        ),
+        run_runtime_mount_fn=lambda *_args, **_kwargs: _moved_runtime_mount_result(),
+        **_move_journal_seams(_StubPaneJournal(), _StubAuthorityJournal()),
+    )
+
+    assert result.status == 'published'
+    assert result.plan_class == 'move_agent'
+    assert state_store.load().layout_signature == move_to_main_config.topology_signature
+
+    # 3. Move the dynamic agent back into its generated review window.
+    _write_dynamic_agent_state(app.project_root, window_name='review', **MOVE_AGENT3_STATE)
+    move_back_config = load_project_config(app.project_root).config
+    assert move_back_config.topology_signature != move_to_main_config.topology_signature
+
+    result = run_additive_reload_apply(
+        app,
+        move_back_config,
+        apply_namespace_patch_fn=lambda **_kwargs: NamespacePatchApplyResult(
+            status='applied',
+            created_windows=('review',),
+            agent_panes={'agent3': '%4'},
+            moved_agents={'agent3': '%4'},
+            moved_agent_windows={'agent3': 'review'},
+            preserved_before={'agent1': '%1', 'agent2': '%2', 'agent3': '%4'},
+            preserved_after={'agent1': '%1', 'agent2': '%2', 'agent3': '%4'},
+            diagnostics={
+                'graph_published': False,
+                'runtime_authority_written': False,
+                'lease_or_lifecycle_written': False,
+            },
+        ),
+        run_runtime_mount_fn=lambda *_args, **_kwargs: _moved_runtime_mount_result(),
+        **_move_journal_seams(_StubPaneJournal(), _StubAuthorityJournal()),
+    )
+
+    assert result.status == 'published'
+    assert result.plan_class == 'move_agent'
+    assert state_store.load().layout_signature == move_back_config.topology_signature
+
+    # 4. Unload the dynamic agent: the effective topology returns to the base.
+    (app.project_root / '.ccb' / 'runtime' / 'agents' / 'agent3' / 'lifecycle.json').unlink()
+    unload_config = load_project_config(app.project_root).config
+    assert unload_config.topology_signature == base_only_signature
+
+    result = run_additive_reload_apply(
+        app,
+        unload_config,
+        apply_namespace_patch_fn=lambda **_kwargs: _namespace_patch_result(
+            created_panes=(),
+            agent_panes={},
+            removed_agents={'agent3': '%4'},
+            removed_panes=('%4',),
+            removed_windows=('review',),
+            preserved_before={'agent1': '%1', 'agent2': '%2'},
+            preserved_after={'agent1': '%1', 'agent2': '%2'},
+        ),
+    )
+
+    assert result.status == 'published'
+    assert result.plan_class == 'remove_agent'
+    assert result.diagnostics['unload_or_replace_executed'] is True
+    assert state_store.load().layout_signature == base_only_signature
+    # Across all four publications only the layout signature ever moved.
+    assert state_store.load().to_record() == seeded
+
+
 
 
 def test_additive_reload_apply_writes_bounded_handoff_during_apply_and_clears_after_success(
@@ -1557,6 +1713,475 @@ def _fail_with(message: str):
     return _fail
 
 
+MOVE_TO_CONFIG = BASE_CONFIG.replace(
+    'agent1:codex, agent2:claude',
+    'agent1:codex, agent2:claude, agent3:codex',
+)
+
+
+class _StubPaneJournal:
+    """Duck-typed MovePaneJournal: the agreed rollback/commit surface only."""
+
+    def __init__(self, *, rollback_summary=None, commit_summary=None) -> None:
+        self.rollbacks = 0
+        self.commits = 0
+        self._rollback = dict(
+            rollback_summary
+            or {
+                'attempted': True,
+                'complete': True,
+                'actions': ['moved_back:agent3'],
+                'conflicts': [],
+                'errors': [],
+                'restored_agents': ['agent3'],
+                'removed_artifacts': [],
+            }
+        )
+        self._commit = dict(
+            commit_summary
+            or {
+                'attempted': True,
+                'complete': True,
+                'actions': ['retired:review'],
+                'conflicts': [],
+                'errors': [],
+                'removed_artifacts': ['window:review'],
+            }
+        )
+
+    def rollback(self) -> dict[str, object]:
+        self.rollbacks += 1
+        return dict(self._rollback)
+
+    def commit(self) -> dict[str, object]:
+        self.commits += 1
+        return dict(self._commit)
+
+
+class _StubAuthorityJournal:
+    """Duck-typed MoveAuthorityJournal with the agreed admission surface."""
+
+    def __init__(self, blocked=None) -> None:
+        self.blocked = blocked
+        self.rollbacks = 0
+        self.commits = 0
+
+    def blocked_result(self):
+        return self.blocked
+
+    def rollback(self) -> dict[str, object]:
+        self.rollbacks += 1
+        return {
+            'attempted': True,
+            'complete': True,
+            'actions': ['runtime_restored:agent3', 'checkpoint_restored:agent3'],
+            'conflicts': [],
+            'errors': [],
+            'restored_agents': ['agent3'],
+            'agents': {'agent3': {'runtime': 'restored', 'checkpoint': 'restored'}},
+            'status': 'restored',
+        }
+
+    def commit(self) -> dict[str, object]:
+        self.commits += 1
+        return {
+            'attempted': True,
+            'complete': True,
+            'actions': ['runtime_confirmed:agent3'],
+            'conflicts': [],
+            'errors': [],
+            'restored_agents': ['agent3'],
+            'agents': {'agent3': {'runtime': 'confirmed', 'checkpoint': 'confirmed'}},
+            'status': 'committed',
+        }
+
+
+def _moved_namespace_patch_result() -> NamespacePatchApplyResult:
+    return NamespacePatchApplyResult(
+        status='applied',
+        agent_panes={'agent3': '%3'},
+        moved_agents={'agent3': '%3'},
+        moved_agent_windows={'agent3': 'main'},
+        preserved_before={'agent1': '%1', 'agent2': '%2', 'agent3': '%3'},
+        preserved_after={'agent1': '%1', 'agent2': '%2', 'agent3': '%3'},
+        diagnostics={
+            'graph_published': False,
+            'runtime_authority_written': False,
+            'lease_or_lifecycle_written': False,
+        },
+    )
+
+
+def _moved_runtime_mount_result(*, status: str = 'moved') -> AdditiveRuntimeMountResult:
+    return AdditiveRuntimeMountResult(
+        status=status,
+        requested_agents=('agent3',),
+        moved_agents=('agent3',),
+        runtime_authority_moved_agents=('agent3',),
+        preserved_runtime_unchanged_agents=('agent1', 'agent2'),
+        diagnostics={
+            'graph_published': False,
+            'lease_or_lifecycle_written': False,
+        },
+    )
+
+
+def _move_journal_seams(pane: _StubPaneJournal, authority: _StubAuthorityJournal):
+    return {
+        'move_pane_journal_fn': lambda *_args, **_kwargs: pane,
+        'prepare_move_authority_journal_fn': lambda *_args, **_kwargs: authority,
+    }
+
+
+def _arm_move_fault(app: CcbdApp, stage: str) -> None:
+    FaultInjectionService(app.paths, clock=app.clock).arm_rule(
+        agent_name='reload_move',
+        task_id=stage,
+        reason='api_error',
+        count=1,
+        error_message=f'injected at {stage}',
+    )
+
+
+def test_move_admission_refusal_blocks_before_any_mutation(tmp_path: Path) -> None:
+    app = _started_app(tmp_path / 'repo-move-admission', ADD_WINDOW_CONFIG)
+    old_graph = app.service_graph
+    refused = AdditiveRuntimeMountResult(
+        status='blocked',
+        requested_agents=('agent3',),
+        diagnostics={
+            'reason': 'checkpoint_move_refused',
+            'message': 'checkpoint_owner_changed',
+            'graph_published': False,
+            'lease_or_lifecycle_written': False,
+        },
+    )
+    authority = _StubAuthorityJournal(blocked=refused)
+
+    result = run_additive_reload_apply(
+        app,
+        _load_config(app.project_root, MOVE_TO_CONFIG),
+        current_namespace=_namespace(app),
+        apply_namespace_patch_fn=_fail_with('admission refusal must not mutate tmux'),
+        run_runtime_mount_fn=_fail_with('admission refusal must not mutate runtime'),
+        **_move_journal_seams(_StubPaneJournal(), authority),
+    )
+
+    assert result.status == 'blocked'
+    assert result.stage == 'move_admission'
+    assert result.diagnostics['reason'] == 'checkpoint_move_refused'
+    assert result.diagnostics['move_recovery']['attempted'] is False
+    assert authority.rollbacks == 0
+    assert app.service_graph is old_graph
+    assert not app.paths.ccbd_move_recovery_path.exists()
+
+
+def test_move_runtime_failure_rolls_back_journals_and_keeps_old_graph(tmp_path: Path) -> None:
+    app = _started_app(tmp_path / 'repo-move-runtime-failure', ADD_WINDOW_CONFIG)
+    old_graph = app.service_graph
+    old_lease_signature = app.mount_manager.load_state().config_signature
+    pane = _StubPaneJournal()
+    authority = _StubAuthorityJournal()
+
+    result = run_additive_reload_apply(
+        app,
+        _load_config(app.project_root, MOVE_TO_CONFIG),
+        current_namespace=_namespace(app),
+        apply_namespace_patch_fn=lambda **_kwargs: _moved_namespace_patch_result(),
+        run_runtime_mount_fn=lambda *_args, **_kwargs: AdditiveRuntimeMountResult(
+            status='failed',
+            requested_agents=('agent3',),
+            moved_agents=('agent3',),
+            runtime_authority_moved_agents=('agent3',),
+            partial=True,
+            diagnostics={
+                'reason': 'runtime_mount_failed',
+                'graph_published': False,
+                'lease_or_lifecycle_written': False,
+            },
+        ),
+        **_move_journal_seams(pane, authority),
+    )
+
+    assert result.status == 'failed'
+    move_recovery = result.diagnostics['move_recovery']
+    assert move_recovery['attempted'] is True
+    assert move_recovery['complete'] is True
+    assert move_recovery['physical'] == 'restored'
+    assert move_recovery['runtime'] == 'restored'
+    assert move_recovery['checkpoint'] == 'restored'
+    assert move_recovery['signatures'] == 'untouched'
+    assert move_recovery['recovery_required'] is False
+    assert pane.rollbacks == 1
+    assert authority.rollbacks == 1
+    assert pane.commits == 0 and authority.commits == 0
+    assert app.service_graph is old_graph
+    assert app.mount_manager.load_state().config_signature == old_lease_signature
+    assert not app.paths.ccbd_move_recovery_path.exists()
+
+
+def test_move_fault_rule_after_namespace_patch_fails_before_runtime(tmp_path: Path) -> None:
+    app = _started_app(tmp_path / 'repo-move-fault-after-patch', ADD_WINDOW_CONFIG)
+    old_graph = app.service_graph
+    _arm_move_fault(app, 'after_namespace_patch')
+    pane = _StubPaneJournal()
+    authority = _StubAuthorityJournal()
+
+    result = run_additive_reload_apply(
+        app,
+        _load_config(app.project_root, MOVE_TO_CONFIG),
+        current_namespace=_namespace(app),
+        apply_namespace_patch_fn=lambda **_kwargs: _moved_namespace_patch_result(),
+        run_runtime_mount_fn=_fail_with('runtime must not run after an injected fault'),
+        **_move_journal_seams(pane, authority),
+    )
+
+    assert result.status == 'failed'
+    assert result.diagnostics['reason'] == 'move_fault_injection'
+    assert result.diagnostics['move_recovery']['complete'] is True
+    assert pane.rollbacks == 1 and authority.rollbacks == 1
+    assert app.service_graph is old_graph
+    assert FaultInjectionStore(app.paths).load_rules() == ()
+
+
+def test_move_fault_rule_before_graph_swap_rolls_back_signatures(tmp_path: Path) -> None:
+    app = _started_app(tmp_path / 'repo-move-fault-before-swap', ADD_WINDOW_CONFIG)
+    old_graph = app.service_graph
+    old_signature = old_graph.config_identity['config_signature']
+    _arm_move_fault(app, 'before_graph_swap')
+    pane = _StubPaneJournal()
+    authority = _StubAuthorityJournal()
+
+    result = run_additive_reload_apply(
+        app,
+        _load_config(app.project_root, MOVE_TO_CONFIG),
+        current_namespace=_namespace(app),
+        apply_namespace_patch_fn=lambda **_kwargs: _moved_namespace_patch_result(),
+        run_runtime_mount_fn=lambda *_args, **_kwargs: _moved_runtime_mount_result(),
+        **_move_journal_seams(pane, authority),
+    )
+
+    assert result.status == 'failed'
+    assert result.diagnostics['reason'] == 'move_fault_injection'
+    transaction_diagnostics = result.diagnostics['publish_transaction_diagnostics']
+    assert transaction_diagnostics['signature_rollback']['attempted'] is True
+    assert transaction_diagnostics['signature_rollback']['complete'] is True
+    assert result.diagnostics['move_recovery']['signatures'] == 'restored'
+    assert pane.rollbacks == 1 and authority.rollbacks == 1
+    assert app.service_graph is old_graph
+    assert app.mount_manager.load_state().config_signature == old_signature
+    assert app.lifecycle_store.load().config_signature == old_signature
+    assert not app.paths.ccbd_move_recovery_path.exists()
+
+
+def test_move_publish_success_commits_journals_and_clears_intent(tmp_path: Path) -> None:
+    app = _started_app(tmp_path / 'repo-move-publish', ADD_WINDOW_CONFIG)
+    pane = _StubPaneJournal()
+    authority = _StubAuthorityJournal()
+
+    result = run_additive_reload_apply(
+        app,
+        _load_config(app.project_root, MOVE_TO_CONFIG),
+        current_namespace=_namespace(app),
+        apply_namespace_patch_fn=lambda **_kwargs: _moved_namespace_patch_result(),
+        run_runtime_mount_fn=lambda *_args, **_kwargs: _moved_runtime_mount_result(),
+        **_move_journal_seams(pane, authority),
+    )
+
+    assert result.status == 'published'
+    move_recovery = result.diagnostics['move_recovery']
+    assert move_recovery['commit'] == 'published'
+    assert move_recovery['physical'] == 'committed'
+    assert move_recovery['recovery_required'] is False
+    assert move_recovery['cleanup_degraded'] is False
+    assert pane.rollbacks == 0 and authority.rollbacks == 0
+    assert pane.commits == 1 and authority.commits == 1
+    assert app.service_graph is not None
+    assert not app.paths.ccbd_move_recovery_path.exists()
+
+
+def test_move_degraded_cleanup_after_commit_stays_published(tmp_path: Path) -> None:
+    app = _started_app(tmp_path / 'repo-move-degraded-cleanup', ADD_WINDOW_CONFIG)
+    pane = _StubPaneJournal(
+        commit_summary={
+            'attempted': True,
+            'complete': False,
+            'actions': [],
+            'conflicts': ['retire:review:window_unexpected'],
+            'errors': [],
+            'removed_artifacts': [],
+        }
+    )
+    authority = _StubAuthorityJournal()
+
+    result = run_additive_reload_apply(
+        app,
+        _load_config(app.project_root, MOVE_TO_CONFIG),
+        current_namespace=_namespace(app),
+        apply_namespace_patch_fn=lambda **_kwargs: _moved_namespace_patch_result(),
+        run_runtime_mount_fn=lambda *_args, **_kwargs: _moved_runtime_mount_result(),
+        **_move_journal_seams(pane, authority),
+    )
+
+    assert result.status == 'published'
+    move_recovery = result.diagnostics['move_recovery']
+    assert move_recovery['cleanup_degraded'] is True
+    assert move_recovery['complete'] is False
+    assert move_recovery['recovery_required'] is False
+    assert pane.rollbacks == 0
+    assert not app.paths.ccbd_move_recovery_path.exists()
+
+
+def test_move_without_holder_identity_refuses_before_mutation(tmp_path: Path, monkeypatch) -> None:
+    app = _started_app(tmp_path / 'repo-move-no-holder', ADD_WINDOW_CONFIG)
+    monkeypatch.setattr(
+        'ccbd.reload_move_transaction.move_recovery_holder',
+        lambda _app: None,
+    )
+    pane = _StubPaneJournal()
+    authority = _StubAuthorityJournal()
+
+    result = run_additive_reload_apply(
+        app,
+        _load_config(app.project_root, MOVE_TO_CONFIG),
+        current_namespace=_namespace(app),
+        apply_namespace_patch_fn=_fail_with('unfenced move must not mutate tmux'),
+        run_runtime_mount_fn=_fail_with('unfenced move must not mutate runtime'),
+        **_move_journal_seams(pane, authority),
+    )
+
+    assert result.status == 'blocked'
+    assert result.stage == 'move_transaction'
+    assert result.diagnostics['reason'] == 'move_recovery_intent_unavailable'
+    assert result.diagnostics['move_recovery']['attempted'] is False
+    assert pane.rollbacks == 0 and authority.rollbacks == 0
+    assert not app.paths.ccbd_move_recovery_path.exists()
+
+
+def test_move_intent_write_failure_refuses_before_mutation(tmp_path: Path, monkeypatch) -> None:
+    app = _started_app(tmp_path / 'repo-move-intent-write-fail', ADD_WINDOW_CONFIG)
+
+    def _failing_save(self, marker) -> None:
+        raise OSError('disk full')
+
+    monkeypatch.setattr(MoveRecoveryStore, 'save', _failing_save)
+    pane = _StubPaneJournal()
+    authority = _StubAuthorityJournal()
+
+    result = run_additive_reload_apply(
+        app,
+        _load_config(app.project_root, MOVE_TO_CONFIG),
+        current_namespace=_namespace(app),
+        apply_namespace_patch_fn=_fail_with('unfenced move must not mutate tmux'),
+        run_runtime_mount_fn=_fail_with('unfenced move must not mutate runtime'),
+        **_move_journal_seams(pane, authority),
+    )
+
+    assert result.status == 'blocked'
+    assert result.stage == 'move_transaction'
+    assert result.diagnostics['reason'] == 'move_recovery_intent_write_failed'
+    assert 'disk full' in result.diagnostics['message']
+    assert pane.rollbacks == 0 and authority.rollbacks == 0
+
+
+def test_move_fence_without_initial_marker_persists_durable_fence(tmp_path: Path) -> None:
+    app = _started_app(tmp_path / 'repo-move-fence-on-demand', ADD_WINDOW_CONFIG)
+    assert not app.paths.ccbd_move_recovery_path.exists()
+
+    result = fence_move_recovery(
+        app,
+        None,
+        stage='runtime_mount',
+        reason='physical_restore_conflict',
+        summaries={'physical': 'conflict'},
+        old_config_signature='old-signature',
+        target_config_signature='new-signature',
+    )
+
+    assert result['fenced'] is True
+    assert result['recovery_required'] is True
+    marker = MoveRecoveryStore(app.paths).load()
+    assert marker is not None
+    assert marker.recovery_required is True
+    assert marker.stage == 'runtime_mount'
+    assert marker.reason == 'physical_restore_conflict'
+    assert marker.old_config_signature == 'old-signature'
+    assert marker.target_config_signature == 'new-signature'
+    assert marker.summaries['physical'] == 'conflict'
+    assert move_recovery_fenced(app.paths) is not None
+
+
+def test_move_recovery_fence_blocks_any_structural_reload(tmp_path: Path) -> None:
+    app = _started_app(tmp_path / 'repo-move-fence', ADD_WINDOW_CONFIG)
+    MoveRecoveryStore(app.paths).save(
+        MoveRecoveryMarker(
+            project_id=app.project_id,
+            started_at=NOW,
+            updated_at=NOW,
+            daemon_pid=app.pid,
+            daemon_instance_id=app.daemon_instance_id,
+            generation=1,
+            old_config_signature='old-signature',
+            target_config_signature='new-signature',
+            stage='runtime_mount',
+            reason='physical_restore_conflict',
+            recovery_required=True,
+            affected_agents=('agent3',),
+        )
+    )
+
+    result = run_additive_reload_apply(
+        app,
+        _load_config(app.project_root, ADD_AGENT_CONFIG),
+        current_namespace=_namespace(app),
+        apply_namespace_patch_fn=_fail_with('fenced reload must not patch the namespace'),
+        run_runtime_mount_fn=_fail_with('fenced reload must not mutate runtime'),
+    )
+
+    assert result.status == 'blocked'
+    assert result.stage == 'move_recovery'
+    assert result.diagnostics['reason'] == 'move_recovery_required'
+    assert result.diagnostics['move_recovery_fenced']['stage'] == 'runtime_mount'
+    assert result.diagnostics['move_recovery_fenced']['recovery_required'] is True
+
+
+def test_crash_move_intent_marker_blocks_reload_until_reconciled(tmp_path: Path) -> None:
+    app = _started_app(tmp_path / 'repo-move-crash-intent', ADD_WINDOW_CONFIG)
+    marker = begin_move_recovery_intent(
+        app,
+        old_config_signature='old-signature',
+        target_config_signature='new-signature',
+        stage='namespace_patched',
+        affected_agents=('agent3',),
+    )
+    assert marker is not None
+    MoveRecoveryStore(app.paths).save(
+        marker.with_updates(recovery_required=False, stage='namespace_patched')
+    )
+
+    result = run_additive_reload_apply(
+        app,
+        _load_config(app.project_root, MOVE_TO_CONFIG),
+        current_namespace=_namespace(app),
+        apply_namespace_patch_fn=_fail_with('interrupted move intent must fence, not reload'),
+        run_runtime_mount_fn=_fail_with('interrupted move intent must fence, not reload'),
+    )
+
+    assert result.status == 'blocked'
+    assert result.stage == 'move_recovery'
+    assert result.diagnostics['reason'] == 'move_recovery_required'
+
+    clear_move_recovery(app)
+    retried = run_additive_reload_apply(
+        app,
+        _load_config(app.project_root, MOVE_TO_CONFIG),
+        current_namespace=_namespace(app),
+        apply_namespace_patch_fn=lambda **_kwargs: _moved_namespace_patch_result(),
+        run_runtime_mount_fn=lambda *_args, **_kwargs: _moved_runtime_mount_result(),
+        **_move_journal_seams(_StubPaneJournal(), _StubAuthorityJournal()),
+    )
+    assert retried.status == 'published'
+
 def _namespace_patch_result(
     *,
     created_windows: tuple[str, ...] = (),
@@ -1683,6 +2308,12 @@ def _namespace(app: CcbdApp):
 
 
 def _store_namespace(app: CcbdApp) -> None:
+    """Persist a realistic pre-reload namespace record for the old topology.
+
+    Structural handoff tests start from the state a topology-managed daemon
+    actually persists: the namespace created by the current graph's topology,
+    carrying that topology's layout signature.
+    """
     ProjectNamespaceStateStore(app.paths).save(
         ProjectNamespaceState(
             project_id=app.project_id,
@@ -1690,7 +2321,7 @@ def _store_namespace(app: CcbdApp) -> None:
             tmux_socket_path=str(app.paths.ccbd_tmux_socket_path),
             tmux_session_name=app.paths.ccbd_tmux_session_name,
             layout_version=3,
-            layout_signature=None,
+            layout_signature=app.config.topology_signature,
             control_window_name=app.paths.ccbd_tmux_control_window_name,
             control_window_id='@control',
             workspace_window_name='main',

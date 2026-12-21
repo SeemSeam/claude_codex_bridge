@@ -21,14 +21,19 @@ class DispatcherFacadeMixin:
 
     def queue(self, target: str = 'all', *, detail: bool | None = None) -> dict:
         payload = self._message_bureau_control.queue_summary(target, detail=detail)
+        # Residency is a cached observation; reading it never schedules work.
+        residency = getattr(self, '_residency', None) if detail is True else None
         if payload.get('target') == 'all':
             payload = dict(payload)
-            payload['agents'] = [self._queue_agent_with_runtime(agent) for agent in payload.get('agents') or ()]
+            payload['agents'] = [
+                self._queue_agent_with_runtime(agent, residency=residency)
+                for agent in payload.get('agents') or ()
+            ]
             return payload
         payload = dict(payload)
         agent = payload.get('agent')
         if isinstance(agent, dict):
-            payload['agent'] = self._queue_agent_with_runtime(agent)
+            payload['agent'] = self._queue_agent_with_runtime(agent, residency=residency)
         return payload
 
     def trace(self, target: str) -> dict:
@@ -126,7 +131,7 @@ class DispatcherFacadeMixin:
             prior_snapshot=prior_snapshot,
         )
 
-    def _queue_agent_with_runtime(self, payload: dict) -> dict:
+    def _queue_agent_with_runtime(self, payload: dict, *, residency=None) -> dict:
         agent = dict(payload)
         try:
             runtime = self._registry.get(agent.get('agent_name', ''))
@@ -138,6 +143,8 @@ class DispatcherFacadeMixin:
         wait = self.delivery_wait_for_agent(agent.get('agent_name', ''))
         if wait:
             agent['delivery_wait'] = wait
+        if residency is not None:
+            agent['residency'] = residency.observation_for(agent.get('agent_name', ''))
         return agent
 
     def delivery_wait_for_agent(self, agent_name: str) -> dict:

@@ -13,7 +13,11 @@ from ccbd.reload_runtime_mount_models import (
 from ccbd.reload_runtime_mount_service import run_additive_agent_mounts
 from ccbd.reload_runtime_mount_state import summary_record
 from ccbd.start_flow import run_start_flow
+from ccbd.worker_lifecycle import WORKER_NOT_SETTLED, WorkerBusy, owned, settle
 from provider_runtime.helper_cleanup import terminate_helper_manifest_path
+
+
+WORKER_DRAIN_REASON = 'replace waits for the worker to settle'
 
 
 def pre_namespace_replace_blocker(app, graph, plan: dict[str, object]) -> tuple[object, ...] | None:
@@ -47,6 +51,33 @@ def pre_namespace_replace_blocker(app, graph, plan: dict[str, object]) -> tuple[
                 agent_name=agent_name,
                 reason='agent_busy',
                 message=f'cannot replace busy agent: {agent_name}',
+            )
+    return _settle_workers(app, graph, agents, plan=plan)
+
+
+def _settle_workers(app, graph, agents: tuple[str, ...], *, plan: dict[str, object]) -> tuple[object, ...] | None:
+    """Settle every worker the patch replaces: the remount respawns its pane.
+
+    The registry's IDLE says nothing about a worker's native session, so the
+    worker itself is asked. The drain record is written first: from then on the
+    agent is draining and nothing wakes the worker after it has settled.
+    """
+    dispatcher = getattr(graph, 'dispatcher', None) or getattr(app, 'dispatcher', None)
+    if dispatcher is None:
+        return None
+    for agent_name in agents:
+        if not owned(dispatcher, agent_name):
+            continue
+        _record_replace_drain(app, plan=plan, agent_name=agent_name, reason=WORKER_DRAIN_REASON)
+        try:
+            settle(dispatcher, agent_name)
+        except WorkerBusy as exc:
+            return _blocked_replace(
+                app,
+                plan=plan,
+                agent_name=agent_name,
+                reason=WORKER_NOT_SETTLED,
+                message=f'cannot replace agent whose worker is not settled: {agent_name} ({exc.reason})',
             )
     return None
 

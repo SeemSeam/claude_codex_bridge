@@ -35,6 +35,9 @@ def run_native_cli_entrypoint(
     internal_result = shared.maybe_handle_background_update_refresh_command(tokens, script_root=script_root)
     if internal_result is not None:
         return internal_result
+    internal_result = shared.maybe_handle_background_storage_check_command(tokens, cwd=cwd)
+    if internal_result is not None:
+        return internal_result
     internal_result = shared.maybe_handle_mobile_host_serve_command(tokens, script_root=script_root)
     if internal_result is not None:
         return internal_result
@@ -75,6 +78,14 @@ def run_native_cli_entrypoint(
     roles_result = shared._dispatch_roles(tokens, script_root=script_root, cwd=cwd, stdout=stdout, stderr=stderr)
     if roles_result is not None:
         return roles_result
+
+    shared.maybe_handle_storage_reminder(
+        tokens,
+        script_root=script_root,
+        cwd=cwd,
+        stdout=stdout,
+        stdin=sys.stdin,
+    )
 
     auto_rich_result = shared._dispatch_auto_rich_start(tokens, script_root=script_root, cwd=cwd, stdout=stdout, stderr=stderr)
     if auto_rich_result is not None:

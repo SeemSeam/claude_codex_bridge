@@ -42,6 +42,7 @@ def apply_namespace_patch(
     old_topology,
     new_topology,
     apply_namespace_patch_fn,
+    move_pane_journal=None,
 ):
     if str(plan.get('plan_class') or '') in {'view_only_change', 'maintenance_change'}:
         return config_only_namespace_patch_result(plan)
@@ -52,8 +53,9 @@ def apply_namespace_patch(
             old_topology,
             new_topology,
             apply_namespace_patch_fn,
+            move_pane_journal=move_pane_journal,
         )
-    return _controller_namespace_patch(app, patch_plan, old_topology, new_topology)
+    return _controller_namespace_patch(app, patch_plan, old_topology, new_topology, move_pane_journal=move_pane_journal)
 
 
 def _custom_namespace_patch(
@@ -61,23 +63,36 @@ def _custom_namespace_patch(
     old_topology,
     new_topology,
     apply_namespace_patch_fn,
+    *,
+    move_pane_journal=None,
 ):
     try:
+        kwargs = {'move_pane_journal': move_pane_journal} if move_pane_journal is not None else {}
         return apply_namespace_patch_fn(
             patch_plan=patch_plan,
             old_topology=old_topology,
             new_topology=new_topology,
+            **kwargs,
         )
     except Exception as exc:
         return exception_namespace_patch_result(exc)
 
 
-def _controller_namespace_patch(app, patch_plan, old_topology, new_topology):
+def _controller_namespace_patch(
+    app,
+    patch_plan,
+    old_topology,
+    new_topology,
+    *,
+    move_pane_journal=None,
+):
     try:
+        kwargs = {'move_pane_journal': move_pane_journal} if move_pane_journal is not None else {}
         return app.project_namespace.apply_reload_patch(
             patch_plan=patch_plan,
             old_topology=old_topology,
             new_topology=new_topology,
+            **kwargs,
         )
     except Exception as exc:
         return exception_namespace_patch_result(exc)

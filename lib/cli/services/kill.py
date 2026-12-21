@@ -5,6 +5,7 @@ from ccbd.services.project_namespace import ProjectNamespaceController
 from ccbd.services.start_policy import CcbdStartPolicyStore
 from ccbd.system import utc_now
 from ccbd.socket_client import CcbdClient, CcbdClientError
+from ccbd.worker_lifecycle import WORKER_NOT_SETTLED
 from cli.context import CliContext
 from cli.services.kill_runtime.agent_cleanup import (
     extra_agent_dir_names as _extra_agent_dir_names_impl,
@@ -32,7 +33,9 @@ from cli.services.kill_runtime.reporting import (
     merge_cleanup_summaries as _merge_cleanup_summaries_impl,
     record_kill_report as _record_kill_report_impl,
     summary_from_stop_all_payload as _summary_from_stop_all_payload_impl,
+    unsettled_worker_warnings as _unsettled_worker_warnings,
 )
+from cli.services.kill_runtime.worker_gate import unsettled_workers as _unsettled_workers_impl
 from cli.kill_runtime.processes import is_pid_alive, terminate_pid_tree
 from runtime_accelerator.config import accelerator_socket_path
 from runtime_accelerator.ownership import recover_corrupt_runtime_accelerator_owner
@@ -74,6 +77,21 @@ def kill_project(context: CliContext, command: ParsedKillCommand):
         pass
     control_plane_pid_candidates = _collect_project_authority_pid_candidates(context.project.project_root)
     remote_summary = _request_remote_stop(context, force=command.force)
+    if remote_summary is not None and remote_summary.refused:
+        # The daemon kept a busy worker's pane, and with it the project's tmux server.
+        # Every local step below reaches that server, so its refusal ends the kill here.
+        return remote_summary
+    if not command.force and not (remote_summary is not None and remote_summary.state == 'unmounted'):
+        # No daemon vouches for the workers: this client's own gate decides before anything is torn down.
+        unsettled = _unsettled_workers(context)
+        if unsettled:
+            return KillSummary(
+                project_id=context.project.project_id,
+                state=WORKER_NOT_SETTLED,
+                socket_path=str(context.paths.ccbd_socket_path),
+                forced=False,
+                runtime_warnings=_unsettled_worker_warnings(unsettled),
+            )
     preparation = _prepare_local_shutdown(
         context,
         force=command.force,
@@ -192,6 +210,10 @@ def _request_remote_stop(context: CliContext, *, force: bool) -> KillSummary | N
         service_error_cls=CcbdServiceError,
         client_error_cls=CcbdClientError,
     )
+
+
+def _unsettled_workers(context: CliContext) -> dict[str, str]:
+    return _unsettled_workers_impl(context)
 
 
 def _prepare_local_shutdown(

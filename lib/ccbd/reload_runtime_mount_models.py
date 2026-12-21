@@ -214,6 +214,7 @@ def moved_result(
     moved_agents: tuple[str, ...],
     written_agents: tuple[str, ...],
     preserved_agents: tuple[str, ...],
+    summary: dict[str, object] | None = None,
 ) -> AdditiveRuntimeMountResult:
     return AdditiveRuntimeMountResult(
         status='moved',
@@ -222,6 +223,7 @@ def moved_result(
         runtime_authority_moved_agents=written_agents,
         preserved_runtime_unchanged_agents=preserved_agents,
         partial=False,
+        summary=summary,
         diagnostics={
             'reason': None,
             'runtime_authority_scope': 'moved_agents_only',

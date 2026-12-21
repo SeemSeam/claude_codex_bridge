@@ -21,12 +21,49 @@ def request_remote_stop(
         return None
     if handle is None or handle.client is None:
         return None
-    try:
-        record_shutdown_intent_fn(context, reason='kill')
-    except Exception:
-        if not force:
-            raise
-        return None
+
+    def _record_stop_intent():
+        """Record the keeper's intent, but only while the lifecycle carries the stop asked of this mount.
+
+        The daemon writes ``stop_all`` into the lifecycle when it accepts, at the generation of
+        the mount that was connected, and keeps both while it unmounts. Under the ownership lock
+        that is the proof of its acceptance when its reply is missing, and it is what keeps a
+        start that came since, a startup failure or a replacement mount from passing for it.
+        """
+        generation = getattr(getattr(getattr(handle, 'inspection', None), 'lease', None), 'generation', None)
+        generation = generation if isinstance(generation, int) and generation > 0 else None
+        return record_shutdown_intent_fn(context, reason='kill', stop_intent='stop_all', generation=generation)
+
+    def _accepted_stop():
+        """The daemon's acceptance, proven by the lifecycle when its reply did not arrive whole.
+
+        Without that proof the caller gates the workers itself before any local step.
+        """
+        if force:
+            return None
+        try:
+            accepted = _record_stop_intent()
+        except Exception:
+            accepted = False
+        if not accepted:
+            return None
+        return summary_from_stop_all_payload_fn(
+            {
+                'project_id': context.project.project_id,
+                'state': 'unmounted',
+                'socket_path': str(context.paths.ccbd_socket_path),
+                'forced': False,
+                'cleanup_summaries': [],
+            }
+        )
+
+    if force:
+        # A forced stop owes no worker anything: the intent goes first, so nothing mounts the
+        # project again while it is torn down, whatever becomes of this connection.
+        try:
+            record_shutdown_intent_fn(context, reason='kill')
+        except Exception:
+            return None
     try:
         stop_all_client = (
             ccbd_client_cls(context.paths.ccbd_socket_path, timeout_s=stop_all_timeout_s)
@@ -35,14 +72,27 @@ def request_remote_stop(
         )
         payload = stop_all_client.stop_all(force=force)
     except Exception as exc:
-        # Recording shutdown intent lets the project keeper close ccbd before
-        # this RPC reaches the socket.  Losing that transport is therefore a
-        # normal shutdown race, not a reason to abandon authoritative local
-        # cleanup.
+        accepted = _accepted_stop()
+        if accepted is not None:
+            return accepted  # The daemon accepted and is unmounting: the caller awaits it.
         if not force and not isinstance(exc, client_error_cls):
             raise
+        # A forced stop records its intent first, and that lets the daemon stop before this RPC
+        # reaches the socket. Losing that transport is then a normal shutdown race, not a reason
+        # to abandon authoritative local cleanup.
         return None
-    return summary_from_stop_all_payload_fn(payload)
+    if not isinstance(payload, dict) or not str(payload.get('state') or '').strip():
+        # Not an answer the teardown may rely on: a proven acceptance, or the caller's own gate.
+        return _accepted_stop()
+    summary = summary_from_stop_all_payload_fn(payload)
+    if not force and not summary.refused:
+        # The daemon accepted the stop, so the authority that owns the mount is unmounting the
+        # project. Only now may the keeper be told to let go, and only for that same stop.
+        try:
+            _record_stop_intent()
+        except Exception:
+            pass  # The stop is the daemon's own and under way; only the keeper hears of it late.
+    return summary
 
 
 def resolve_shutdown_summary(

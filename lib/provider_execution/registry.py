@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .base import ProviderExecutionAdapter
+from .managed_routing import route_managed_execution
 from provider_core.registry import (
     CORE_PROVIDER_NAMES,
     OPTIONAL_PROVIDER_NAMES,
@@ -23,7 +24,11 @@ class ProviderExecutionRegistry:
         provider = adapter.provider.strip().lower()
         if provider in self._adapters:
             raise ValueError(f'duplicate execution adapter: {provider}')
-        self._adapters[provider] = adapter
+        self._adapters[provider] = route_managed_execution(adapter)
+
+    def adapters(self) -> tuple[ProviderExecutionAdapter, ...]:
+        """Every registered adapter, routed ones included."""
+        return tuple(self._adapters.values())
 
     def get(self, provider: str) -> ProviderExecutionAdapter | None:
         return self._adapters.get(provider.strip().lower())

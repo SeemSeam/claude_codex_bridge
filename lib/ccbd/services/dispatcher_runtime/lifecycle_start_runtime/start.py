@@ -5,10 +5,13 @@ from dataclasses import replace
 from agents.models import AgentState
 from completion.models import CompletionConfidence, CompletionDecision, CompletionStatus
 from provider_core.registry import TEST_DOUBLE_PROVIDER_NAMES
+from provider_execution.dispatch_handoff import handoff_unknown_reply
+from provider_execution.service import StartRevoked
 
 from ccbd.api_models import JobRecord, JobStatus, TargetKind
 
 from ..context import build_job_runtime_context
+from ..dispatch_handoff import dispatch_handoff_evidence_for
 from ..records import append_event, append_job
 from ..reply_delivery import is_reply_delivery_job
 from ..reply_delivery_runtime.start_completion import (
@@ -36,31 +39,38 @@ def write_running_snapshot(dispatcher, running: JobRecord, *, started_at: str) -
     )
 
 
-def start_running_job(
+def mark_running_job(
     dispatcher,
     current: JobRecord,
     *,
     slot: QueuedTargetSlot,
-    started_at: str | None = None,
+    started_at: str,
 ) -> JobRecord:
-    started_at = started_at or dispatcher._clock()
     running = replace(current, status=JobStatus.RUNNING, updated_at=started_at)
     if dispatcher._message_bureau is not None:
         dispatcher._message_bureau.mark_attempt_started(running, started_at=started_at)
     append_job(dispatcher, running)
+    dispatcher._state.remove_queued_for(slot.target_kind, slot.target_name, running.job_id)
+    dispatcher._state.mark_active_for(running.target_kind, running.target_name, running.job_id)
     append_event(dispatcher, running, 'job_started', {'status': JobStatus.RUNNING.value}, timestamp=started_at)
     write_running_snapshot(dispatcher, running, started_at=started_at)
-    runtime_context = build_job_runtime_context(running, slot.runtime)
-    dispatcher._state.mark_active_for(running.target_kind, running.target_name, running.job_id)
     if slot.requires_runtime_sync:
         sync_runtime(dispatcher, running.agent_name, state=AgentState.BUSY)
+    return running
+
+
+def dispatch_running_job(dispatcher, running: JobRecord, *, slot: QueuedTargetSlot, started_at: str, token) -> JobRecord | None:
+    runtime_context = build_job_runtime_context(running, slot.runtime)
     submission = None
-    if dispatcher._execution_service is not None and should_start_execution(dispatcher, running, runtime_context):
+    if dispatcher._execution_service is not None:
         try:
             submission = dispatcher._execution_service.start(
                 running,
                 runtime_context=runtime_context,
+                **({'reservation': token} if token is not None else {}),
             )
+        except StartRevoked:
+            return None
         except Exception as exc:
             return fail_provider_start(dispatcher, running, exc, failed_at=dispatcher._clock())
     if is_reply_delivery_job(running) and dispatcher._execution_service is not None:
@@ -79,6 +89,13 @@ def fail_provider_start(dispatcher, running: JobRecord, exc: Exception, *, faile
         'provider': running.provider,
         'provider_start_error': str(exc),
     }
+    reply = ''
+    evidence = dispatch_handoff_evidence_for(dispatcher, running.job_id)
+    if evidence is not None and evidence.ambiguous:
+        # The adapter call raised while its dispatch outcome was unrecorded:
+        # the prompt may have reached the provider, so nothing may replay it.
+        diagnostics.update(evidence.diagnostics())
+        reply = handoff_unknown_reply(running, actor='agent')
     append_event(
         dispatcher,
         running,
@@ -91,7 +108,7 @@ def fail_provider_start(dispatcher, running: JobRecord, exc: Exception, *, faile
         status=CompletionStatus.FAILED,
         reason='provider_start_failed',
         confidence=CompletionConfidence.EXACT,
-        reply='',
+        reply=reply,
         anchor_seen=False,
         reply_started=False,
         reply_stable=False,
@@ -117,7 +134,8 @@ def should_start_execution(dispatcher, current: JobRecord, runtime_context) -> b
     backend_type = str(runtime_context.backend_type or '').strip().lower()
     if backend_type in {'headless', 'pty-backed'}:
         return True
-    return ':' in runtime_ref
+    scheme, _, target = runtime_ref.partition(':')
+    return bool(scheme.strip() and target.strip())
 
 
-__all__ = ['fail_provider_start', 'should_start_execution', 'start_running_job', 'write_running_snapshot']
+__all__ = ['dispatch_running_job', 'fail_provider_start', 'mark_running_job', 'should_start_execution', 'write_running_snapshot']

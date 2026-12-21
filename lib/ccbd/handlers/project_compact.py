@@ -11,6 +11,7 @@ from .project_clear import (
     _context_terminal_backend,
     _runtime_pane_id,
     _runtime_session_file,
+    _worker_pane_gate,
 )
 from .project_context import COMPACT_COMMANDS, send_context_command
 
@@ -72,6 +73,9 @@ def _compact_agent_context(app, *, backend, agent_name: str) -> dict[str, object
     runtime = app.registry.get(agent_name)
     if runtime is None:
         return {'agent': agent_name, 'status': 'skipped', 'reason': 'runtime_missing', 'provider': provider}
+    worker = _worker_pane_gate(app, agent_name=agent_name)
+    if worker is not None:
+        return worker
     if provider == 'dsh':
         session_file = _runtime_session_file(runtime)
         if session_file is None:

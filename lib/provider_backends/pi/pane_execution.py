@@ -169,6 +169,7 @@ class PiPaneExecutionAdapter:
         actor = _text(job.agent_name)
         state: dict[str, object] = {
             **(initial_guard_state('omp', prepared.backend, session_data) if self.provider == 'omp' else {}),
+            **({'omp_worker': True} if self.provider == 'omp' and session_data.get('omp_worker_signature') else {}),
             "mode": self.pane_mode,
             "provider": self.provider,
             "session_field_prefix": self.session_field_prefix,
@@ -551,6 +552,11 @@ class PiPaneExecutionAdapter:
                 if callable(send_key):
                     send_key(pane_id, "Escape")
                 return
+            if state.get('omp_worker'):
+                if state.get('task_native_transport'):
+                    from provider_backends.omp.worker import cancel_task
+                    cancel_task(state)
+                return
             interrupt_and_clear_runtime_target(backend, pane_id)
 
     def export_runtime_state(
@@ -720,6 +726,8 @@ def _dispatch_if_ready(
         native = dispatch(submission, state, now=now, append_dispatch=_append_dispatch)
         if native is not None:
             return native
+        if state.get('omp_worker'):
+            return replace(submission, runtime_state=state)
     if state.get('draft_guard_enabled'):
         if not allow_submission_send('omp', state):
             return replace(submission, runtime_state=state)

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import os
+import sys
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
@@ -15,7 +17,7 @@ from ccbd.services.dispatcher_runtime.detailer_replan_handoff import recover_det
 from ccbd.services.lifecycle import build_lifecycle, current_socket_inode
 from ccbd.startup_fence import StartupFenceError, validate_expected_startup_lifecycle
 from ccbd.startup_policy import CONTROL_PLANE_RPC_TIMEOUT_S
-from ccbd.stop_flow import build_shutdown_runtime_snapshots
+from ccbd.stop_flow import build_shutdown_runtime_snapshots, gate_workers, refused_stop
 from mailbox_kernel import MailboxKernelService
 from mailbox_runtime.targets import normalize_mailbox_owner_name
 from runtime_accelerator.lifecycle import maybe_start_runtime_accelerator, stop_runtime_accelerator
@@ -193,13 +195,26 @@ def heartbeat(app):
     started = monotonic()
     try:
         failures = ()
+        trim_due = False
         if _begin_maintenance_tick(app):
             try:
                 if full_heartbeat_due(app, started=started):
+                    deadline = getattr(app, '_idle_trim_at', None)
+                    if (deadline is not None and started < deadline < float('inf')
+                            and started >= app._idle_pressure_at and _memory_stalled()):
+                        app._idle_trim_at = started
                     failures = _heartbeat_failures(app)
                     app._last_full_heartbeat_at = started
+                if failures:
+                    app._idle_trim_at = None
+                deadline = getattr(app, '_idle_trim_at', None)
+                if deadline is not None and started >= deadline:
+                    trim_due = True
+                    app._idle_trim_at = None
             finally:
                 _end_maintenance_tick(app)
+        else:
+            app._idle_trim_at = None
         with app.ownership_guard.startup_lock():
             generation = int(getattr(app, 'startup_generation', 0) or 0)
             if generation > 0:
@@ -217,6 +232,14 @@ def heartbeat(app):
                 expected_daemon_instance_id=app.daemon_instance_id,
             )
             _record_heartbeat_failures_locked(app, failures=failures)
+        if trim_due and not hot_loop_work_pending(app):
+            state = getattr(app.dispatcher, '_state', None)
+            if state is not None and state.activity_generation == app._idle_generation:
+                app._idle_trim_at = float('inf')
+                try:
+                    _trim_idle_heap()
+                except (OSError, AttributeError, ImportError, RuntimeError, MemoryError):
+                    pass  # Optional allocator maintenance must not break the lease.
         return app.lease
     finally:
         duration = max(0.0, monotonic() - started)
@@ -246,12 +269,59 @@ def _end_maintenance_tick(app) -> None:
 
 def full_heartbeat_due(app, *, started: float) -> bool:
     if hot_loop_work_pending(app):
+        app._idle_trim_at = None
         return True
+    # One collection per quiet dispatch interval. Keep it off the socket
+    # request path and out of both maintenance and ownership locks.
+    state = getattr(getattr(app, 'dispatcher', None), '_state', None)
+    generation = getattr(state, 'activity_generation', None)
+    if generation is None or getattr(getattr(app, 'socket_server', None), '_runtime_bootstrap_active', False):
+        app._idle_trim_at = None
+    elif (getattr(app, '_idle_trim_at', None) is None
+          or generation != app._idle_generation):
+        app._idle_generation = generation
+        try:
+            seconds = int(os.getenv('CCB_CCBD_IDLE_TRIM_SECONDS', '600'))
+        except ValueError:
+            seconds = 600
+        app._idle_trim_at = started + min(max(seconds, 30), 86400) if seconds > 0 else float('inf')
+        app._idle_pressure_at = started + 30
     try:
         last = float(getattr(app, '_last_full_heartbeat_at', 0.0) or 0.0)
     except Exception:
         last = 0.0
     return started - last >= idle_full_heartbeat_interval_s()
+
+
+def _memory_stalled() -> bool:
+    # Only sample PSI on an existing full tick. Swap occupancy isn't pressure.
+    if sys.platform != 'linux' or os.getenv('CCB_CCBD_PRESSURE_TRIM') != '1':
+        return False
+    try:
+        with open('/proc/pressure/memory', 'rb') as pressure:
+            fields = pressure.readline(256).split()
+        if len(fields) >= 2 and fields[0] == b'some' and fields[1].startswith(b'avg10='):
+            return 10 <= float(fields[1][6:]) <= 100
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _trim_idle_heap() -> None:
+    import gc
+
+    gc.collect()
+    if sys.platform != 'linux':
+        return
+    # glibc can return free arena pages even when other blocks are still
+    # live. Never load an external allocator or touch a child process.
+    import ctypes
+
+    trim = getattr(ctypes.CDLL(None), 'malloc_trim', None)
+    if trim is not None:
+        trim.argtypes = [ctypes.c_size_t]
+        trim.restype = ctypes.c_int
+        trim(0)
 
 
 def idle_full_heartbeat_interval_s() -> float:
@@ -262,13 +332,26 @@ def idle_full_heartbeat_interval_s() -> float:
 
 
 def hot_loop_work_pending(app) -> bool:
-    execution_active = getattr(getattr(app, 'execution_service', None), '_active', None)
-    if isinstance(execution_active, dict) and execution_active:
+    execution = getattr(app, 'execution_service', None)
+    for name in ('_active', '_starting', '_polling', '_pending_replays'):
+        work = getattr(execution, name, None)
+        if isinstance(work, dict) and work:
+            return True
+    dispatcher = getattr(app, 'dispatcher', None)
+    if getattr(dispatcher, '_reply_projection_pending', False):
         return True
-    dispatcher_state = getattr(getattr(app, 'dispatcher', None), '_state', None)
+    dispatcher_state = getattr(dispatcher, '_state', None)
     if dispatcher_state is None:
         return False
     try:
+        layout = getattr(dispatcher, '_layout', None)
+        if layout is not None:
+            for name in ('pending-admission.json', 'pending-terminal.json'):
+                try:
+                    (layout.ccbd_dir / name).lstat()
+                except FileNotFoundError:
+                    continue
+                return True
         if dispatcher_state.active_items():
             return True
     except Exception:
@@ -361,6 +444,9 @@ def _mark_current_daemon_unmounted_locked(app):
 
 
 def release_backend_ownership(app, *, desired_state: str | None = None):
+    coordinator = getattr(getattr(app, 'dispatcher', None), '_residency', None)
+    if coordinator is not None:
+        coordinator.close()
     stop_runtime_accelerator(getattr(app, 'runtime_accelerator', None))
     app.runtime_accelerator = None
     lease = None
@@ -436,13 +522,25 @@ def prepare_project_stop(
     trigger: str,
     reason: str,
 ):
+    settled_workers = None
+    if not force:
+        # A graceful stop is refused before anything is stopped. The gate runs under the
+        # dispatcher's chain lock, so no job is admitted or dispatched, and no worker woken,
+        # between a worker's answer and the lifecycle turning stopping, which ends both.
+        dispatcher = app.dispatcher
+        with getattr(dispatcher, '_chain_transition_lock', None) or nullcontext():
+            settled_workers, unsettled = gate_workers(paths=app.paths, registry=app.registry, dispatcher=dispatcher)
+            if unsettled:
+                # Nothing was stopped: this daemon stays mounted and keeps serving, and the
+                # worker keeps its task, its reply and its ack.
+                return refused_stop(project_id=app.project_id, paths=app.paths, unsettled=unsettled), ()
+            app.project_stop_requested = True
+            _mark_lifecycle_stopping(app, shutdown_intent=reason)
+    else:
+        app.project_stop_requested = True
+        _mark_lifecycle_stopping(app, shutdown_intent=reason)
+    _quiesce_dispatcher(app)
     terminated_jobs = ()
-    app.project_stop_requested = True
-    _mark_lifecycle_stopping(app, shutdown_intent=reason)
-    try:
-        app.dispatcher.disable_auto_reply_delivery()
-    except Exception:
-        pass
     try:
         terminated_jobs = app.dispatcher.terminate_nonterminal_jobs(
             shutdown_reason=reason,
@@ -451,7 +549,7 @@ def prepare_project_stop(
     except Exception:
         terminated_jobs = ()
     try:
-        execution = app.runtime_supervisor.stop_all(force=force)
+        execution = app.runtime_supervisor.stop_all(force=force, settled_workers=settled_workers)
     except Exception as exc:
         record_shutdown_report(
             app,
@@ -471,6 +569,17 @@ def prepare_project_stop(
     return execution, terminated_jobs
 
 
+def _quiesce_dispatcher(app) -> None:
+    """Fence the dispatcher: no worker is woken again and no reply is delivered on completion."""
+    coordinator = getattr(getattr(app, 'dispatcher', None), '_residency', None)
+    if coordinator is not None:
+        coordinator.close()
+    try:
+        app.dispatcher.disable_auto_reply_delivery()
+    except Exception:
+        pass
+
+
 def finalize_project_stop(
     app,
     *,
@@ -482,6 +591,10 @@ def finalize_project_stop(
     clear_start_policy: bool,
 ) -> None:
     summary = execution.summary
+    if summary.unsettled_workers:
+        # A worker refused the graceful stop and nothing was stopped. This daemon remains the
+        # project's mounted authority: its lease, socket and start policy all stay.
+        return
     app.project_stop_requested = True
     app.lease = release_backend_ownership(app, desired_state='stopped')
     if clear_start_policy:

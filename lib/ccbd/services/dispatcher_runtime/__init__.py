@@ -17,12 +17,11 @@ from .shutdown import terminate_nonterminal_jobs
 from .runtime_state import sync_runtime
 from .state import DispatcherState
 from .submission_models import _JobDraft, _message_for_agent, _SubmissionPlan
-from .submission_recording import _append_submission_job, _build_job_record, _enqueue_submitted_job, _submit_plan
+from .submission_recording import _append_submission_job, _build_job_record, _submit_plan
 
 __all__ = [
     '_append_submission_job',
     '_build_job_record',
-    '_enqueue_submitted_job',
     '_JobDraft',
     '_message_for_agent',
     '_SubmissionPlan',

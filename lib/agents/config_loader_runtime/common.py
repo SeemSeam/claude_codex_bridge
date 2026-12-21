@@ -28,6 +28,7 @@ ALLOWED_TOP_LEVEL_KEYS = {
     'loop',
     'config_ui',
     'runtime',
+    'residency',
 }
 ALLOWED_PROVIDER_PROFILE_KEYS = {
     'mode',

@@ -26,6 +26,8 @@ class DispatcherState(
             self._ensure_queue((TargetKind.AGENT, str(name)))
         self._job_index: dict[str, TargetSlot] = {}
         self._active_jobs: dict[TargetSlot, str] = {}
+        # Even a job completed entirely between heartbeats ends the idle interval.
+        self.activity_generation = 0
 
     def _ensure_queue(self, slot: TargetSlot) -> TargetQueue:
         queue = self._queues.get(slot)

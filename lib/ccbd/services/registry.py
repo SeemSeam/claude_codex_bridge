@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import fields, replace
+from datetime import datetime, timezone
 from threading import RLock
 
 from agents.models import AgentRuntime, AgentSpec, AgentState, normalize_agent_name
@@ -24,6 +25,7 @@ _STATE_MUTATION_FIELDS = frozenset(
         'restart_count',
         'recovery_failure_count',
         'last_seen_at',
+        'dispatch_idle_since',
         'last_reconcile_at',
         'last_failure_reason',
         'lifecycle_state',
@@ -154,6 +156,22 @@ class AgentRegistry:
     ) -> AgentRuntime:
         self.spec_for(runtime.agent_name)
         current = existing if existing is not None else self._get_locked(runtime.agent_name)
+        # Derive under the registry lock. Neither a heartbeat nor a stale caller's
+        # copy of the timestamp should change the idle interval or force a write.
+        since = None
+        if runtime.state is AgentState.IDLE and runtime.queue_depth == 0:
+            if (current is not None and current.state is AgentState.IDLE and current.queue_depth == 0
+                    and current.runtime_generation == runtime.runtime_generation
+                    and current.binding_generation == runtime.binding_generation
+                    and current.provider == runtime.provider and current.session_ref == runtime.session_ref
+                    and current.started_at == runtime.started_at
+                    and current.runtime_pid == runtime.runtime_pid and current.pid == runtime.pid
+                    and current.session_id == runtime.session_id):
+                since = current.dispatch_idle_since
+            else:
+                since = datetime.now(timezone.utc).isoformat()
+        if runtime.dispatch_idle_since != since:
+            runtime = replace(runtime, dispatch_idle_since=since)
         changed_fields = _changed_runtime_fields(current, runtime)
         if current is not None and not changed_fields:
             return current

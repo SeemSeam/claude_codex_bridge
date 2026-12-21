@@ -1,431 +1,888 @@
 from __future__ import annotations
 
-import json
-import re
-import stat
-import time
-from collections import defaultdict
+from collections import defaultdict, deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
+import secrets
+import threading
+import time
+from typing import Callable
 
+from resource_usage.discovery import ResourceProject, resolve_project
 from storage.locks import file_lock
-from storage.paths import PathLayout
-from storage_classification import summarize_storage
 
-DEFAULT_HISTORY_RETENTION_DAYS = 30
-ALLOWED_HISTORY_RETENTION_DAYS = frozenset({7, 30, 90})
+from .agent_history_guards import (
+    ALLOWED_HISTORY_RETENTION_DAYS,
+    DEFAULT_HISTORY_RETENTION_DAYS,
+    HISTORY_WINDOW_DAYS,
+    FileVersion,
+    ProtectedReferences,
+    TranscriptRecord,
+    check_no_symlink_between,
+    collect_protected_references,
+    dir_identity,
+    discover_known_agents,
+    effective_runtime_root,
+    inspect_agent_runtime,
+    is_symlink_lstat,
+    lexical_path,
+    matches_protected_reference,
+    normalize_agent_name_strict,
+    project_untrusted_reason,
+    require_stopped_and_idle_project,
+    safe_unlink_verified,
+    scan_managed_transcripts,
+    validate_retention_days,
+)
+from .history_evidence import verify_provider
+from .history_retention import HistoryPolicy, latest_paths
+from .history_pins import (
+    load_history_pins,
+    session_key,
+    store_history_pins,
+    transcript_fingerprint,
+    validate_session_key,
+)
 
-_CONTROL_SESSION_RE = re.compile(r'^\.(?P<provider>[^-]+)-(?P<agent>.+)-session$')
+PREVIEW_TTL_SECONDS = 120.0
+PREVIEW_MAX_ENTRIES = 16
+PREVIEW_MAX_CANDIDATES = 200
+AUDIT_MAX_ENTRIES = 100
+
+_PIN_SCOPE_POLICY = HistoryPolicy('age', DEFAULT_HISTORY_RETENTION_DAYS, 1, 'all')
 
 
-def scan_agent_history(
-    context_or_layout,
-    *,
-    retention_days: int = DEFAULT_HISTORY_RETENTION_DAYS,
-    agent: str | None = None,
-    now: datetime | float | None = None,
-) -> dict[str, object]:
-    layout = _layout_from_context(context_or_layout)
-    state = _collect_history_state(
-        layout,
-        retention_days=_validated_retention_days(retention_days),
-        agent=_normalized_agent(agent),
-        now_epoch=_now_epoch(now),
-    )
-    return _public_scan_payload(state)
+@dataclass(frozen=True)
+class _ScopeRow:
+    item: TranscriptRecord
+    key: str
+    activity_ns: int
+    status: str
+    latest: bool
+    current: bool
+    meta_sha256: str | None
 
 
-def cleanup_agent_history(
-    context_or_layout,
-    *,
-    retention_days: int = DEFAULT_HISTORY_RETENTION_DAYS,
-    agent: str | None = None,
-    now: datetime | float | None = None,
-) -> dict[str, object]:
-    layout = _layout_from_context(context_or_layout)
-    retention = _validated_retention_days(retention_days)
-    selected_agent = _normalized_agent(agent)
-    now_epoch = _now_epoch(now)
-    deleted: list[dict[str, object]] = []
-    skipped: list[dict[str, object]] = []
+@dataclass(frozen=True)
+class _HistoryScope:
+    protected: ProtectedReferences
+    evidence_digest: str
+    hashes: dict[Path, str]
+    roots: dict[Path, Path]
+    summary: dict[str, dict[str, object]]
+    eligible: list[TranscriptRecord]
+    total: int
+    newest: set[Path]
+    rows: tuple[_ScopeRow, ...]
+    pins: dict[str, frozenset[str]]
 
-    # Use the lifecycle guard so project startup/recovery cannot replace provider
-    # homes while the cleanup snapshot is being validated and applied. Running
-    # providers do not take this lock, so current bindings, the retention window,
-    # and the newest-transcript fallback remain the deletion safety boundary.
-    with file_lock(layout.ccbd_dir / 'startup.lock'):
-        state = _collect_history_state(
-            layout,
-            retention_days=retention,
-            agent=selected_agent,
-            now_epoch=now_epoch,
-        )
-        protected = _protected_session_references(layout)
-        for candidate in state['candidates']:
-            path = Path(str(candidate['path']))
-            agent_name = str(candidate['agent'])
-            provider = str(candidate['provider'])
-            if _matches_protected_reference(path, protected.get(agent_name, {})):
-                skipped.append(_skip(candidate, 'current_session_binding'))
+
+@dataclass(frozen=True)
+class _PreviewCandidate:
+    candidate_id: str
+    provider: str
+    path: Path
+    rel_path: str
+    size_bytes: int
+    mtime: float
+    modified_at: str
+    version: FileVersion
+    meta_sha256: str
+
+
+@dataclass(frozen=True)
+class _PreviewRecord:
+    preview_id: str
+    created_at_epoch: float
+    expires_at_epoch: float
+    cutoff_epoch: float | None
+    project_root: Path
+    project_id: str
+    project_root_id: tuple[int, int]
+    ccb_dir_id: tuple[int, int]
+    runtime_root_id: tuple[int, int]
+    agent: str
+    policy: HistoryPolicy
+    protected_digest: str
+    lineage_digest: str
+    eligible_digest: str
+    candidates: dict[str, _PreviewCandidate]
+
+
+class HistoryManager:
+    """Project-bound, read-safe history scanner and two-phase verified cleanup manager."""
+
+    def __init__(
+        self,
+        project_root: Path,
+        *,
+        clock: Callable[[], datetime | float] | None = None,
+        preview_ttl_s: float = PREVIEW_TTL_SECONDS,
+        max_previews: int = PREVIEW_MAX_ENTRIES,
+        max_candidates: int = PREVIEW_MAX_CANDIDATES,
+        inspect_daemon_fn: Callable | None = None,
+    ) -> None:
+        self._project_root = Path(project_root)
+        self._clock = clock or time.time
+        self._preview_ttl_s = max(1.0, float(preview_ttl_s))
+        self._max_previews = max(1, int(max_previews))
+        self._max_candidates = max(1, int(max_candidates))
+        self._inspect_daemon_fn = inspect_daemon_fn
+        self._lock = threading.RLock()
+        self._previews: dict[str, _PreviewRecord] = {}
+        self._audit: deque[dict[str, object]] = deque(maxlen=AUDIT_MAX_ENTRIES)
+
+    def scan(
+        self, *, mode: str = 'age', retention_days: int = 7, keep_last: int = 1, provider: str = 'all',
+    ) -> dict[str, object]:
+        """Metadata-only prescreen; the preview additionally verifies activity and lineage."""
+        policy = HistoryPolicy(mode, retention_days, keep_last, provider)
+        project = self._resolve_bound_project()
+        runtime_root = effective_runtime_root(project)
+        now_epoch = _now_epoch(self._clock())
+
+        errors: dict[str, int] = dict(project.errors_by_reason)
+        protected = collect_protected_references(project, runtime_root)
+        _merge_errors(errors, protected.errors_by_reason)
+
+        transcripts, pair_blocks, scan_errors, incomplete = scan_managed_transcripts(runtime_root)
+        _merge_errors(errors, scan_errors)
+
+        known_agents = discover_known_agents(runtime_root, protected, errors)
+        by_agent: dict[str, list[TranscriptRecord]] = defaultdict(list)
+        available_providers: set[str] = set()
+        for item in transcripts:
+            known_agents.add(item.agent)
+            available_providers.add(item.provider)
+            if not policy.includes(item.provider):
                 continue
-            try:
-                metadata = path.lstat()
-            except OSError:
-                skipped.append(_skip(candidate, 'path_missing'))
+            by_agent[item.agent].append(item)
+
+        project_block = project_untrusted_reason(project)
+        pins = load_history_pins(project.ccb_dir) if not project_block else {}
+
+        agent_rows: list[dict[str, object]] = []
+        for agent_name in sorted(known_agents):
+            items = by_agent.get(agent_name, [])
+            if policy.provider != 'all' and not items:
                 continue
-            if not stat.S_ISREG(metadata.st_mode) or path.is_symlink():
-                skipped.append(_skip(candidate, 'not_regular_file'))
-                continue
-            if metadata.st_mtime >= float(state['cutoff_epoch']):
-                skipped.append(_skip(candidate, 'inside_retention_window'))
-                continue
-            if not _is_managed_transcript_path(layout, path, agent=agent_name, provider=provider):
-                skipped.append(_skip(candidate, 'path_outside_managed_transcript_allowlist'))
-                continue
-            try:
-                path.unlink()
-            except OSError as exc:
-                skipped.append(_skip(candidate, f'delete_failed:{type(exc).__name__}'))
-                continue
-            deleted.append(
+            providers = sorted({item.provider for item in items})
+            runtime_info = inspect_agent_runtime(runtime_root, agent_name, check_pids=False)
+            agent_hibernated = runtime_info.hibernated or agent_name in protected.hibernated_agents
+
+            pair_block_reason = {
+                provider: _scan_provider_block_reason(
+                    agent=agent_name,
+                    provider=provider,
+                    project_block=project_block,
+                    runtime_info=runtime_info,
+                    agent_hibernated=agent_hibernated,
+                    protected=protected,
+                    pair_blocks=pair_blocks,
+                )
+                for provider in providers
+            }
+            agent_blocked_reason = _agent_window_blocked_reason(
+                providers=providers,
+                project_block=project_block,
+                runtime_info=runtime_info,
+                agent_hibernated=agent_hibernated,
+                pair_block_reason=pair_block_reason,
+            )
+
+            newest = latest_paths(items, 1)
+            agent_pins = pins.get(agent_name)
+            pinned_paths = {
+                item.path for item in items
+                if session_key(project.project_id, agent_name, item.provider, item.rel_path) in agent_pins
+            } if agent_pins else set()
+
+            def summarize(cutoff: float | None, keep: set[Path]) -> dict[str, object]:
+                protected_count = protected_bytes = 0
+                recent_count = recent_bytes = 0
+                candidate_count = candidate_bytes = 0
+
+                for item in items:
+                    is_protected = (
+                        item.version.nlink != 1
+                        or item.path in keep
+                        or item.path in pinned_paths
+                        or matches_protected_reference(item, protected)
+                    )
+                    if is_protected:
+                        protected_count += 1
+                        protected_bytes += item.size_bytes
+                    elif cutoff is not None and item.mtime >= cutoff:
+                        recent_count += 1
+                        recent_bytes += item.size_bytes
+                    elif pair_block_reason.get(item.provider) is not None:
+                        protected_count += 1
+                        protected_bytes += item.size_bytes
+                    else:
+                        candidate_count += 1
+                        candidate_bytes += item.size_bytes
+
+                return {
+                    'protected_count': protected_count,
+                    'protected_bytes': protected_bytes,
+                    'recent_count': recent_count,
+                    'recent_bytes': recent_bytes,
+                    'candidate_count': candidate_count,
+                    'candidate_bytes': candidate_bytes,
+                    'blocked_reason': agent_blocked_reason,
+                }
+
+            windows = {str(days): summarize(now_epoch - days * 86400, newest) for days in HISTORY_WINDOW_DAYS}
+            selection = windows.get(str(policy.retention_days)) if policy.keep_last == 1 else None
+            if selection is None:
+                selection = summarize(policy.cutoff(now_epoch), latest_paths(items, policy.keep_last))
+
+            agent_rows.append(
                 {
                     'agent': agent_name,
-                    'provider': provider,
-                    'path': str(path),
-                    'bytes_removed': int(metadata.st_size),
-                    'modified_at': _iso_from_epoch(metadata.st_mtime),
+                    'providers': providers,
+                    'provider_blocks': {key: reason for key, reason in pair_block_reason.items() if reason},
+                    'status': runtime_info.status,
+                    'history_bytes': sum(item.size_bytes for item in items),
+                    'history_count': len(items),
+                    'windows': windows,
+                    'selection': selection,
                 }
             )
 
-        refreshed = _collect_history_state(
-            layout,
-            retention_days=retention,
-            agent=selected_agent,
+        return {
+            'coverage': 'partial' if (incomplete or bool(errors)) else 'complete',
+            'generated_at': _iso_from_epoch(now_epoch),
+            'errors_by_reason': dict(sorted(errors.items())),
+            'available_providers': sorted(available_providers),
+            'agents': agent_rows,
+        }
+
+    def preview(
+        self, agent: str, retention_days: int, *, mode: str | None = None, keep_last: int = 1, provider: str = 'all',
+    ) -> dict[str, object]:
+        """Generate a short-lived, single-use, project-bound preview batch for one agent."""
+        agent_name = normalize_agent_name_strict(agent)
+        if mode is None:
+            validate_retention_days(retention_days)
+            mode = 'age'
+        policy = HistoryPolicy(mode, retention_days, keep_last, provider)
+
+        now_epoch = _now_epoch(self._clock())
+        project, runtime_root, scope = self._review_scope(agent_name, policy, now_epoch)
+
+        has_more = len(scope.eligible) > self._max_candidates
+        batch = scope.eligible[: self._max_candidates]
+        record, candidates_by_id = self._stage_preview(
+            project=project,
+            runtime_root=runtime_root,
+            agent_name=agent_name,
+            policy=policy,
+            scope=scope,
+            batch=batch,
+            now_epoch=now_epoch,
+        )
+        public_candidates: list[dict[str, object]] = [
+            {
+                'id': cid,
+                'provider': cand.provider,
+                'modified_at': cand.modified_at,
+                'size_bytes': cand.size_bytes,
+                'latest': cand.path in scope.newest,
+            }
+            for cid, cand in candidates_by_id.items()
+        ]
+        return {
+            'preview_id': record.preview_id,
+            'expires_at': _iso_from_epoch(record.expires_at_epoch),
+            'agent': agent_name,
+            'retention_days': policy.retention_days,
+            'mode': policy.mode,
+            'keep_last': policy.keep_last,
+            'provider': policy.provider,
+            'provider_summary': scope.summary,
+            'retained_count': scope.total - len(batch),
+            'latest_included': any(item.path in scope.newest for item in batch),
+            'candidates': public_candidates,
+            'has_more': has_more,
+        }
+
+    def tree_preview(self, agent: str, policy: HistoryPolicy) -> dict[str, object]:
+        """List every managed transcript of one agent, bound to a single-use preview like preview().
+
+        ``candidate_id`` is null for every row cleanup() must skip: protected, retained, pinned,
+        unverified and over-batch (``limit``) rows. ``key`` is stable across reviews and managers;
+        ``fingerprint`` follows the file version and verified evidence hash.
+        """
+        agent_name = normalize_agent_name_strict(agent)
+        now_epoch = _now_epoch(self._clock())
+        project, runtime_root, scope = self._review_scope(agent_name, policy, now_epoch)
+
+        has_more = len(scope.eligible) > self._max_candidates
+        record, candidates = self._stage_preview(
+            project=project,
+            runtime_root=runtime_root,
+            agent_name=agent_name,
+            policy=policy,
+            scope=scope,
+            batch=scope.eligible[: self._max_candidates],
             now_epoch=now_epoch,
         )
 
-    return {
-        'schema_version': 1,
-        'status': 'ok',
-        'retention_days': retention,
-        'agent': selected_agent or 'all',
-        'deleted_count': len(deleted),
-        'deleted_bytes': sum(int(item['bytes_removed']) for item in deleted),
-        'skipped_count': len(skipped),
-        'deleted': deleted,
-        'skipped': skipped,
-        'scan': _public_scan_payload(refreshed),
-    }
+        candidate_ids = {cand.path: cid for cid, cand in candidates.items()}
+        sessions: list[dict[str, object]] = []
+        for row in scope.rows:
+            status = row.status
+            candidate_id = candidate_ids.get(row.item.path) if status == 'eligible' else None
+            if status == 'eligible' and candidate_id is None:
+                status = 'limit'
+            sessions.append(
+                {
+                    'key': row.key,
+                    'fingerprint': transcript_fingerprint(row.item.version, row.meta_sha256),
+                    'provider': row.item.provider,
+                    'modified_at': _iso_from_epoch(row.activity_ns / 1e9),
+                    'size_bytes': row.item.size_bytes,
+                    'latest': row.latest,
+                    'current': row.current,
+                    'pinned': status == 'pinned',
+                    'status': status,
+                    'candidate_id': candidate_id,
+                }
+            )
+        return {'preview_id': record.preview_id, 'has_more': has_more, 'sessions': sessions}
+
+    def set_tree_pin(self, agent: str, key: str, pinned: bool) -> None:
+        """Persist or clear one transcript pin under startup.lock; a pin only ever adds protection."""
+        agent_name = normalize_agent_name_strict(agent)
+        session_key = validate_session_key(key)
+        if type(pinned) is not bool:
+            raise ValueError('invalid_pin_flag: pinned must be a boolean')
+
+        # Pre-lock checks so rejected requests do not create startup.lock
+        project, runtime_root = self._require_trusted_project()
+        binding = _capture_binding(project, runtime_root)
+        layout = require_stopped_and_idle_project(
+            project,
+            runtime_root,
+            agent_name,
+            inspect_daemon_fn=self._inspect_daemon_fn,
+        )
+
+        ccbd_dir = layout.ccbd_dir
+        lock_path = ccbd_dir / 'startup.lock'
+        if is_symlink_lstat(ccbd_dir) or is_symlink_lstat(lock_path):
+            raise RuntimeError('symlink_detected: project lock path is a symlink')
+
+        with file_lock(lock_path):
+            project, runtime_root = self._require_trusted_project()
+            if _binding_changed(binding, project, runtime_root):
+                raise RuntimeError('project_binding_mismatch: project root or identity changed before the pin was stored')
+            require_stopped_and_idle_project(
+                project,
+                runtime_root,
+                agent_name,
+                inspect_daemon_fn=self._inspect_daemon_fn,
+            )
+            scope = self._evaluate_scope(
+                project=project,
+                runtime_root=runtime_root,
+                agent_name=agent_name,
+                cutoff_epoch=_PIN_SCOPE_POLICY.cutoff(_now_epoch(self._clock())),
+                policy=_PIN_SCOPE_POLICY,
+            )
+            live_keys = {row.key for row in scope.rows}
+            if session_key not in live_keys:
+                raise ValueError('unknown_session_key: key does not identify a transcript of this agent')
+            # A pin without a transcript protects nothing; drop those of the agent being written.
+            agent_pins = scope.pins.get(agent_name, frozenset()) & live_keys
+            agent_pins = (agent_pins | {session_key}) if pinned else (agent_pins - {session_key})
+            pins = dict(scope.pins)
+            if agent_pins:
+                pins[agent_name] = agent_pins
+            else:
+                pins.pop(agent_name, None)
+            store_history_pins(project.ccb_dir, pins)
+
+    def cleanup(self, preview_id: str, ids: list[str], *, confirm_clear_all: bool = False) -> dict[str, object]:
+        """Re-verify previewed candidates under startup.lock and delete only explicitly selected items."""
+        cleaned_preview_id = _validate_preview_id(preview_id)
+        selected_ids = _validate_candidate_ids(ids)
+
+        now_epoch = _now_epoch(self._clock())
+        with self._lock:
+            record = self._previews.pop(cleaned_preview_id, None)
+            self._evict_expired_locked(now_epoch)
+
+        if record is None:
+            raise RuntimeError('preview_not_found: preview token is unknown or already consumed')
+        if now_epoch > record.expires_at_epoch:
+            raise RuntimeError('preview_expired: preview token has expired')
+        clearing = record.policy.mode == 'clear_all'
+        if confirm_clear_all is not clearing:
+            raise ValueError('history_confirmation_mismatch: confirmation must match the previewed mode')
+        if clearing and len(selected_ids) != len(record.candidates):
+            raise ValueError('history_incomplete_selection: clear all requires the entire verified batch')
+        for cid in selected_ids:
+            if cid not in record.candidates:
+                raise RuntimeError('candidate_not_in_preview: requested candidate id is not in preview')
+
+        # Pre-lock checks so rejected requests do not create startup.lock
+        project, runtime_root = self._verify_project_binding(record)
+        layout = require_stopped_and_idle_project(
+            project,
+            runtime_root,
+            record.agent,
+            inspect_daemon_fn=self._inspect_daemon_fn,
+        )
+
+        ccbd_dir = layout.ccbd_dir
+        lock_path = ccbd_dir / 'startup.lock'
+        if is_symlink_lstat(ccbd_dir) or is_symlink_lstat(lock_path):
+            raise RuntimeError('symlink_detected: project lock path is a symlink')
+
+        with file_lock(lock_path):
+            if _now_epoch(self._clock()) > record.expires_at_epoch:
+                raise RuntimeError('preview_expired: preview token expired before execution')
+
+            locked_project, locked_runtime_root = self._verify_project_binding(record)
+            require_stopped_and_idle_project(
+                locked_project,
+                locked_runtime_root,
+                record.agent,
+                inspect_daemon_fn=self._inspect_daemon_fn,
+            )
+
+            scope = self._evaluate_scope(
+                project=locked_project,
+                runtime_root=locked_runtime_root,
+                agent_name=record.agent,
+                cutoff_epoch=record.cutoff_epoch,
+                policy=record.policy,
+            )
+
+            current_by_path = {item.path: item for item in scope.eligible}
+            for cid in selected_ids:
+                cand = record.candidates[cid]
+                current_item = current_by_path.get(cand.path)
+                if current_item is None:
+                    raise RuntimeError('candidate_modified_or_missing: selected candidate is no longer eligible')
+                if not check_no_symlink_between(scope.roots[cand.path], cand.path):
+                    raise RuntimeError('symlink_detected: candidate path or parent became a symlink')
+                if current_item.version.nlink != 1:
+                    raise RuntimeError('hardlink_not_allowed: hard-linked transcripts cannot be deleted')
+                if current_item.version != cand.version:
+                    raise RuntimeError('candidate_modified_or_missing: selected candidate changed since preview')
+                if scope.hashes.get(cand.path) != cand.meta_sha256:
+                    raise RuntimeError('candidate_modified_or_missing: selected candidate changed since preview')
+
+            if (
+                scope.protected.snapshot_digest != record.protected_digest
+                or scope.evidence_digest != record.lineage_digest
+                or _eligible_digest(scope.eligible) != record.eligible_digest
+            ):
+                raise RuntimeError('preview_preflight_changed: history scope or bindings changed since preview')
+            if _now_epoch(self._clock()) > record.expires_at_epoch:
+                raise RuntimeError('preview_expired: preview expired during revalidation')
+            if clearing:
+                # Never let client ordering bring the newest conversation forward on partial failure.
+                selected_ids = list(record.candidates)
+
+            deleted_count = deleted_bytes = skipped_count = failed_count = unprocessed_count = 0
+            stopped_reason: str | None = None
+            audit_entries: list[dict[str, object]] = []
+
+            for idx, cid in enumerate(selected_ids):
+                cand = record.candidates[cid]
+                ok, err_reason = safe_unlink_verified(scope.roots[cand.path], cand.path, cand.version, cand.meta_sha256)
+                if ok:
+                    deleted_count += 1
+                    deleted_bytes += cand.size_bytes
+                    audit_entries.append({'id': cid, 'provider': cand.provider, 'outcome': 'deleted', 'logical_bytes': cand.size_bytes})
+                    continue
+
+                reason = err_reason or 'candidate_modified_or_missing'
+                if deleted_count == 0:
+                    raise RuntimeError(f'{reason}: candidate changed or failed verification before deletion')
+
+                stopped_reason = reason
+                if reason == 'delete_failed':
+                    failed_count += 1
+                    outcome = 'failed'
+                else:
+                    skipped_count += 1
+                    outcome = 'skipped'
+                audit_entries.append({'id': cid, 'provider': cand.provider, 'outcome': outcome, 'reason': reason, 'logical_bytes': 0})
+                for remaining_id in selected_ids[idx + 1 :]:
+                    unprocessed_count += 1
+                    skipped_count += 1
+                    audit_entries.append(
+                        {
+                            'id': remaining_id,
+                            'provider': record.candidates[remaining_id].provider,
+                            'outcome': 'unprocessed',
+                            'reason': 'stopped_after_mid_execution_change',
+                            'logical_bytes': 0,
+                        }
+                    )
+                break
+
+        audit_event: dict[str, object] = {
+            'observed_at': _iso_from_epoch(_now_epoch(self._clock())),
+            'preview_id': record.preview_id,
+            'agent': record.agent,
+            'retention_days': record.policy.retention_days,
+            'mode': record.policy.mode,
+            'keep_last': record.policy.keep_last,
+            'provider': record.policy.provider,
+            'deleted_count': deleted_count,
+            'deleted_bytes': deleted_bytes,
+            'skipped_count': skipped_count,
+            'failed_count': failed_count,
+            'unprocessed_count': unprocessed_count,
+            'stopped_reason': stopped_reason,
+            'entries': audit_entries,
+        }
+        with self._lock:
+            self._audit.append(audit_event)
+
+        result: dict[str, object] = {
+            'deleted_count': deleted_count,
+            'deleted_bytes': deleted_bytes,
+            'skipped_count': skipped_count,
+            'failed_count': failed_count,
+            'unprocessed_count': unprocessed_count,
+            'bytes_note': 'logical_bytes_not_reclaimed_blocks',
+            'audit': audit_entries,
+        }
+        if stopped_reason is not None:
+            result['stopped_reason'] = stopped_reason
+        return result
+
+    def audit_entries(self) -> list[dict[str, object]]:
+        with self._lock:
+            return [dict(entry) for entry in self._audit]
+
+    def _resolve_bound_project(self) -> ResourceProject:
+        return resolve_project(self._project_root, str(self._project_root))
+
+    def _review_scope(
+        self, agent_name: str, policy: HistoryPolicy, now_epoch: float,
+    ) -> tuple[ResourceProject, Path, _HistoryScope]:
+        """Admit one agent review: stopped and idle project, then its verified scope for ``policy``."""
+        project = self._resolve_bound_project()
+        runtime_root = effective_runtime_root(project)
+        require_stopped_and_idle_project(
+            project,
+            runtime_root,
+            agent_name,
+            inspect_daemon_fn=self._inspect_daemon_fn,
+        )
+        scope = self._evaluate_scope(
+            project=project,
+            runtime_root=runtime_root,
+            agent_name=agent_name,
+            cutoff_epoch=policy.cutoff(now_epoch),
+            policy=policy,
+        )
+        if len(scope.eligible) > self._max_candidates and policy.mode == 'clear_all':
+            raise RuntimeError('history_clear_limit: reduce history with age or count before clearing')
+        return project, runtime_root, scope
+
+    def _stage_preview(
+        self, *, project: ResourceProject, runtime_root: Path, agent_name: str, policy: HistoryPolicy,
+        scope: _HistoryScope, batch: list[TranscriptRecord], now_epoch: float,
+    ) -> tuple[_PreviewRecord, dict[str, _PreviewCandidate]]:
+        """Bind one verified batch to a short-lived single-use token that cleanup() consumes once."""
+        candidates_by_id: dict[str, _PreviewCandidate] = {}
+        for item in batch:
+            meta_sha256 = scope.hashes[item.path]
+            cid = f'cand-{secrets.token_urlsafe(12)}'
+            candidates_by_id[cid] = _PreviewCandidate(
+                candidate_id=cid,
+                provider=item.provider,
+                path=item.path,
+                rel_path=item.rel_path,
+                size_bytes=item.size_bytes,
+                mtime=item.mtime,
+                modified_at=_iso_from_epoch(item.mtime),
+                version=item.version,
+                meta_sha256=meta_sha256,
+            )
+
+        project_root, project_id, project_root_id, ccb_dir_id, runtime_root_id = _capture_binding(
+            project, runtime_root
+        )
+        preview_id = f'prev-{secrets.token_urlsafe(18)}'
+        record = _PreviewRecord(
+            preview_id=preview_id,
+            created_at_epoch=now_epoch,
+            expires_at_epoch=now_epoch + self._preview_ttl_s,
+            cutoff_epoch=policy.cutoff(now_epoch),
+            project_root=project_root,
+            project_id=project_id,
+            project_root_id=project_root_id,
+            ccb_dir_id=ccb_dir_id,
+            runtime_root_id=runtime_root_id,
+            agent=agent_name,
+            policy=policy,
+            protected_digest=scope.protected.snapshot_digest,
+            lineage_digest=scope.evidence_digest,
+            eligible_digest=_eligible_digest(scope.eligible),
+            candidates=candidates_by_id,
+        )
+
+        with self._lock:
+            self._evict_expired_locked(now_epoch)
+            # A later review for the same agent supersedes even an unexpired clear-all token.
+            for key in [key for key, rec in self._previews.items() if rec.agent == agent_name]:
+                del self._previews[key]
+            while len(self._previews) >= self._max_previews:
+                oldest_key = min(self._previews, key=lambda key: self._previews[key].created_at_epoch)
+                self._previews.pop(oldest_key, None)
+            self._previews[preview_id] = record
+        return record, candidates_by_id
+
+    def _require_trusted_project(self) -> tuple[ResourceProject, Path]:
+        project = self._resolve_bound_project()
+        untrusted = project_untrusted_reason(project)
+        if untrusted is not None:
+            raise RuntimeError(f'{untrusted}: project identity is not trusted')
+        return project, effective_runtime_root(project)
+
+    def _verify_project_binding(self, record: _PreviewRecord) -> tuple[ResourceProject, Path]:
+        project, runtime_root = self._require_trusted_project()
+        binding = (record.project_root, record.project_id, record.project_root_id, record.ccb_dir_id,
+                   record.runtime_root_id)
+        if _binding_changed(binding, project, runtime_root):
+            raise RuntimeError('project_binding_mismatch: project root or identity changed since preview')
+        return project, runtime_root
+
+    def _evaluate_scope(
+        self,
+        *,
+        project: ResourceProject,
+        runtime_root: Path,
+        agent_name: str,
+        cutoff_epoch: float | None,
+        policy: HistoryPolicy,
+    ) -> _HistoryScope:
+        protected = collect_protected_references(project, runtime_root)
+        pins = load_history_pins(project.ccb_dir)
+        discover_errors: dict[str, int] = {}
+        known_agents = discover_known_agents(runtime_root, protected, discover_errors)
+        transcripts, pair_blocks, scan_errors, incomplete = scan_managed_transcripts(runtime_root, agent_filter=agent_name)
+        for item in transcripts:
+            known_agents.add(item.agent)
+        if agent_name not in known_agents:
+            raise ValueError('unknown_agent: agent not found in project')
+
+        if agent_name in protected.hibernated_agents:
+            raise RuntimeError('hibernation_reference_active: agent has active hibernation references')
+        if agent_name in protected.corrupt_agents:
+            raise RuntimeError('corrupt_session_binding: agent session or runtime metadata is corrupt')
+
+        # Fail closed on ANY metadata/reference collection or scan error so unknown reverse references are never missed
+        if protected.errors_by_reason:
+            reason = next(iter(sorted(protected.errors_by_reason)))
+            raise RuntimeError(f'{reason}: unable to rule out protected references across project metadata')
+        if discover_errors:
+            reason = next(iter(sorted(discover_errors)))
+            raise RuntimeError(f'{reason}: unable to safely enumerate managed agents')
+        if incomplete or scan_errors:
+            reason = next(iter(sorted(scan_errors))) if scan_errors else 'scan_incomplete'
+            raise RuntimeError(f'{reason}: managed transcript scan was incomplete')
+
+        groups: dict[str, list[TranscriptRecord]] = defaultdict(list)
+        for item in transcripts:
+            if policy.includes(item.provider):
+                groups[item.provider].append(item)
+        if not groups:
+            raise RuntimeError('missing_session_binding: no managed history')
+
+        eligible: list[TranscriptRecord] = []
+        hashes: dict[Path, str] = {}
+        roots: dict[Path, Path] = {}
+        activity: dict[Path, int] = {}
+        newest: set[Path] = set()
+        summary: dict[str, dict[str, object]] = {}
+        rows: list[_ScopeRow] = []
+        agent_pins = pins.get(agent_name, frozenset())
+        evidence = hashlib.sha256()
+        for provider, items in sorted(groups.items()):
+            binding = protected.bindings_by_pair.get((agent_name, provider))
+            reason = pair_blocks.get((agent_name, provider))
+            if not binding or not binding.exists:
+                reason = 'missing_session_binding'
+            elif not binding.valid or binding.corrupt:
+                reason = binding.block_reason or 'corrupt_session_binding'
+            if not reason:
+                try:
+                    proof = verify_provider(items, binding, project.project_root, runtime_root)
+                except RuntimeError as exc:
+                    if provider == 'codex' or len(groups) == 1:
+                        raise
+                    reason = str(exc).split(':', 1)[0]
+            if reason:
+                summary[provider] = {'blocked_reason': reason, 'unverified_count': len(items)}
+                for item in items:
+                    key = session_key(project.project_id, agent_name, provider, item.rel_path)
+                    rows.append(_ScopeRow(item, key, item.version.mtime_ns,
+                                          'pinned' if key in agent_pins else 'unverified', False, False, None))
+                continue
+            evidence.update(f'{provider}:{proof.digest}'.encode())
+            hashes.update(proof.hashes)
+            roots.update(proof.roots)
+            activity.update(proof.activity)
+            latest, keep = proof.retention(items, policy.keep_last)
+            newest.update(latest)
+            protected_count = retained = 0
+            start = len(eligible)
+            for item in items:
+                key = session_key(project.project_id, agent_name, provider, item.rel_path)
+                if (key in agent_pins or item.version.nlink != 1 or item.path in proof.protected
+                        or matches_protected_reference(item, protected, resolved_session_id=proof.ids[item.path])):
+                    status = 'pinned' if key in agent_pins else 'protected'
+                    protected_count += 1
+                elif item.path in keep or (cutoff_epoch is not None and max(
+                        item.mtime, activity[item.path] / 1e9) >= cutoff_epoch):
+                    status = 'retained'
+                    retained += 1
+                else:
+                    status = 'eligible'
+                    eligible.append(item)
+                rows.append(_ScopeRow(item, key, activity[item.path], status, item.path in newest,
+                                      item.path == proof.bound, hashes[item.path]))
+            summary[provider] = {
+                'protected_count': protected_count,
+                'retained_count': retained,
+                'candidate_count': len(eligible) - start,
+            }
+        if not roots:
+            reason = next(iter(summary.values()))['blocked_reason']
+            raise RuntimeError(f'{reason}: no verified history group')
+        eligible.sort(key=lambda item: (item.path in newest, activity[item.path], item.rel_path))
+        evidence.update(repr(summary).encode())
+        rows.sort(key=lambda row: (row.item.provider, -row.activity_ns, row.item.rel_path))
+        return _HistoryScope(protected, evidence.hexdigest(), hashes, roots, summary, eligible,
+                             sum(map(len, groups.values())), newest, tuple(rows), pins)
+
+    def _evict_expired_locked(self, now_epoch: float) -> None:
+        for key in [k for k, rec in self._previews.items() if now_epoch > rec.expires_at_epoch]:
+            self._previews.pop(key, None)
 
 
-def _collect_history_state(
-    layout: PathLayout,
+def _scan_provider_block_reason(
     *,
-    retention_days: int,
-    agent: str | None,
-    now_epoch: float,
-) -> dict[str, object]:
-    cutoff_epoch = now_epoch - retention_days * 24 * 60 * 60
-    storage = summarize_storage(layout)
-    protected = _protected_session_references(layout)
-    known_agents = _known_agent_names(layout, storage)
-    if agent is not None and agent not in known_agents:
-        raise ValueError(f'unknown agent: {agent}')
-
-    transcripts: list[dict[str, object]] = []
-    for raw in storage.get('entries', []):
-        if not isinstance(raw, dict):
-            continue
-        agent_name = str(raw.get('agent') or '').strip().lower()
-        provider = str(raw.get('provider') or '').strip().lower()
-        path = Path(str(raw.get('path') or ''))
-        if not agent_name or not provider:
-            continue
-        if not _is_managed_transcript_path(layout, path, agent=agent_name, provider=provider):
-            continue
-        metadata = _regular_file_stat(path)
-        if metadata is None:
-            continue
-        transcripts.append(
-            {
-                'agent': agent_name,
-                'provider': provider,
-                'path': str(path),
-                'size_bytes': int(metadata.st_size),
-                'mtime': float(metadata.st_mtime),
-                'modified_at': _iso_from_epoch(metadata.st_mtime),
-            }
-        )
-
-    newest_paths: set[str] = set()
-    by_binding: dict[tuple[str, str], list[dict[str, object]]] = defaultdict(list)
-    for item in transcripts:
-        by_binding[(str(item['agent']), str(item['provider']))].append(item)
-    for items in by_binding.values():
-        newest = max(items, key=lambda item: (float(item['mtime']), str(item['path'])))
-        newest_paths.add(str(newest['path']))
-
-    candidates: list[dict[str, object]] = []
-    row_items: dict[str, list[dict[str, object]]] = defaultdict(list)
-    for item in transcripts:
-        path = Path(str(item['path']))
-        agent_name = str(item['agent'])
-        reason = None
-        if _matches_protected_reference(path, protected.get(agent_name, {})):
-            reason = 'current'
-        elif float(item['mtime']) >= cutoff_epoch:
-            reason = 'recent'
-        elif str(item['path']) in newest_paths:
-            reason = 'latest'
-        else:
-            reason = 'candidate'
-            if agent is None or agent_name == agent:
-                candidates.append(item)
-        row_items[agent_name].append({**item, 'retention_state': reason})
-
-    by_agent_storage = storage.get('by_agent') if isinstance(storage.get('by_agent'), dict) else {}
-    rows = []
-    for agent_name in sorted(known_agents):
-        items = row_items.get(agent_name, [])
-        candidate_items = [item for item in items if item['retention_state'] == 'candidate']
-        recent_items = [item for item in items if item['retention_state'] == 'recent']
-        current_items = [item for item in items if item['retention_state'] in {'current', 'latest'}]
-        storage_row = by_agent_storage.get(agent_name) if isinstance(by_agent_storage, dict) else None
-        rows.append(
-            {
-                'agent': agent_name,
-                'providers': sorted({str(item['provider']) for item in items}),
-                'status': _agent_mount_status(layout, agent_name),
-                'total_storage_bytes': int(storage_row.get('bytes') or 0) if isinstance(storage_row, dict) else 0,
-                'history_bytes': sum(int(item['size_bytes']) for item in items),
-                'history_count': len(items),
-                'candidate_bytes': sum(int(item['size_bytes']) for item in candidate_items),
-                'candidate_count': len(candidate_items),
-                'recent_bytes': sum(int(item['size_bytes']) for item in recent_items),
-                'recent_count': len(recent_items),
-                'protected_bytes': sum(int(item['size_bytes']) for item in current_items),
-                'protected_count': len(current_items),
-                'oldest_at': _iso_from_epoch(min(float(item['mtime']) for item in items)) if items else None,
-                'selected': agent is None or agent_name == agent,
-            }
-        )
-
-    selected_rows = [row for row in rows if bool(row['selected'])]
-    return {
-        'layout': layout,
-        'retention_days': retention_days,
-        'agent': agent,
-        'generated_at': _iso_from_epoch(now_epoch),
-        'cutoff_at': _iso_from_epoch(cutoff_epoch),
-        'cutoff_epoch': cutoff_epoch,
-        'total_storage_bytes': int(storage.get('total_bytes') or 0),
-        'history_bytes': sum(int(row['history_bytes']) for row in selected_rows),
-        'history_count': sum(int(row['history_count']) for row in selected_rows),
-        'candidate_bytes': sum(int(item['size_bytes']) for item in candidates),
-        'candidate_count': len(candidates),
-        'protected_agent_count': sum(1 for row in selected_rows if int(row['protected_count']) > 0),
-        'rows': rows,
-        'candidates': candidates,
-    }
+    agent: str,
+    provider: str,
+    project_block: str | None,
+    runtime_info,
+    agent_hibernated: bool,
+    protected,
+    pair_blocks: dict[tuple[str, str], str],
+) -> str | None:
+    if project_block is not None:
+        return project_block
+    if runtime_info.corrupt:
+        return runtime_info.block_reason or 'agent_state_corrupt'
+    if agent_hibernated:
+        return 'hibernation_reference_active'
+    if runtime_info.active or runtime_info.status != 'unmounted':
+        return runtime_info.block_reason or 'agent_active'
+    if protected.errors_by_reason:
+        return next(iter(sorted(protected.errors_by_reason)))
+    if provider in protected.corrupt_providers or agent in protected.corrupt_agents:
+        return 'corrupt_session_binding'
+    pair_block = pair_blocks.get((agent, provider))
+    if pair_block is not None:
+        return pair_block
+    binding = protected.bindings_by_pair.get((agent, provider))
+    if binding is None or not binding.exists:
+        return 'missing_session_binding'
+    if binding.corrupt or not binding.valid:
+        return binding.block_reason or 'corrupt_session_binding'
+    return None
 
 
-def _public_scan_payload(state: dict[str, object]) -> dict[str, object]:
-    return {
-        'schema_version': 1,
-        'status': 'ok',
-        'generated_at': state['generated_at'],
-        'retention_days': state['retention_days'],
-        'cutoff_at': state['cutoff_at'],
-        'agent': state['agent'] or 'all',
-        'total_storage_bytes': state['total_storage_bytes'],
-        'history_bytes': state['history_bytes'],
-        'history_count': state['history_count'],
-        'candidate_bytes': state['candidate_bytes'],
-        'candidate_count': state['candidate_count'],
-        'protected_agent_count': state['protected_agent_count'],
-        'agents': state['rows'],
-    }
-
-
-def _known_agent_names(layout: PathLayout, storage: dict[str, object]) -> set[str]:
-    names: set[str] = set()
-    if layout.agents_dir.is_dir():
-        for path in layout.agents_dir.iterdir():
-            if path.is_dir() and not path.is_symlink():
-                names.add(path.name.strip().lower())
-    by_agent = storage.get('by_agent')
-    if isinstance(by_agent, dict):
-        names.update(str(name).strip().lower() for name in by_agent if str(name).strip())
-    return names
-
-
-def _protected_session_references(layout: PathLayout) -> dict[str, dict[str, set[object]]]:
-    protected: dict[str, dict[str, set[object]]] = defaultdict(lambda: {'paths': set(), 'ids': set()})
-    roots = {layout.ccb_dir, layout.runtime_state_root}
-    for root in roots:
-        if not root.is_dir():
-            continue
-        for path in root.glob('.*-session'):
-            payload = _read_json_mapping(path)
-            if not payload:
-                continue
-            match = _CONTROL_SESSION_RE.match(path.name)
-            agent = str(payload.get('agent_name') or (match.group('agent') if match else '')).strip().lower()
-            if not agent:
-                continue
-            _collect_payload_references(payload, protected[agent])
-
-    if layout.agents_dir.is_dir():
-        for runtime_path in layout.agents_dir.glob('*/runtime.json'):
-            agent = runtime_path.parent.name.strip().lower()
-            payload = _read_json_mapping(runtime_path)
-            if not payload:
-                continue
-            for key in ('session_id', 'session_ref'):
-                value = str(payload.get(key) or '').strip()
-                if len(value) >= 6:
-                    protected[agent]['ids'].add(value)
-            session_file = Path(str(payload.get('session_file') or '')).expanduser()
-            if session_file.is_file():
-                _collect_payload_references(_read_json_mapping(session_file), protected[agent])
-    return protected
-
-
-def _collect_payload_references(payload: dict[str, object], target: dict[str, set[object]]) -> None:
-    for raw_key, raw_value in payload.items():
-        key = str(raw_key).strip().lower()
-        if key.startswith('old_'):
-            continue
-        value = str(raw_value or '').strip()
-        if not value:
-            continue
-        if key.endswith(('_session_path', '_resume_session_path')):
-            target['paths'].add(_lexical_path(value))
-        elif key.endswith('_session_id') and key != 'ccb_session_id' and len(value) >= 6:
-            target['ids'].add(value)
-
-
-def _matches_protected_reference(path: Path, references: dict[str, set[object]]) -> bool:
-    candidate = _lexical_path(path)
-    for raw in references.get('paths', set()):
-        protected = Path(raw)
-        if candidate == protected:
-            return True
-        try:
-            candidate.relative_to(protected)
-            return True
-        except ValueError:
-            continue
-    rendered = str(candidate)
-    return any(str(session_id) in rendered for session_id in references.get('ids', set()))
-
-
-def _is_managed_transcript_path(layout: PathLayout, path: Path, *, agent: str, provider: str) -> bool:
-    home = layout.agent_provider_state_dir(agent, provider) / 'home'
-    candidate = _lexical_path(path)
-    home_path = _lexical_path(home)
-    try:
-        relative = candidate.relative_to(home_path)
-    except ValueError:
-        return False
-    parts = relative.parts
-    if not parts:
-        return False
-    name = parts[-1]
-    suffix = candidate.suffix.lower()
-
-    if provider == 'codex':
-        return parts[0] == 'sessions' and suffix == '.jsonl' and name.startswith('rollout-')
-    if provider == 'claude':
-        return len(parts) >= 3 and parts[:2] == ('.claude', 'projects') and suffix == '.jsonl'
-    if provider == 'gemini':
-        return (
-            len(parts) >= 5
-            and parts[:2] == ('.gemini', 'tmp')
-            and parts[-2] == 'chats'
-            and name.startswith('session-')
-            and suffix == '.json'
-        )
-    if provider == 'droid':
-        under_sessions = parts[0] == 'sessions' or (len(parts) >= 2 and parts[:2] == ('.factory', 'sessions'))
-        return under_sessions and suffix == '.jsonl'
-    if provider == 'kimi':
-        return 'sessions' in parts and name == 'wire.jsonl'
-    if provider == 'grok':
-        return len(parts) >= 3 and parts[:2] == ('.grok', 'sessions') and name == 'updates.jsonl'
-    if provider == 'deepseek':
-        return '.deepcode' in parts and 'projects' in parts and suffix == '.jsonl'
-    if provider == 'agy':
-        return '.system_generated' in parts and 'logs' in parts and name.startswith('transcript') and suffix == '.jsonl'
-    return False
-
-
-def _agent_mount_status(layout: PathLayout, agent: str) -> str:
-    payload = _read_json_mapping(layout.agents_dir / agent / 'runtime.json')
-    if not payload:
-        return 'unmounted'
-    desired = str(payload.get('desired_state') or '').strip().lower()
-    pane_state = str(payload.get('pane_state') or '').strip().lower()
-    state = str(payload.get('state') or '').strip().lower()
-    if desired == 'mounted' and (pane_state == 'alive' or state in {'idle', 'busy', 'starting'}):
-        return 'mounted'
-    return 'unmounted'
-
-
-def _regular_file_stat(path: Path):
-    try:
-        metadata = path.lstat()
-    except OSError:
+def _agent_window_blocked_reason(
+    *,
+    providers: list[str],
+    project_block: str | None,
+    runtime_info,
+    agent_hibernated: bool,
+    pair_block_reason: dict[str, str | None],
+) -> str | None:
+    if project_block is not None:
+        return project_block
+    if runtime_info.block_reason is not None:
+        return runtime_info.block_reason
+    if agent_hibernated:
+        return 'hibernation_reference_active'
+    if not providers:
         return None
-    if path.is_symlink() or not stat.S_ISREG(metadata.st_mode):
-        return None
-    return metadata
+    return pair_block_reason[providers[0]] if all(pair_block_reason.values()) else None
 
 
-def _read_json_mapping(path: Path) -> dict[str, object]:
-    try:
-        payload = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
+_ProjectBinding = tuple[Path, str, tuple[int, int], tuple[int, int], tuple[int, int]]
 
 
-def _layout_from_context(context_or_layout) -> PathLayout:
-    if isinstance(context_or_layout, PathLayout):
-        return context_or_layout
-    layout = getattr(context_or_layout, 'paths', None)
-    if isinstance(layout, PathLayout):
-        return layout
-    project = getattr(context_or_layout, 'project', None)
-    project_root = getattr(project, 'project_root', None)
-    if project_root is None:
-        raise ValueError('project root is required for agent history cleanup')
-    return PathLayout(Path(project_root))
+def _capture_binding(project: ResourceProject, runtime_root: Path) -> _ProjectBinding:
+    project_root_id = dir_identity(project.project_root)
+    ccb_dir_id = dir_identity(project.ccb_dir)
+    runtime_root_id = dir_identity(runtime_root)
+    if project_root_id is None or ccb_dir_id is None or runtime_root_id is None or not project.project_id:
+        raise RuntimeError('project_binding_mismatch: unable to bind project entity identity')
+    return project.project_root, project.project_id, project_root_id, ccb_dir_id, runtime_root_id
 
 
-def _validated_retention_days(value: object) -> int:
-    try:
-        days = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError('retention_days must be one of: 7, 30, 90') from exc
-    if days not in ALLOWED_HISTORY_RETENTION_DAYS:
-        raise ValueError('retention_days must be one of: 7, 30, 90')
-    return days
+def _binding_changed(binding: _ProjectBinding, project: ResourceProject, runtime_root: Path) -> bool:
+    project_root, project_id, project_root_id, ccb_dir_id, runtime_root_id = binding
+    return (
+        project.project_root != project_root
+        or project.project_id != project_id
+        or dir_identity(project.project_root) != project_root_id
+        or dir_identity(project.ccb_dir) != ccb_dir_id
+        or dir_identity(runtime_root) != runtime_root_id
+    )
 
 
-def _normalized_agent(value: object) -> str | None:
-    text = str(value or '').strip().lower()
-    if not text or text == 'all':
-        return None
-    return text
+def _eligible_digest(eligible: list[TranscriptRecord]) -> str:
+    return hashlib.sha256('\n'.join(f'{item.rel_path}:{item.version}' for item in eligible).encode('utf-8')).hexdigest()
 
 
-def _now_epoch(value: datetime | float | None) -> float:
-    if value is None:
-        return time.time()
+def _validate_preview_id(value: object) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 256 or any(ord(ch) < 32 for ch in value):
+        raise ValueError('invalid_preview_id: preview_id must be a non-empty string')
+    return value.strip()
+
+
+def _validate_candidate_ids(value: object) -> list[str]:
+    if not isinstance(value, list) or not value:
+        raise ValueError('invalid_candidate_ids: ids must be a non-empty list of candidate ids')
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or not item.strip() or len(item) > 256 or any(ord(ch) < 32 for ch in item):
+            raise ValueError('invalid_candidate_ids: each candidate id must be a non-empty string')
+        cleaned = item.strip()
+        if cleaned in seen:
+            raise ValueError('invalid_candidate_ids: duplicate candidate ids are not allowed')
+        seen.add(cleaned)
+        result.append(cleaned)
+    return result
+
+
+def _merge_errors(target: dict[str, int], source: dict[str, int]) -> None:
+    for key, count in source.items():
+        target[key] = target.get(key, 0) + int(count)
+
+
+def _now_epoch(value: datetime | float) -> float:
     if isinstance(value, datetime):
-        current = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-        return current.timestamp()
+        return (value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)).timestamp()
     return float(value)
 
 
@@ -433,22 +890,13 @@ def _iso_from_epoch(value: float) -> str:
     return datetime.fromtimestamp(float(value), tz=timezone.utc).isoformat().replace('+00:00', 'Z')
 
 
-def _lexical_path(value: Path | str) -> Path:
-    return Path(value).expanduser().absolute()
-
-
-def _skip(candidate: dict[str, object], reason: str) -> dict[str, object]:
-    return {
-        'agent': str(candidate.get('agent') or ''),
-        'provider': str(candidate.get('provider') or ''),
-        'path': str(candidate.get('path') or ''),
-        'reason': reason,
-    }
-
-
 __all__ = [
     'ALLOWED_HISTORY_RETENTION_DAYS',
+    'AUDIT_MAX_ENTRIES',
     'DEFAULT_HISTORY_RETENTION_DAYS',
-    'cleanup_agent_history',
-    'scan_agent_history',
+    'HISTORY_WINDOW_DAYS',
+    'HistoryManager',
+    'PREVIEW_MAX_CANDIDATES',
+    'PREVIEW_MAX_ENTRIES',
+    'PREVIEW_TTL_SECONDS',
 ]

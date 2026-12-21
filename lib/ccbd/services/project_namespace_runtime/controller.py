@@ -211,6 +211,7 @@ class ProjectNamespaceController(ProjectNamespaceControllerStateMixin):
         old_topology,
         new_topology,
         timeout_s: float | None = None,
+        move_pane_journal=None,
     ):
         return apply_additive_patch(
             self,
@@ -218,6 +219,7 @@ class ProjectNamespaceController(ProjectNamespaceControllerStateMixin):
             old_topology=old_topology,
             new_topology=new_topology,
             timeout_s=timeout_s,
+            move_pane_journal=move_pane_journal,
         )
 
     def apply_reload_patch(
@@ -227,6 +229,7 @@ class ProjectNamespaceController(ProjectNamespaceControllerStateMixin):
         old_topology,
         new_topology,
         timeout_s: float | None = None,
+        move_pane_journal=None,
     ):
         return apply_reload_patch(
             self,
@@ -234,6 +237,7 @@ class ProjectNamespaceController(ProjectNamespaceControllerStateMixin):
             old_topology=old_topology,
             new_topology=new_topology,
             timeout_s=timeout_s,
+            move_pane_journal=move_pane_journal,
         )
 
     def root_pane_id(

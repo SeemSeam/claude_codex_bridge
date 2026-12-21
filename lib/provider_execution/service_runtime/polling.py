@@ -2,16 +2,21 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 
+from completion.models import CompletionConfidence, CompletionDecision, CompletionStatus
 from provider_execution.completion_authority import annotate_completion_authority
+from provider_execution.dispatch_handoff import (
+    INTENT, UNKNOWN, UNSENT, DispatchHandoffEvidence, handoff_state_for, handoff_unknown_reply,
+)
 
 from .models import ExecutionUpdate
-from .persistence import persist_submission
+from .persistence import persist_poll_intent, persist_submission, release_settled, retry_releases, settle_poll_intent
 from .reliability import apply_reliability_progress, timeout_poll_result
 
 
 def poll_updates(service) -> tuple[ExecutionUpdate, ...]:
     updates: list[ExecutionUpdate] = []
     now = service._clock()
+    retry_releases(service)
     with _transition_lock(service):
         replayed_job_ids = drain_pending_replays(service, updates)
         active_items = list(service._active.items())
@@ -62,16 +67,54 @@ def process_active_job(
     submission,
     now: str,
 ) -> None:
+    sending = handoff_state_for(submission.runtime_state) == UNSENT
     with _transition_lock(service):
-        if service._active.get(job_id) is not submission:
+        polling = getattr(service, '_polling', None)
+        if polling is None:
+            polling = service._polling = {}
+        if service._active.get(job_id) is not submission or job_id in polling:
             return
-    adapter = service._registry.get(submission.provider)
-    if adapter is None:
-        with _transition_lock(service):
-            if service._active.get(job_id) is submission:
-                service._active.pop(job_id, None)
-        return
+        adapter = service._registry.get(submission.provider)
+        if adapter is None:
+            service._active.pop(job_id, None)
+            return
+        if sending:
+            blocked = persist_poll_intent(service, job_id, now=now)
+            if blocked is not None:
+                _queue_unknown(service, submission, now, blocked)
+                return
+        polling[job_id] = sending
 
+    try:
+        _poll_once(service, updates, job_id, submission, adapter, now, sending)
+    except Exception:
+        # Preserve the original exception and durable intent. The next poll
+        # delivers a terminal outcome, never a second call to the sender.
+        with _transition_lock(service):
+            if sending and service._active.get(job_id) is submission:
+                _queue_unknown(service, submission, now, DispatchHandoffEvidence(INTENT, now, 'adapter_poll'))
+        raise
+    finally:
+        with _transition_lock(service):
+            polling.pop(job_id, None)
+
+
+def _queue_unknown(service, submission, now, evidence):
+    if not evidence.ambiguous:
+        evidence = DispatchHandoffEvidence(UNKNOWN, now, 'conflicting_dispatch_markers')
+    decision = CompletionDecision(
+        terminal=True, status=CompletionStatus.INCOMPLETE, reason='dispatch_handoff_unknown',
+        confidence=CompletionConfidence.DEGRADED, reply=handoff_unknown_reply(submission, actor='agent'),
+        anchor_seen=False, reply_started=False, reply_stable=False, provider_turn_ref=None,
+        source_cursor=None, finished_at=now, diagnostics=evidence.diagnostics(),
+    )
+    job_id = submission.job_id
+    service._pending_replays[job_id] = ((), decision)
+    service._active.pop(job_id, None)
+    service._runtime_contexts.pop(job_id, None)
+
+
+def _poll_once(service, updates, job_id, submission, adapter, now, sending):
     result = adapter.poll(submission, now=now)
     if result is None:
         result = timeout_poll_result(
@@ -82,6 +125,10 @@ def process_active_job(
             now=now,
         )
         if result is None:
+            if sending:
+                with _transition_lock(service):
+                    if service._active.get(job_id) is submission:
+                        settle_poll_intent(service, job_id, now=now, submission=submission)
             return
     else:
         result = apply_reliability_progress(
@@ -101,17 +148,21 @@ def process_active_job(
                 result = timeout_result
 
     result = _annotate_poll_result_authority(result)
-
+    settled = None
     with _transition_lock(service):
         if service._active.get(job_id) is not submission:
             return
         service._active[job_id] = result.submission
-        persist_submission(
-            service,
-            job_id,
-            pending_decision=terminal_pending_decision(result.decision),
-            pending_items=result.items,
-        )
+        try:
+            persist_submission(
+                service,
+                job_id,
+                pending_decision=terminal_pending_decision(result.decision),
+                pending_items=result.items,
+            )
+        except Exception:
+            service._active[job_id] = submission
+            raise
         if not should_emit_update(result):
             return
 
@@ -126,6 +177,9 @@ def process_active_job(
         if terminal_pending_decision(result.decision) is not None:
             service._active.pop(job_id, None)
             service._runtime_contexts.pop(job_id, None)
+            settled = result.submission
+    if settled is not None:
+        release_settled(service, settled)  # the terminal result is durable
 
 
 def terminal_pending_decision(decision):

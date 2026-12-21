@@ -102,6 +102,14 @@ class ReplyStore:
             loader=ReplyRecord.from_record,
         )
 
+    def terminal_for_attempt(self, attempt_id: str, finished_at: str) -> ReplyRecord | None:
+        return self._store.find_last(
+            self._layout.ccbd_replies_path,
+            predicate=lambda row: (row.get('attempt_id') == attempt_id and row.get('finished_at') == finished_at
+                                   and 'decision_diagnostics' in (row.get('diagnostics') or {})),
+            loader=ReplyRecord.from_record,
+        )
+
     def list_message(self, message_id: str) -> list[ReplyRecord]:
         return [record for record in self.list_all() if record.message_id == message_id]
 

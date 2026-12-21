@@ -22,7 +22,15 @@ from .ops_views_basic import (
     render_restart,
     render_start,
 )
-from .ops_views_doctor import render_doctor, render_doctor_storage
+from .ops_views_doctor import (
+    render_doctor,
+    render_cleanup_preview,
+    render_cleanup_selection_execute,
+    render_cleanup_selection_review,
+    render_doctor_resources,
+    render_doctor_storage,
+    render_doctor_storage_allocated,
+)
 from .reload_view import render_reload
 
 
@@ -32,9 +40,14 @@ __all__ = [
     'render_clear',
     'render_compact',
     'render_cleanup',
+    'render_cleanup_preview',
+    'render_cleanup_selection_execute',
+    'render_cleanup_selection_review',
     'render_doctor',
     'render_doctor_bundle',
+    'render_doctor_resources',
     'render_doctor_storage',
+    'render_doctor_storage_allocated',
     'render_kill',
     'render_layout',
     'render_logs',

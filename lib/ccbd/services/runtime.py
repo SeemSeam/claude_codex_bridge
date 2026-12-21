@@ -17,6 +17,14 @@ from .runtime_runtime.refresh import refresh_provider_binding as refresh_provide
 from .runtime_runtime.restore import ensure_runtime_ready as ensure_runtime_ready_impl
 from .runtime_runtime.restore import restore_runtime as restore_runtime_impl
 
+def _worker_residency(provider: str) -> bool:
+    """A worker pane keeps a hibernation record: the dedicated OMP pane (M5) or a non-OMP supervisor."""
+    if provider == 'omp':
+        return True
+    from .dispatcher_runtime.residency_runtime import managed
+    return managed.supported(provider)
+
+
 _ACTIVE_STATES = ACTIVE_RUNTIME_STATES
 _STATE_PATCH_FIELDS = frozenset(
     {
@@ -100,6 +108,7 @@ class RuntimeService:
         provider: str | None = None,
         runtime_root: str | None = None,
         runtime_pid: int | None = None,
+        fresh_launch: bool = False,
         terminal_backend: str | None = None,
         provider_runtime_backend_ref: dict[str, object] | None = None,
         namespace_ref: dict[str, object] | None = None,
@@ -148,6 +157,7 @@ class RuntimeService:
                 provider=provider,
                 runtime_root=runtime_root,
                 runtime_pid=runtime_pid,
+                fresh_launch=fresh_launch,
                 terminal_backend=terminal_backend,
                 provider_runtime_backend_ref=provider_runtime_backend_ref,
                 namespace_ref=namespace_ref,
@@ -189,6 +199,7 @@ class RuntimeService:
         provider: str | None = None,
         runtime_root: str | None = None,
         runtime_pid: int | None = None,
+        fresh_launch: bool = False,
         terminal_backend: str | None = None,
         pane_id: str | None = None,
         active_pane_id: str | None = None,
@@ -223,6 +234,7 @@ class RuntimeService:
                 provider=provider,
                 runtime_root=runtime_root,
                 runtime_pid=runtime_pid,
+                fresh_launch=fresh_launch,
                 terminal_backend=terminal_backend,
                 pane_id=pane_id,
                 active_pane_id=active_pane_id,
@@ -253,10 +265,12 @@ class RuntimeService:
         *,
         daemon_generation: int | None = None,
     ) -> AgentRuntime:
-        return self.mutate_runtime_authority(
-            runtime,
-            daemon_generation=daemon_generation,
-        )
+        with self._attach_lock:
+            adopted = self.mutate_runtime_authority(runtime, daemon_generation=daemon_generation)
+            if runtime.managed_by == 'ccbd' and _worker_residency(runtime.provider):
+                from .dispatcher_runtime.residency_runtime.workers import adopt_checkpoint
+                adopt_checkpoint(self._layout, runtime, adopted)
+            return adopted
 
     def mutate_runtime_authority(
         self,

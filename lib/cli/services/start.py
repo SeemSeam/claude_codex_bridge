@@ -106,7 +106,9 @@ def _refresh_running_sidebar_helpers(context) -> dict[str, object]:
         if namespace is None:
             return {'status': 'not_mounted'}
         topology_plan = build_namespace_topology_plan(
-            load_project_config(context.project.project_root).config
+            load_project_config(context.project.project_root).config,
+            ccbd_socket_path=str(context.paths.ccbd_socket_path),
+            project_root=str(context.project.project_root),
         )
         backend = build_backend(
             controller._backend_factory,

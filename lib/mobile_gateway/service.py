@@ -30,8 +30,10 @@ from agents.config_loader import load_project_config
 from ccbd.api_models import DeliveryScope, MessageEnvelope
 from platforms.windows.herdr.ccbd_surface_projection import herdr_surface_projection_passes_gate
 from ccbd.socket_client import CcbdClientError
+from ccbd.worker_lifecycle import WORKER_NOT_SETTLED
 from cli.services.config_ui import config_ui_provider_capabilities
 from project.identity import normalize_work_dir
+from provider_core.pathing import session_filename_for_agent
 from storage.paths import PathLayout
 from provider_control import (
     ProviderQuotaService,
@@ -1730,11 +1732,12 @@ class MobileGatewayService:
                     headers=headers,
                 )
             if action == 'lifecycle':
-                return 200, self._project_lifecycle(
+                lifecycle_payload = self._project_lifecycle(
                     project_id=project_id,
                     payload=payload,
                     headers=headers,
                 )
+                return (409 if lifecycle_payload.get('status') == 'blocked' else 200), lifecycle_payload
             if action == 'terminals':
                 return 201, self._open_terminal(
                     project_id=project_id,
@@ -1870,6 +1873,11 @@ class MobileGatewayService:
             agent=agent,
             namespace_epoch=_optional_int(payload.get('namespace_epoch')),
         )
+        worker_blocked = _mail_only_worker_blocked_payload(
+            project.project_root, _map(target.get('agent_record')),
+        )
+        if worker_blocked is not None:
+            return _message_submit_blocked_payload(project.project_id, target['agent'], worker_blocked)
         if collab_enabled() and str(_map(target.get('agent_record')).get('provider') or '').strip().lower() == 'omp':
             expected_session = payload.get('expected_omp_session_id')
             expected_generation = payload.get('expected_omp_generation')
@@ -1955,13 +1963,7 @@ class MobileGatewayService:
             operation='input',
         )
         if blocked is not None:
-            return {
-                'schema_version': _SCHEMA_VERSION,
-                'status': 'blocked',
-                'project_id': project.project_id,
-                'agent': target['agent'],
-                'terminal_blocked': blocked,
-            }
+            return _message_submit_blocked_payload(project.project_id, target['agent'], blocked)
         message_target = _pane_message_target(
             project_id=project.project_id,
             view_payload=view_payload,
@@ -2094,6 +2096,12 @@ class MobileGatewayService:
                     'geometry': viewport['geometry'],
                     'resize_policy': viewport['resize_policy'],
                     'geometry_revision': viewport['revision'],
+                    'input_supported': attach_target.input_supported,
+                    **(
+                        {'input_blocked_reason': attach_target.blocked_reason}
+                        if not attach_target.input_supported
+                        else {}
+                    ),
                 }
             )
             output_thread = threading.Thread(
@@ -2120,6 +2128,7 @@ class MobileGatewayService:
                 close_reason = self._handle_terminal_frame(
                     connection=connection,
                     session=session,
+                    attach_target=attach_target,
                     terminal_id=terminal_id,
                     terminal_token=terminal_token,
                     frame=frame,
@@ -2249,14 +2258,16 @@ class MobileGatewayService:
             raise MobileGatewayError(str(exc), status_code=503) from exc
         except Exception as exc:
             raise MobileGatewayError(_error_text(exc), status_code=503) from exc
+        # A worker the daemon kept busy refused the stop, and nothing was stopped: the project still runs.
+        refused = isinstance(stop_result, Mapping) and stop_result.get('state') == WORKER_NOT_SETTLED
         return {
             'schema_version': _SCHEMA_VERSION,
-            'status': 'ok',
+            'status': 'blocked' if refused else 'ok',
             'project_id': project.project_id,
             'lifecycle': self._lifecycle_result(
                 action='stop',
-                state='stopping',
-                effect='ccbd_stop_requested',
+                state='running' if refused else 'stopping',
+                effect='ccbd_stop_refused' if refused else 'ccbd_stop_requested',
                 ccb_authority=True,
                 forced=False,
                 result=dict(stop_result or {}) if isinstance(stop_result, Mapping) else {},
@@ -2922,6 +2933,10 @@ class MobileGatewayService:
             pane_id = _optional_text(herdr_summary.get('pane_id'))
         if not pane_id:
             raise MobileGatewayError('terminal target pane evidence is required', status_code=409)
+        input_blocked = _mail_only_worker_blocked_payload(
+            project.project_root,
+            _pane_owning_agent_record(view, pane_id),
+        )
         return TerminalAttachTarget(
             terminal_id=str(record.get('terminal_id') or ''),
             socket_path=socket_path or '',
@@ -2931,6 +2946,11 @@ class MobileGatewayService:
             target_summary=target_summary,
             include_history=include_history,
             **_terminal_target_kwargs(herdr_summary),
+            **(
+                {'input_supported': False, 'blocked_reason': str(input_blocked['message'])}
+                if input_blocked is not None
+                else {}
+            ),
         )
 
     def _handle_terminal_frame(
@@ -2938,11 +2958,23 @@ class MobileGatewayService:
         *,
         connection: WebSocketConnection,
         session,
+        attach_target: TerminalAttachTarget,
         terminal_id: str,
         terminal_token: str,
         frame: Mapping[str, object],
     ) -> str:
         frame_type = str(frame.get('type') or '').strip()
+        if frame_type in ('input', 'paste') and not attach_target.input_supported:
+            # Nothing reaches the pane and no input sequence is recorded; the
+            # stream stays open so the pane can still be watched.
+            connection.send_json(
+                {
+                    'type': 'error',
+                    'code': _MAILBOX_ONLY_WORKER_INPUT_CODE,
+                    'message': attach_target.blocked_reason,
+                }
+            )
+            return ''
         if frame_type == 'input':
             seq = _required_positive_int(frame.get('seq'), 'seq')
             data = base64.b64decode(str(frame.get('bytes_b64') or ''), validate=True)
@@ -6602,6 +6634,93 @@ def _terminal_operation_blocked_payload(
         'beta_gaps': beta_gaps,
         'blocking_gaps': blocking_gaps,
     }
+
+
+def _message_submit_blocked_payload(
+    project_id: str,
+    agent: object,
+    blocked: dict[str, object],
+) -> dict[str, object]:
+    return {
+        'schema_version': _SCHEMA_VERSION,
+        'status': 'blocked',
+        'project_id': project_id,
+        'agent': agent,
+        'terminal_blocked': blocked,
+    }
+
+
+# Session sidecar keys that only a worker launch writes: the supervisor of every
+# Provider but OMP, and the OMP worker.
+_WORKER_SIDECAR_KEYS = ('ccb_worker_signature', 'omp_worker_signature')
+_MAILBOX_ONLY_WORKER_INPUT_CODE = 'input_mailbox_only_use_ask'
+
+
+def _agent_session_sidecar(project_root: Path, provider: str, agent: str) -> dict[str, object]:
+    """The agent's session sidecar, read where the activity probe reads it.
+
+    The launch writes it under the project's runtime state root: the ``.ccb``
+    anchor, unless that state was relocated. No launch of this agent, a Provider
+    without a session file or a sidecar that cannot be read gives ``{}``.
+    """
+    try:
+        layout = PathLayout(project_root)
+        filename = session_filename_for_agent(provider, agent)
+        candidates = dict.fromkeys(
+            (root / filename).resolve(strict=False)
+            for root in (layout.runtime_state_root, layout.ccb_dir)
+        )
+        for path in candidates:
+            sidecar = json.loads(path.read_bytes())
+            if isinstance(sidecar, dict):
+                return sidecar
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return {}
+
+
+def _mail_only_worker_blocked_payload(
+    project_root: Path,
+    agent_record: Mapping[str, object],
+) -> dict[str, object] | None:
+    """The input block for an agent pane that a residency worker owns, else None.
+
+    Such a pane holds the worker, which never reads its terminal: tmux takes the
+    keys and nothing reaches the agent. The launch signs the agent's session
+    sidecar, the same record the daemon binds, so it is read from the project
+    rather than from the ProjectView.
+    """
+    agent = _optional_text(agent_record.get('name'))
+    provider = (_optional_text(agent_record.get('provider')) or '').strip().lower()
+    if not agent or not provider:
+        return None
+    sidecar = _agent_session_sidecar(project_root, provider, agent)
+    if not any(key in sidecar for key in _WORKER_SIDECAR_KEYS):
+        return None
+    return {
+        'code': _MAILBOX_ONLY_WORKER_INPUT_CODE,
+        'backend_impl': 'tmux',
+        'capability_status': 'blocked',
+        'degraded_next_action': 'send_via_ask',
+        'message': (
+            f'Agent {agent} runs as a mailbox-only residency worker: its terminal takes no '
+            'typed input and nothing was sent. Send the request as an ask to the agent instead.'
+        ),
+        'beta_gaps': [],
+        'blocking_gaps': ['residency-worker-mailbox-only'],
+    }
+
+
+def _pane_owning_agent_record(view: dict[str, object], pane_id: str) -> dict[str, object]:
+    """The agent whose pane this is; empty for a pane that no agent owns."""
+    return next(
+        (
+            _map(item)
+            for item in _iterable(view.get('agents'))
+            if _optional_text(_map(item).get('pane_id')) == pane_id
+        ),
+        {},
+    )
 
 
 def _herdr_terminal_target_blocked_payload(reason: str) -> dict[str, object]:

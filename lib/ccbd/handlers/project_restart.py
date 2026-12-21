@@ -12,6 +12,7 @@ from rolepacks.runtime_lookup import load_installed_role, tree_digest
 from rolepacks.sources import installed_role_metadata
 
 from ccbd.services.start_policy import recovery_start_options
+from ccbd.worker_lifecycle import WORKER_NOT_SETTLED, WorkerBusy, launch_past_worker
 
 
 RESTART_PANES_REASON = 'manual_restart_panes'
@@ -81,6 +82,22 @@ def build_project_restart_agent_handler(app):
 
         result = dict(results[0]) if results else {'agent': agent_name, 'status': 'failed', 'reason': 'no_result'}
         restarted = str(result.get('status') or '') == 'restarted'
+        if str(result.get('status') or '') == 'blocked':
+            # Nothing was restarted: the worker that owns the pane is not proven settled.
+            reason = str(result.get('reason') or WORKER_NOT_SETTLED)
+            return {
+                'status': 'blocked',
+                'restart_status': 'blocked',
+                'agent_name': agent_name,
+                'restartable_agents': list(_configured_agent_names(app)),
+                'reason': reason,
+                'busy_gate': busy_gate,
+                'blockers': [{'reason': reason, 'detail': str(result.get('detail') or '')}],
+                'old_runtime': old_runtime,
+                'new_runtime': _runtime_evidence(app.registry.get(agent_name)),
+                'result': result,
+                'recreate_reason': RESTART_AGENT_REASON,
+            }
         deferred = str(result.get('status') or '') in {'deferred', 'unsupported'}
         if deferred:
             return {
@@ -387,15 +404,29 @@ def _restart_agent_pane(app, *, agent_name: str) -> dict[str, object]:
         }
     restore, auto_permission = _restart_start_options(app)
     try:
-        summary = start(
-            agent_names=(agent_name,),
-            restore=restore,
-            auto_permission=auto_permission,
-            cleanup_tmux_orphans=False,
-            interactive_tmux_layout=True,
-            restart_agent_panes={agent_name: pane_id},
-            recreate_reason=RESTART_AGENT_REASON,
+        # A worker's native session is not in the registry's accounting: the
+        # worker is settled first and kept resting until its pane is replaced.
+        summary = launch_past_worker(
+            getattr(app, 'dispatcher', None),
+            agent_name,
+            lambda: start(
+                agent_names=(agent_name,),
+                restore=restore,
+                auto_permission=auto_permission,
+                cleanup_tmux_orphans=False,
+                interactive_tmux_layout=True,
+                restart_agent_panes={agent_name: pane_id},
+                recreate_reason=RESTART_AGENT_REASON,
+            ),
         )
+    except WorkerBusy as exc:
+        return {
+            'agent': agent_name,
+            'status': 'blocked',
+            'reason': WORKER_NOT_SETTLED,
+            'detail': exc.reason,
+            'pane_id': pane_id,
+        }
     except Exception as exc:
         return {
             'agent': agent_name,

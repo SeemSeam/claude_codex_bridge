@@ -32,6 +32,7 @@ class StartFlowDeps:
     inspect_project_namespace_pane_fn: object
     same_tmux_socket_path_fn: object
     apply_ccb_pane_identity_fn: object
+    binding_pane_id_fn: object
 
 
 __all__ = ['StartFlowDeps']

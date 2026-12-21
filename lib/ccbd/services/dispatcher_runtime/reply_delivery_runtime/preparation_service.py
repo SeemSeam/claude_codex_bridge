@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ..admission import recover_admission
 from .common import head_reply_id, project_id_for_agent
 from .preparation_head import resolve_existing_delivery_job
 from .preparation_message import build_reply_delivery_job
@@ -12,13 +13,16 @@ def prepare_reply_deliveries(dispatcher):
     if control is None or bureau is None:
         return ()
 
-    repair_reply_delivery_heads(dispatcher)
-    created = []
-    for agent_name in dispatcher._config.agents:
-        job = prepare_agent_reply_delivery(dispatcher, agent_name)
-        if job is not None:
-            created.append(job)
-    return tuple(created)
+    with dispatcher._chain_transition_lock:
+        recover_admission(dispatcher)
+        repair_reply_delivery_heads(dispatcher)
+        created = []
+        for agent_name in dispatcher._config.agents:
+            job = prepare_agent_reply_delivery(dispatcher, agent_name)
+            if job is not None:
+                created.append(job)
+        dispatcher._reply_projection_pending = False
+        return tuple(created)
 
 
 def prepare_agent_reply_delivery(dispatcher, agent_name: str):

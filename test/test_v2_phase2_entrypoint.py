@@ -1246,6 +1246,38 @@ def test_phase2_wait_renders_satisfied_reply_summary(monkeypatch, tmp_path: Path
     assert 'reply_text: done' in stdout
 
 
+def test_phase2_wait_timeout_keeps_the_failure_envelope_and_adds_its_guidance(monkeypatch, tmp_path: Path) -> None:
+    """An expired ``--timeout`` is a failed wait, not a failed task: the envelope stays as it was
+    and the guidance to keep waiting on the same job follows it as a ``note:`` line."""
+    from cli.services.wait import WaitTimeoutError
+
+    project_root = tmp_path / 'repo-wait-timeout'
+    project_root.mkdir()
+    seen: dict[str, object] = {}
+
+    def _timed_out(context, command):
+        seen['timeout_s'] = command.timeout_s
+        raise WaitTimeoutError(
+            'wait all timed out for target job_1 after 90.0s: 0 of 1 expected replies received; '
+            'still pending: claude job job_1 (running)',
+            note='the wait ended, not the task: nothing was cancelled, retried or resubmitted',
+        )
+
+    monkeypatch.setattr(phase2_module, 'wait_for_replies', _timed_out)
+
+    code, stdout, stderr = _run_phase2_local(['wait-all', 'job_1', '--timeout', '90'], cwd=project_root)
+
+    assert code == 1 and stdout == ''
+    assert seen['timeout_s'] == 90.0
+    lines = stderr.splitlines()
+    assert lines[:2] == [
+        'command_status: failed',
+        'error: wait all timed out for target job_1 after 90.0s: 0 of 1 expected replies received; '
+        'still pending: claude job job_1 (running)',
+    ]
+    assert 'note: the wait ended, not the task: nothing was cancelled, retried or resubmitted' in lines
+
+
 def test_phase2_inbox_and_ack_render_control_plane_payload(monkeypatch, tmp_path: Path) -> None:
     project_root = tmp_path / 'repo-inbox-render'
     project_root.mkdir()

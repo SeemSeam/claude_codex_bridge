@@ -1,0 +1,475 @@
+"""Dedicated residency workers during startup: orphan-cleanup protection and control readiness."""
+from __future__ import annotations
+
+from functools import partial
+import json
+import os
+from pathlib import Path
+import time
+from dataclasses import replace
+from types import SimpleNamespace as NS
+
+import pytest
+
+from ccbd.models import CcbdStartupAgentResult
+from ccbd.services.dispatcher_runtime.residency_runtime import managed, workers
+from ccbd.services.project_namespace_pane import same_tmux_socket_path
+from ccbd.start_flow import _deps as start_flow_deps
+from ccbd.start_flow_runtime import service_tmux, worker_readiness
+from ccbd.start_flow_runtime.service import run_start_flow
+from ccbd.start_flow_runtime.worker_readiness import FAILED, PENDING, READY, WorkerControl, readiness_point
+from ccbd.start_flow_runtime.worker_sidecar import worker_sidecars
+from ccbd.start_runtime.cleanup import cleanup_start_tmux_orphans as cleanup_start_tmux_orphans_impl
+from cli.services.tmux_project_cleanup_runtime import cleanup_project_tmux_orphans_by_socket
+from provider_backends.residency import transport
+from runtime_observability import StartupReadinessRecorder
+from terminal_runtime.tmux_readiness import TmuxTransientServerUnavailable
+
+PROJECT = 'proj-startup'
+SOCKET = '/tmp/ccb-startup.sock'
+OTHER_SOCKET = '/tmp/ccb-other.sock'
+# Panes each tmux server owns for the project, live pane identities, and the kills asked of a server.
+OWNED: dict[str | None, tuple[str, ...]] = {}
+PANES: dict[tuple[str | None, str], object] = {}
+KILLED: list[tuple[str | None, str]] = []
+INSPECTED: list[tuple[str | None, str]] = []
+# Panes whose tmux description fails transiently during a test.
+UNDESCRIBABLE: set[tuple[str | None, str]] = set()
+
+
+@pytest.fixture(autouse=True)
+def _servers():
+    for store in (OWNED, PANES, UNDESCRIBABLE):
+        store.clear()
+    del KILLED[:]
+    del INSPECTED[:]
+    yield
+
+
+class _Server:
+    """One tmux server: the project panes it owns and every kill it is asked for."""
+
+    def __init__(self, *, socket_name: str | None = None, socket_path: str | None = None) -> None:
+        self.socket_path = socket_path
+
+    def list_panes_by_user_options(self, expected: dict[str, str]) -> list[str]:
+        assert expected == {'@ccb_project_id': PROJECT}
+        return list(OWNED.get(self.socket_path, ()))
+
+    def kill_tmux_pane(self, pane_id: str) -> None:
+        KILLED.append((self.socket_path, pane_id))
+
+
+def _inspect(backend, pane_id: str):
+    INSPECTED.append((backend.socket_path, pane_id))
+    if (backend.socket_path, pane_id) in UNDESCRIBABLE:
+        raise TmuxTransientServerUnavailable('server busy')
+    return PANES.get((backend.socket_path, pane_id))
+
+
+def _deps():
+    """The start flow's collaborators, with the real cleanup arithmetic and a fake tmux server."""
+    return NS(
+        tmux_backend_cls=_Server,
+        inspect_project_namespace_pane_fn=_inspect,
+        same_tmux_socket_path_fn=same_tmux_socket_path,
+        cleanup_start_tmux_orphans_impl=cleanup_start_tmux_orphans_impl,
+        cleanup_project_tmux_orphans_by_socket_fn=partial(
+            cleanup_project_tmux_orphans_by_socket,
+            backend_factory=_Server,
+            tmux_available_fn=lambda name: '/usr/bin/tmux',
+            current_pane_id=None,
+        ),
+        tmux_cleanup_history_store_cls=lambda paths: NS(append=lambda event: None),
+    )
+
+
+def _sidecar(ccb_dir: Path, agent: str, *, provider: str = 'claude', pane: str = '%5', launch: str = 'launch-1',
+             socket: str | None = SOCKET, omp: bool = False, **extra) -> Path:
+    payload = dict(agent_name=agent, provider=provider, ccb_project_id=PROJECT, ccb_session_id=launch,
+                   pane_id=pane, tmux_socket_path=socket, active=True)
+    payload['omp_worker_signature' if omp else 'ccb_worker_signature'] = 'signature'
+    payload['omp_worker_mode' if omp else 'ccb_worker_mode'] = 'ondemand' if omp else 'auto'
+    payload.update(extra)
+    path = ccb_dir / f'.{provider}-{agent}-session'
+    path.write_text(json.dumps(payload), encoding='utf-8')
+    return path
+
+
+def _pane(**overrides):
+    record = NS(pane_id='%5', agent_label='alpha', project_id=PROJECT, managed_by='ccbd',
+                ccb_session_id='launch-1', alive=True)
+    for key, value in overrides.items():
+        setattr(record, key, value)
+    return record
+
+
+def _cleanup(ccb_dir: Path, *, active_panes_by_socket: dict | None = None):
+    actions: list[str] = []
+    summaries = service_tmux.cleanup_tmux_orphans_if_needed(
+        _deps(),
+        cleanup_tmux_orphans=True,
+        project_id=PROJECT,
+        paths=NS(ccb_dir=ccb_dir),
+        active_panes_by_socket=dict(active_panes_by_socket or {}),
+        project_socket_active_panes=['%0'],
+        tmux_socket_path=SOCKET,
+        clock=lambda: 'now',
+        actions_taken=actions,
+    )
+    return tuple(summaries), actions
+
+
+# --- generic orphan cleanup keeps worker panes -----------------------------------------------
+
+
+def test_start_cleanup_keeps_an_omitted_worker_pane_and_kills_ordinary_orphans(tmp_path: Path) -> None:
+    ccb_dir = tmp_path / '.ccb'
+    ccb_dir.mkdir()
+    _sidecar(ccb_dir, 'alpha')  # a worker this start neither planned nor registered
+    OWNED[SOCKET] = ('%0', '%5', '%9')
+    PANES[(SOCKET, '%5')] = _pane()
+
+    summaries, actions = _cleanup(ccb_dir)
+
+    assert [(item.owned_panes, item.orphaned_panes, item.killed_panes) for item in summaries] == [
+        (('%0', '%5', '%9'), ('%9',), ('%9',))
+    ]
+    assert KILLED == [(SOCKET, '%9')]
+    assert 'protect_worker_panes:%5@' + SOCKET in actions
+    assert 'cleanup_tmux_orphans:killed=1' in actions
+
+
+@pytest.mark.parametrize('record', [
+    _pane(ccb_session_id='launch-2'),  # the pane was respawned by another launch
+    _pane(agent_label='beta'),
+    _pane(project_id='proj-other'),
+    _pane(managed_by=''),
+    _pane(alive=False),
+    None,
+])
+def test_start_cleanup_treats_a_pane_without_the_worker_identity_as_ordinary(tmp_path: Path, record) -> None:
+    ccb_dir = tmp_path / '.ccb'
+    ccb_dir.mkdir()
+    _sidecar(ccb_dir, 'alpha')
+    OWNED[SOCKET] = ('%0', '%5', '%9')
+    PANES[(SOCKET, '%5')] = record
+
+    summaries, actions = _cleanup(ccb_dir)
+
+    assert [item.killed_panes for item in summaries] == [('%5', '%9')]
+    assert [action for action in actions if action.startswith('protect_worker_panes')] == []
+
+
+def test_start_cleanup_keeps_a_worker_pane_tmux_cannot_describe_right_now(tmp_path: Path) -> None:
+    ccb_dir = tmp_path / '.ccb'
+    ccb_dir.mkdir()
+    _sidecar(ccb_dir, 'alpha')
+    OWNED[SOCKET] = ('%0', '%5', '%9')
+    UNDESCRIBABLE.add((SOCKET, '%5'))
+
+    summaries, actions = _cleanup(ccb_dir)
+
+    assert [item.killed_panes for item in summaries] == [('%9',)]
+    assert 'protect_worker_panes:%5@' + SOCKET in actions
+
+
+def test_start_cleanup_queries_no_pane_without_a_live_worker_sidecar(tmp_path: Path) -> None:
+    ccb_dir = tmp_path / '.ccb'
+    ccb_dir.mkdir()
+    _sidecar(ccb_dir, 'alpha').unlink()
+    (ccb_dir / '.claude-alpha-session').write_text(json.dumps(dict(
+        agent_name='alpha', provider='claude', ccb_project_id=PROJECT, ccb_session_id='launch-1', pane_id='%5',
+    )), encoding='utf-8')  # an ordinary launch
+    OWNED[SOCKET] = ('%0', '%5', '%9')
+
+    summaries, actions = _cleanup(ccb_dir)
+
+    assert [item.killed_panes for item in summaries] == [('%5', '%9')]
+    assert INSPECTED == []
+    assert [action for action in actions if action.startswith('protect_worker_panes')] == []
+
+
+def test_start_cleanup_keeps_a_worker_pane_on_another_tmux_server(tmp_path: Path) -> None:
+    ccb_dir = tmp_path / '.ccb'
+    ccb_dir.mkdir()
+    _sidecar(ccb_dir, 'alpha', socket=OTHER_SOCKET)
+    OWNED[SOCKET] = ('%0', '%9')
+    OWNED[OTHER_SOCKET] = ('%5', '%7')
+    PANES[(OTHER_SOCKET, '%5')] = _pane()
+
+    summaries, actions = _cleanup(ccb_dir, active_panes_by_socket={OTHER_SOCKET: ['%7']})
+
+    assert {item.socket_name: item.killed_panes for item in summaries} == {SOCKET: ('%9',), OTHER_SOCKET: ()}
+    assert 'protect_worker_panes:%5@' + OTHER_SOCKET in actions
+
+
+def test_worker_sidecars_name_only_live_worker_launches_of_the_project(tmp_path: Path) -> None:
+    _sidecar(tmp_path, 'alpha', provider='omp', omp=True)
+    _sidecar(tmp_path, 'beta')
+    _sidecar(tmp_path, 'gamma', active=False)
+    _sidecar(tmp_path, 'delta', ccb_project_id='proj-other')
+    (tmp_path / '.claude-epsilon-session').write_text('{}', encoding='utf-8')
+    (tmp_path / 'ccb.config').write_text('alpha:claude\n', encoding='utf-8')
+
+    assert [(item.agent_name, item.pane_id, item.socket_path, item.omp) for item in worker_sidecars(tmp_path, PROJECT)] == [
+        ('beta', '%5', SOCKET, False),
+        ('alpha', '%5', SOCKET, True),
+    ]
+    assert worker_sidecars(tmp_path / 'missing', PROJECT) == ()
+
+
+# --- worker control readiness while mounting --------------------------------------------------
+
+
+class _Control:
+    """The daemon's verified binding of one worker, replaced: it records what a mount asks of it."""
+
+    pid = 777
+
+    def __init__(self, answer) -> None:
+        self._answer = answer
+        self.ops: list[str] = []
+
+    def call(self, op: str, *, commit=None, **fields):
+        assert commit is None, 'a mount must never commit a worker transition'
+        self.ops.append(op)
+        return self._answer()
+
+
+def _rest(phase: str) -> dict:
+    return dict(session_id='', revision='', idle=False, reason=phase, pid=None, runtime_instance_id='')
+
+
+def _status(phase: str) -> dict:
+    """A supervisor answer shaped like the wire contract; ``resident`` names a live child."""
+    if phase == 'resident':
+        return dict(phase='resident', child=10, born=555, checkpoint=None, detail='', probe=dict(
+            session_id='native', revision='rev', idle=True, reason='idle', pid=10, runtime_instance_id='instance'))
+    return dict(phase=phase, child=None, born=None, checkpoint=None, detail='', probe=_rest(phase))
+
+
+def _start_deps(provider: str):
+    def prepared(**kwargs):
+        return tuple(NS(agent_name=name, spec=NS(provider=provider), plan=NS(workspace_path='/ws'), binding=None,
+                        raw_binding=None, stale_binding=False, window_name=None, provider_prepared=None,
+                        provider_prepare_ms=0.0, binding_reject_reason=None) for name in kwargs['targets'])
+
+    def started(**kwargs):
+        return NS(actions_taken=(), socket_name=None, runtime_pane_id=None, project_socket_active_pane_id=None,
+                  agent_result=CcbdStartupAgentResult(agent_name=kwargs['agent_name'], provider=provider,
+                                                       action='launched', health='healthy', workspace_path='/ws',
+                                                       timings_ms={}))
+
+    return replace(
+        start_flow_deps(),
+        build_project_layout_plan_fn=lambda config, requested_agents=(), **kwargs: NS(
+            target_agent_names=tuple(requested_agents)),
+        prepare_start_agents_fn=prepared,
+        start_agent_runtime_impl=started,
+        tmux_backend_cls=_Server,
+        inspect_project_namespace_pane_fn=_inspect,
+    )
+
+
+def _mount(tmp_path: Path, monkeypatch, answers: dict, *, omp: bool = False, worker: bool = True,
+           lease_pid='self', wait_s: float = 0.0, pane: bool = True):
+    """One non-interactive mount of ``answers``' agents in a process the project lease names as mounted."""
+    provider = 'omp' if omp else 'claude'
+    ccb_dir = tmp_path / '.ccb'
+    ccb_dir.mkdir()
+    controls = {name: _Control(answer) for name, answer in answers.items()}
+    for index, name in enumerate(answers):
+        if worker:
+            _sidecar(ccb_dir, name, provider=provider, omp=omp, pane=f'%{5 + index}')
+        if pane:
+            PANES[(SOCKET, f'%{5 + index}')] = _pane(agent_label=name)
+    lease_path = ccb_dir / 'lease.json'
+    lease_path.write_text(json.dumps(dict(
+        ccbd_pid=os.getpid() if lease_pid == 'self' else lease_pid, mount_state='mounted', generation=1,
+    )), encoding='utf-8')
+    monkeypatch.setattr(workers if omp else managed, 'Binding', lambda dispatcher, name: controls[name])
+    monkeypatch.setattr(transport, 'process', lambda pid: (_Control.pid, 555))
+    monkeypatch.setattr(worker_readiness, 'CONTROL_WAIT_S', wait_s)
+    monkeypatch.setattr(worker_readiness, 'CONTROL_POLL_S', 0.0)
+    recorder = StartupReadinessRecorder(
+        trace_id='trace_' + 'a' * 32,
+        origin_ns=time.perf_counter_ns() - 1_000_000,
+        attach_mode='no_attach',
+        expected_daemon_generation=1,
+        keeper_startup_id=None,
+        points={},
+    )
+    summary = run_start_flow(
+        project_root=tmp_path,
+        project_id=PROJECT,
+        paths=NS(ccb_dir=ccb_dir, ccbd_lease_path=lease_path, ccbd_socket_path=SOCKET),
+        config=NS(agents={name: NS(provider=provider) for name in answers}, cmd_enabled=False),
+        runtime_service=NS(_registry=NS(spec_for=lambda name: NS(provider=provider))),
+        requested_agents=tuple(answers),
+        restore=False,
+        auto_permission=False,
+        cleanup_tmux_orphans=False,
+        interactive_tmux_layout=False,
+        tmux_socket_path=None,
+        tmux_session_name=None,
+        tmux_workspace_window_name=None,
+        namespace_epoch=None,
+        workspace_window_id=None,
+        workspace_epoch=None,
+        namespace_agent_panes=None,
+        namespace_cmd_pane=None,
+        namespace_pane_records=None,
+        namespace_active_panes=None,
+        namespace_topology_managed=False,
+        namespace_backend_family=None,
+        namespace_backend_impl=None,
+        fresh_namespace=False,
+        fresh_workspace=False,
+        restart_agent_panes=None,
+        clock=lambda: 'now',
+        readiness_recorder=recorder,
+        deps=_start_deps(provider),
+    )
+    points = recorder.to_record(startup_run_id=None, daemon_generation=1)['points']
+    return NS(summary=summary, points=points, controls=controls)
+
+
+@pytest.mark.parametrize('phase', ['cold', 'hibernated', 'waking', 'resident'])
+def test_mount_reports_agents_ready_once_the_worker_answers_status(tmp_path: Path, monkeypatch, phase: str) -> None:
+    result = _mount(tmp_path, monkeypatch, {'alpha': lambda: _status(phase)})
+
+    point = result.points['T4_requested_agents_ready']
+    assert (point['status'], point['source'], point['agents']) == (
+        'reached', 'ccbd_start_flow_authority_committed', ['alpha'],
+    )
+    assert result.points['T6_fully_warm']['status'] == 'reached'
+    assert 'worker_control_ready:alpha:' + phase in result.summary.actions_taken
+    assert result.controls['alpha'].ops == ['status']
+    assert INSPECTED == [(SOCKET, '%5')]
+
+
+def test_mount_fails_readiness_for_a_blocked_worker_without_driving_it(tmp_path: Path, monkeypatch) -> None:
+    result = _mount(tmp_path, monkeypatch, {'alpha': lambda: _status('blocked'), 'beta': lambda: _status('cold')})
+
+    for name in ('T4_requested_agents_ready', 'T6_fully_warm'):
+        assert (result.points[name]['status'], result.points[name]['source']) == (
+            'failed_before_ready', 'ccbd_start_flow_worker_control_failed',
+        )
+        assert result.points[name]['agents'] == ['beta']
+    assert 'worker_control_failed:alpha:worker_blocked' in result.summary.actions_taken
+    assert result.summary.started == ('alpha', 'beta')  # authority stays as committed; readiness tells the truth
+    assert [control.ops for control in result.controls.values()] == [['status'], ['status']]
+
+
+def test_mount_fails_readiness_when_the_worker_pane_is_already_gone(tmp_path: Path, monkeypatch) -> None:
+    def never():
+        raise AssertionError('a missing pane has no worker to ask')
+
+    result = _mount(tmp_path, monkeypatch, {'alpha': never}, pane=False)
+
+    assert result.points['T4_requested_agents_ready']['status'] == 'failed_before_ready'
+    assert 'worker_control_failed:alpha:worker_exited' in result.summary.actions_taken
+    assert result.controls['alpha'].ops == []
+
+
+@pytest.mark.parametrize('exc,reason', [
+    (transport.Refused('denied'), 'control_denied'),
+    (workers.Blocked('owner_conflict'), 'wrong_peer'),
+])
+def test_mount_fails_readiness_when_the_control_socket_is_not_this_daemons_worker(
+    tmp_path: Path, monkeypatch, exc, reason,
+) -> None:
+    def refused():
+        raise exc
+
+    result = _mount(tmp_path, monkeypatch, {'alpha': refused})
+
+    assert result.points['T4_requested_agents_ready']['status'] == 'failed_before_ready'
+    assert 'worker_control_failed:alpha:' + reason in result.summary.actions_taken
+
+
+def test_mount_fails_readiness_when_an_omp_worker_denies_the_daemon(tmp_path: Path, monkeypatch) -> None:
+    def denied():
+        raise ConnectionError('PermissionError')  # the OMP worker answers a refusal with the error's class name
+
+    result = _mount(tmp_path, monkeypatch, {'alpha': denied}, omp=True)
+
+    assert result.points['T4_requested_agents_ready']['status'] == 'failed_before_ready'
+    assert 'worker_control_failed:alpha:control_denied' in result.summary.actions_taken
+
+
+def test_mount_reports_an_omp_worker_from_its_own_status(tmp_path: Path, monkeypatch) -> None:
+    result = _mount(tmp_path, monkeypatch, {'alpha': lambda: dict(phase='cold', child=None, born=None)}, omp=True)
+
+    assert result.points['T4_requested_agents_ready']['status'] == 'reached'
+    assert 'worker_control_ready:alpha:cold' in result.summary.actions_taken
+    assert result.controls['alpha'].ops == ['status']
+
+
+def test_mount_leaves_readiness_unreached_for_a_worker_that_never_answers(tmp_path: Path, monkeypatch) -> None:
+    def silent():
+        raise TimeoutError
+
+    result = _mount(tmp_path, monkeypatch, {'alpha': silent})
+
+    point = result.points['T4_requested_agents_ready']
+    assert (point['status'], point['source'], point['agents']) == (
+        'not_reached_at_rpc_return', 'ccbd_start_flow_worker_control_pending', [],
+    )
+    assert result.points['T6_fully_warm']['status'] == 'not_reached_at_rpc_return'
+    assert 'worker_control_pending:alpha:TimeoutError' in result.summary.actions_taken
+    assert result.controls['alpha'].ops == ['status']  # one bounded attempt: a mount never waits on the dispatcher
+
+
+def test_mount_waits_for_the_control_socket_only_within_its_budget(tmp_path: Path, monkeypatch) -> None:
+    answers = iter([ConnectionRefusedError, ConnectionRefusedError, _status('cold')])
+    result = _mount(tmp_path, monkeypatch, {'alpha': lambda: _next(answers)}, wait_s=30.0)
+
+    assert result.controls['alpha'].ops == ['status', 'status', 'status']
+    assert result.points['T4_requested_agents_ready']['status'] == 'reached'
+
+
+def _next(answers):
+    answer = next(answers)
+    if isinstance(answer, BaseException):
+        raise answer
+    return answer
+
+
+def test_mount_does_not_ask_a_worker_from_a_process_the_lease_does_not_name(tmp_path: Path, monkeypatch) -> None:
+    def never():
+        raise AssertionError('a worker answers only the mounted daemon')
+
+    result = _mount(tmp_path, monkeypatch, {'alpha': never}, lease_pid=os.getpid() + 1)
+
+    assert INSPECTED == []
+    assert result.controls['alpha'].ops == []
+    assert result.points['T4_requested_agents_ready']['status'] == 'reached'
+    assert [action for action in result.summary.actions_taken if action.startswith('worker_control')] == []
+
+
+def test_mount_without_a_worker_keeps_committed_authority_as_readiness(tmp_path: Path, monkeypatch) -> None:
+    def never():
+        raise AssertionError('an ordinary pane has no worker control status')
+
+    result = _mount(tmp_path, monkeypatch, {'alpha': never}, worker=False)
+
+    assert INSPECTED == []
+    point = result.points['T4_requested_agents_ready']
+    assert (point['status'], point['source'], point['agents']) == (
+        'reached', 'ccbd_start_flow_authority_committed', ['alpha'],
+    )
+    assert result.points['T6_fully_warm']['status'] == 'reached'
+    assert 'worker_control_verify' in result.summary.timings_ms
+
+
+def test_readiness_point_prefers_failure_then_pending_then_committed_authority() -> None:
+    agents = ('alpha', 'beta')
+    assert readiness_point((), agents) == ('reached', 'ccbd_start_flow_authority_committed', agents)
+    assert readiness_point((WorkerControl('beta', PENDING, 'cold'),), agents) == (
+        'not_reached_at_rpc_return', 'ccbd_start_flow_worker_control_pending', ('alpha',),
+    )
+    assert readiness_point((WorkerControl('alpha', READY, 'resident'), WorkerControl('beta', FAILED, 'x')), agents) == (
+        'failed_before_ready', 'ccbd_start_flow_worker_control_failed', ('alpha',),
+    )

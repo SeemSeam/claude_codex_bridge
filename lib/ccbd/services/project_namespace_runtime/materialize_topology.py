@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import shlex
 from types import SimpleNamespace
 from typing import Any
@@ -32,7 +33,13 @@ from .backend import (
     split_pane,
     window_root_pane,
 )
-from .sidebar_helper import SIDEBAR_HELPER_ID_OPTION, sidebar_helper_fingerprint, sidebar_respawn_args
+from .sidebar_helper import (
+    SIDEBAR_HELPER_ID_OPTION,
+    complete_sidebar_launch_args,
+    missing_sidebar_respawn_args,
+    sidebar_helper_fingerprint,
+    sidebar_launch_plan,
+)
 
 
 def refresh_topology_ui(context) -> None:
@@ -157,12 +164,12 @@ def materialize_topology(
         )
         target = session_window_target(context.desired_session_name, window.name)
         root_pane = window_root_pane(context.backend, target_window=target, timeout_s=timeout_s)
-        user_root = _materialize_sidebar(
+        user_root, _sidebar_pane = create_window_sidebar(
             controller,
-            context,
+            context.backend,
             window=window,
             root_pane=root_pane,
-            epoch=epoch,
+            namespace_epoch=epoch,
             timeout_s=timeout_s,
         )
         window_agent_panes, window_cmd_pane = _materialize_agent_layout(
@@ -485,73 +492,81 @@ def _rename_legacy_workspace_if_needed(controller, context, *, first_window_name
     )
 
 
-def _materialize_sidebar(
+def create_window_sidebar(
     controller,
-    context,
+    backend,
     *,
     window,
     root_pane: str,
-    epoch: int,
-    timeout_s: float | None,
-) -> str:
+    namespace_epoch: int,
+    timeout_s: float | None = None,
+) -> tuple[str, str | None]:
+    """Materialize the configured sidebar for one window.
+
+    Shared by initial materialization and additive window creation so both use
+    the same placement side, cell/percent width math, resolved helper runtime,
+    theme propagation, authoritative pane identity and helper fingerprint.
+
+    Returns the user workspace pane and the sidebar pane (None when the window
+    has no sidebar plan).
+    """
     sidebar = getattr(window, 'sidebar', None)
     if sidebar is None:
-        return root_pane
-    if getattr(sidebar, 'position', 'left') == 'right':
+        return root_pane, None
+    window_name = str(getattr(window, 'name', '') or '')
+    pane_width = _pane_width_cells(backend, root_pane)
+    if str(getattr(sidebar, 'position', 'left') or 'left') == 'right':
         sidebar_pane = split_pane(
-            context.backend,
+            backend,
             target=root_pane,
             direction='right',
             percent=_sidebar_pane_percent_for_sidebar(
-                sidebar.width,
-                pane_width=_pane_width_cells(context.backend, root_pane),
+                getattr(sidebar, 'width', '15%'),
+                pane_width=pane_width,
             ),
             project_root=controller._layout.project_root,
             timeout_s=timeout_s,
         )
-        _respawn_sidebar(context.backend, sidebar_pane, sidebar.launch_args, cwd=str(controller._layout.project_root))
-        apply_pane_identity(
-            context.backend,
-            pane_id=sidebar_pane,
-            title='sidebar',
-            agent_label='sidebar',
-            project_id=controller._project_id,
-            role='sidebar',
-            slot_key=f'sidebar:{window.name}',
-            window_name=window.name,
-            sidebar_instance=window.name,
-            namespace_epoch=epoch,
-            managed_by='ccbd',
+        user_root = root_pane
+    else:
+        sidebar_pane = root_pane
+        user_root = split_pane(
+            backend,
+            target=root_pane,
+            direction='right',
+            percent=_user_pane_percent_for_sidebar(
+                getattr(sidebar, 'width', '15%'),
+                pane_width=pane_width,
+            ),
+            project_root=controller._layout.project_root,
+            timeout_s=timeout_s,
         )
-        _record_sidebar_helper_identity(context.backend, sidebar_pane)
-        return root_pane
-    user_root = split_pane(
-        context.backend,
-        target=root_pane,
-        direction='right',
-        percent=_user_pane_percent_for_sidebar(
-            sidebar.width,
-            pane_width=_pane_width_cells(context.backend, root_pane),
-        ),
-        project_root=controller._layout.project_root,
-        timeout_s=timeout_s,
-    )
-    _respawn_sidebar(context.backend, root_pane, sidebar.launch_args, cwd=str(controller._layout.project_root))
     apply_pane_identity(
-        context.backend,
-        pane_id=root_pane,
+        backend,
+        pane_id=sidebar_pane,
         title='sidebar',
         agent_label='sidebar',
         project_id=controller._project_id,
         role='sidebar',
-        slot_key=f'sidebar:{window.name}',
-        window_name=window.name,
-        sidebar_instance=window.name,
-        namespace_epoch=epoch,
+        slot_key=f'sidebar:{window_name}',
+        window_name=window_name,
+        sidebar_instance=window_name,
+        namespace_epoch=namespace_epoch,
         managed_by='ccbd',
     )
-    _record_sidebar_helper_identity(context.backend, root_pane)
-    return user_root
+    launch_args = tuple(getattr(sidebar, 'launch_args', ()) or ())
+    helper_identity = _respawn_sidebar(
+        backend,
+        sidebar_pane,
+        launch_args,
+        cwd=str(controller._layout.project_root),
+        ccbd_socket_path=_controller_ccbd_socket_path(controller),
+        pane_window=window_name,
+        timeout_s=timeout_s,
+    )
+    if helper_identity:
+        _record_sidebar_helper_identity(backend, sidebar_pane, identity=helper_identity)
+    return user_root, sidebar_pane
 
 
 def refresh_topology_sidebar_helpers(
@@ -601,6 +616,8 @@ def refresh_topology_sidebar_helpers(
             pane_id,
             tuple(getattr(sidebar, 'launch_args', ()) or ()),
             cwd=str(controller._layout.project_root),
+            ccbd_socket_path=_controller_ccbd_socket_path(controller),
+            pane_window=str(window.name),
         )
         _record_sidebar_helper_identity(backend, pane_id, identity=desired_identity)
         refreshed.append(pane_id)
@@ -1270,20 +1287,133 @@ def _sidebar_pane_percent_for_sidebar(width: object, pane_width: int = 0) -> int
     return _sidebar_percent(width)
 
 
-def _respawn_sidebar(backend, pane_id: str, launch_args: tuple[str, ...], *, cwd: str) -> None:
-    args = sidebar_respawn_args(tuple(launch_args or ()))
+def _controller_ccbd_socket_path(controller) -> str | None:
+    layout = getattr(controller, '_layout', None)
+    return str(getattr(layout, 'ccbd_socket_path', '') or '').strip() or None
+
+
+def _respawn_sidebar(
+    backend,
+    pane_id: str,
+    launch_args: tuple[str, ...],
+    *,
+    cwd: str,
+    ccbd_socket_path: str | None = None,
+    pane_window: str | None = None,
+    timeout_s: float | None = None,
+) -> str | None:
+    """Respawn a sidebar pane with a completed argv.
+
+    Returns the identity of the helper runtime that was actually launched, or
+    None when the visible placeholder was spawned instead so callers never
+    record a helper identity for a pane that is not running the helper.
+    """
+    resolved_args = complete_sidebar_launch_args(
+        launch_args,
+        ccbd_socket_path=ccbd_socket_path,
+        project_root=cwd,
+        pane_window=pane_window,
+    )
+    if resolved_args is None:
+        args = missing_sidebar_respawn_args(
+            'sidebar plan launch_args missing required flags and no respawn context value '
+            'for --ccbd-socket/--pane-window'
+        )
+        identity = None
+    else:
+        args, identity = sidebar_launch_plan(resolved_args)
     command = ' '.join(shlex.quote(str(part)) for part in args) if args else pane_placeholder_cmd()
     command = f'CCB_SIDEBAR_THEME_PROFILE={shlex.quote(tmux_theme_profile())} {command}'
-    respawn_pane(backend, pane_id=pane_id, command=command, cwd=cwd)
+    respawn_pane(backend, pane_id=pane_id, command=command, cwd=cwd, timeout_s=timeout_s)
+    return identity
+
+
+@dataclass(frozen=True)
+class SidebarRepairResult:
+    repaired: tuple[str, ...]
+    blocked_windows: tuple[str, ...]
+
+
+def repair_topology_sidebar_panes(
+    controller,
+    context,
+    *,
+    topology_plan,
+    pane_records: dict[str, ProjectNamespacePaneRecord] | None = None,
+    namespace_epoch: int | None = None,
+    timeout_s: float | None = None,
+) -> SidebarRepairResult:
+    """Respawn uniquely authenticated dead sidebar panes in place.
+
+    Narrow sidebar-only repair: a pane is respawned only when its authoritative
+    topology identity (project, session, epoch, managed-by, role, slot, window,
+    sidebar instance) matches exactly and it is the only such pane. Missing,
+    duplicate or foreign sidebar evidence is reported as blocked instead, and
+    never authorizes destructive recovery of the namespace.
+    """
+    resolved_epoch = _authoritative_namespace_epoch(context, explicit=namespace_epoch)
+    resolved_session = _authoritative_tmux_session_name(context)
+    if not bool(getattr(topology_plan, 'sidebar_enabled', False)):
+        return SidebarRepairResult((), ())
+    desired_identity = sidebar_helper_fingerprint()
+    repaired: list[str] = []
+    blocked: list[str] = []
+    for window in tuple(getattr(topology_plan, 'windows', ()) or ()):
+        sidebar = getattr(window, 'sidebar', None)
+        if sidebar is None:
+            continue
+        window_name = str(window.name)
+        matches = _matching_pane_ids(
+            pane_records,
+            context.backend,
+            {
+                '@ccb_project_id': controller._project_id,
+                '@ccb_role': 'sidebar',
+                '@ccb_slot': f'sidebar:{window_name}',
+                '@ccb_window': window_name,
+                '@ccb_sidebar_instance': window_name,
+                '@ccb_managed_by': 'ccbd',
+            },
+            tmux_session_name=resolved_session,
+            namespace_epoch=resolved_epoch,
+            require_alive=False,
+        )
+        if len(matches) != 1:
+            blocked.append(window_name)
+            continue
+        pane_id = matches[0]
+        record = pane_records.get(pane_id) if pane_records is not None else None
+        if record is None:
+            record = inspect_project_namespace_pane(context.backend, pane_id)
+        if record is None:
+            blocked.append(window_name)
+            continue
+        if record.alive:
+            continue
+        _respawn_sidebar(
+            context.backend,
+            pane_id,
+            tuple(getattr(sidebar, 'launch_args', ()) or ()),
+            cwd=str(controller._layout.project_root),
+            ccbd_socket_path=_controller_ccbd_socket_path(controller),
+            pane_window=window_name,
+            timeout_s=timeout_s,
+        )
+        _record_sidebar_helper_identity(context.backend, pane_id, identity=desired_identity)
+        repaired.append(pane_id)
+    return SidebarRepairResult(tuple(repaired), tuple(blocked))
 
 
 __all__ = [
+    'SidebarRepairResult',
+    'create_window_sidebar',
     'existing_topology_cmd_pane',
     'existing_topology_agent_panes',
     'materialize_topology',
     'refresh_topology_sidebar_helpers',
     'refresh_topology_ui',
     'refresh_topology_ui_for_project',
+    'repair_topology_sidebar_panes',
     'sync_topology_sidebar_widths',
     'topology_active_panes',
     'topology_recreate_reason',

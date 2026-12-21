@@ -83,6 +83,27 @@ def test_spawn_keeper_process_uses_lib_root_keeper_main(tmp_path: Path, monkeypa
         assert call['creationflags'] & getattr(subprocess, 'DETACHED_PROCESS', 0x00000008)
 
 
+def test_spawn_keeper_process_keeps_exact_pi_native_tui_opt_in(
+    tmp_path: Path, monkeypatch
+) -> None:
+    context = SimpleNamespace(
+        project=SimpleNamespace(project_root=tmp_path / 'repo'),
+        paths=PathLayout(tmp_path / 'repo'),
+    )
+    popen_calls: list[dict[str, object]] = []
+
+    class _FakePopen:
+        def __init__(self, cmd, **kwargs) -> None:
+            popen_calls.append({'cmd': cmd, **kwargs})
+
+    monkeypatch.setenv('CCB_PI_NATIVE_TUI', '1')
+    monkeypatch.setattr(keeper_runtime.subprocess, 'Popen', _FakePopen)
+
+    keeper_runtime.spawn_keeper_process(context)
+
+    assert popen_calls[0]['env']['CCB_PI_NATIVE_TUI'] == '1'
+
+
 def test_ensure_keeper_started_replaces_state_for_unrelated_live_pid(tmp_path: Path) -> None:
     project_root = tmp_path / 'repo'
     paths = PathLayout(project_root)

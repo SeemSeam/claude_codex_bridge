@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from provider_execution.dispatch_handoff import DIAGNOSTIC_KEY, UNSENT
+
 from .decisions import reply_delivery_failed_decision
 
 
@@ -18,6 +20,10 @@ def complete_reply_delivery_after_start(
         if submission is not None:
             diagnostics['submission_reason'] = str(submission.runtime_state.get('reason') or submission.reason or '')
             diagnostics['submission_error'] = str(submission.runtime_state.get('error') or '')
+        if mode == 'error':
+            # An error submission is built before any dispatch: proven unsent,
+            # so the bounded pre-send requeue may still deliver this reply.
+            diagnostics[DIAGNOSTIC_KEY] = UNSENT
         return dispatcher.complete(
             job.job_id,
             reply_delivery_failed_decision(

@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 import os
 from pathlib import Path
+from uuid import uuid4
 
 from agents.config_loader_runtime.role_lookup import looks_like_role_id, normalize_role_id
 from agents.models import AgentValidationError
@@ -83,12 +84,15 @@ def submit_ask(
         force=bool(getattr(command, 'artifact_request', False)),
         inline=bool(getattr(command, 'inline_request', False)),
     )
+    # One invocation can reconnect and submit again after losing the receipt.
+    client_request_id = uuid4().hex
     payload = invoke_mounted_daemon_fn(
         context,
         allow_restart_stale=True,
         request_fn=lambda client: client.submit(
             MessageEnvelope(
                 project_id=context.project.project_id,
+                client_request_id=client_request_id,
                 to_agent=normalized_target,
                 from_actor=normalized_sender,
                 body=message_body,

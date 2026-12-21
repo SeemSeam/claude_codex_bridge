@@ -8,8 +8,11 @@ from ccbd.api_models import JobRecord, JobStatus
 from ccbd.services.runtime_recovery_policy import RECOVERABLE_RUNTIME_HEALTHS, normalized_runtime_health
 from mailbox_kernel import InboundEventStatus, InboundEventType
 from message_bureau import AttemptState
-from message_bureau.reply_payloads import delivery_job_id_from_payload
+from provider_execution.dispatch_handoff import is_ambiguous_handoff_decision
+from message_bureau.reply_payloads import delivery_job_id_from_payload, reply_id_from_payload
 
+from .admission import recover_admission
+from .dispatch_handoff import dispatch_handoff_evidence_for
 from .lifecycle_start import tick_jobs
 from .records import get_job
 from .reply_delivery import is_reply_delivery_job, prepare_reply_deliveries
@@ -68,6 +71,11 @@ def comms_recoverability_for_job(
     running_hint: str | None = None,
     lineage_for_job=None,
 ) -> CommsRecoverability:
+    for candidate in (job, reply_delivery):
+        if candidate is not None and is_ambiguous_handoff_decision(getattr(candidate, 'terminal_decision', None)):
+            # Recovery retries the job; a handoff with no recorded outcome
+            # may already be executing in the provider, so the caller decides.
+            return CommsRecoverability(False, 'dispatch_handoff_unknown', None)
     if (
         reply_delivery is not None
         and reply_delivery.status in _FAILED_TERMINAL_STATUSES
@@ -83,11 +91,16 @@ def comms_recoverability_for_job(
     if job.status is JobStatus.RUNNING:
         stale_reason = _running_stale_reason(dispatcher, job, running_hint=running_hint)
         if stale_reason is not None:
+            evidence = dispatch_handoff_evidence_for(dispatcher, job.job_id)
+            if evidence is not None and not evidence.replay_safe:
+                return CommsRecoverability(False, 'dispatch_handoff_unknown', None)
             return CommsRecoverability(True, stale_reason, CommsRecoverTarget(job.job_id, None, stale_reason))
     return CommsRecoverability(False, None, None)
 
 
 def comms_recover(dispatcher, payload: dict[str, Any] | str) -> dict[str, object]:
+    with dispatcher._chain_transition_lock:
+        recover_admission(dispatcher)
     target = _recover_target_from_payload(payload)
     source = get_job(dispatcher, target.job_id)
     if source is None:
@@ -96,6 +109,13 @@ def comms_recover(dispatcher, payload: dict[str, Any] | str) -> dict[str, object
         raise dispatcher._dispatch_error(f'comms recovery requires source business job: {target.job_id}')
 
     reply_delivery = _job_or_none(dispatcher, target.reply_delivery_job_id)
+    if target.reply_delivery_job_id:
+        bureau = dispatcher._message_bureau
+        attempt = bureau._attempt_store.get_latest_by_job_id(source.job_id)
+        reply = (bureau._reply_store.get_latest(reply_delivery_reply_id(reply_delivery))
+                 if reply_delivery and is_reply_delivery_job(reply_delivery) else None)
+        if not attempt or not reply or reply.attempt_id != attempt.attempt_id or reply.message_id != attempt.message_id:
+            raise dispatcher._dispatch_error('reply delivery is not bound to source job')
     recoverability = comms_recoverability_for_job(
         dispatcher,
         source,
@@ -116,9 +136,13 @@ def comms_recover(dispatcher, payload: dict[str, Any] | str) -> dict[str, object
         return audit
 
     if recoverability.target.reply_delivery_job_id:
-        _recover_reply_delivery(dispatcher, reply_delivery, audit)
+        with dispatcher._chain_transition_lock:
+            recover_admission(dispatcher)
+            _recover_reply_delivery(dispatcher, get_job(dispatcher, reply_delivery.job_id), audit)
     elif source.status in _FAILED_TERMINAL_STATUSES:
-        _recover_terminal_retry(dispatcher, source, audit, retry_target=source.job_id)
+        with dispatcher._chain_transition_lock:
+            recover_admission(dispatcher)
+            _recover_terminal_retry(dispatcher, source, audit, retry_target=source.job_id)
     elif source.status is JobStatus.RUNNING:
         _recover_stale_running(dispatcher, source, audit, running_hint=target.block_reason)
     else:
@@ -256,7 +280,8 @@ def _recover_reply_delivery(dispatcher, job: JobRecord | None, audit: dict[str, 
     if current is None:
         audit['noop_reason'] = 'reply_event_missing'
         return
-    if current.status is InboundEventStatus.CONSUMED:
+    if (current.status not in {InboundEventStatus.QUEUED, InboundEventStatus.DELIVERING}
+            or current.event_type is not InboundEventType.TASK_REPLY or reply_id_from_payload(current.payload_ref) != reply_id):
         audit['noop_reason'] = 'already_delivered'
         return
     current_delivery_job_id = delivery_job_id_from_payload(current.payload_ref)

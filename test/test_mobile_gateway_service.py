@@ -6539,11 +6539,52 @@ def test_lifecycle_route_uses_lifecycle_scope_and_ccbd_stop_authority(tmp_path: 
         {'Authorization': f'Bearer {token}'},
     )
     assert status == 200
+    assert stopped['status'] == 'ok' and stopped['lifecycle']['state'] == 'stopping'
     assert stopped['lifecycle']['effect'] == 'ccbd_stop_requested'
     assert stopped['lifecycle']['forced'] is False
     assert stopped['lifecycle']['result']['force'] is False
     assert stopped['lifecycle']['tmux_kill_server'] is False
     assert ('stop_all', False) in fake.calls
+
+
+def test_lifecycle_route_reports_a_refused_stop_as_still_running(tmp_path: Path) -> None:
+    class _RefusingCcbdClient(_FakeCcbdClient):
+        def stop_all(self, *, force: bool = False) -> dict[str, object]:
+            self.calls.append(('stop_all', force))
+            return {
+                'project_id': 'proj-demo',
+                'state': 'worker_not_settled',
+                'socket_path': '/tmp/ccb.sock',
+                'forced': False,
+                'stopped_agents': [],
+                'unsettled_workers': [{'agent_name': 'mobile', 'reason': 'task_in_flight'}],
+                'cleanup_summaries': [],
+            }
+
+    fake = _RefusingCcbdClient()
+    service = _service(fake, mobile_dir=tmp_path / 'mobile')
+    pairing = service.create_pairing_payload(gateway_url='http://127.0.0.1:8787')
+    _, claim = service.dispatch_post(
+        '/v1/pairing/claim',
+        {
+            'pairing_code': str(pairing['pairing_code']),
+            'device_name': 'Pixel Fold',
+        },
+    )
+    token = str(claim['device_token'])
+
+    status, stopped = service.dispatch_post(
+        '/v1/projects/proj-demo/lifecycle',
+        {'action': 'stop'},
+        {'Authorization': f'Bearer {token}'},
+    )
+
+    # The daemon kept a busy worker and stopped nothing: the refusal is the answer, not a stop under way.
+    assert status == 409 and stopped['status'] == 'blocked'
+    assert (stopped['lifecycle']['state'], stopped['lifecycle']['effect']) == ('running', 'ccbd_stop_refused')
+    assert stopped['lifecycle']['result']['unsettled_workers'] == [{'agent_name': 'mobile', 'reason': 'task_in_flight'}]
+    assert stopped['lifecycle']['forced'] is False and stopped['lifecycle']['tmux_kill_server'] is False
+    assert fake.calls.count(('stop_all', False)) == 1 and ('stop_all', True) not in fake.calls
 
 
 def test_lifecycle_route_rejects_missing_scope_and_force_stop(tmp_path: Path) -> None:

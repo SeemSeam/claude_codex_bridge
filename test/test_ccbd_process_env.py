@@ -39,6 +39,14 @@ def test_ccbd_env_prefers_current_worktree_tools(monkeypatch) -> None:
     assert env['CCB_KEEPER_PID'] == '123'
 
 
+def test_ccbd_env_keeps_exact_pi_native_tui_opt_in(monkeypatch) -> None:
+    monkeypatch.setenv('CCB_PI_NATIVE_TUI', '1')
+
+    env = _ccbd_env(keeper_pid=123)
+
+    assert env['CCB_PI_NATIVE_TUI'] == '1'
+
+
 def test_ccbd_env_injects_exact_startup_fence_and_drops_inherited_values(monkeypatch) -> None:
     monkeypatch.setenv(EXPECTED_STARTUP_ID_ENV, 'b' * 32)
     monkeypatch.setenv(EXPECTED_GENERATION_ENV, '99')

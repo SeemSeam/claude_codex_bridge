@@ -252,8 +252,8 @@ class FailingStartExecutionService(RecordingExecutionService):
 
 
 class FailingRestoreExecutionService(RecordingExecutionService):
-    def restore(self, job, *, runtime_context=None):
-        del runtime_context
+    def restore(self, job, *, runtime_context=None, defer_cleanup=False):
+        assert defer_cleanup
         return ExecutionRestoreResult(
             job_id=job.job_id,
             agent_name=job.agent_name,
@@ -265,8 +265,8 @@ class FailingRestoreExecutionService(RecordingExecutionService):
 
 
 class RestartedRuntimeRestoreExecutionService(RecordingExecutionService):
-    def restore(self, job, *, runtime_context=None):
-        del runtime_context
+    def restore(self, job, *, runtime_context=None, defer_cleanup=False):
+        assert defer_cleanup
         return ExecutionRestoreResult(
             job_id=job.job_id,
             agent_name=job.agent_name,
@@ -2440,7 +2440,7 @@ def test_dispatcher_single_target_submit_keeps_stopped_agent_queued_until_tick(t
     assert runtime.health == 'restored'
 
 
-def test_dispatcher_single_target_submit_keeps_failed_agent_queued_until_tick(tmp_path: Path) -> None:
+def test_dispatcher_single_target_submit_never_revives_failed_agent_for_queued_work(tmp_path: Path) -> None:
     project_root = tmp_path / 'repo-failed'
     ctx = _bootstrap_test_project(project_root)
     layout = PathLayout(project_root)
@@ -2488,14 +2488,17 @@ def test_dispatcher_single_target_submit_keeps_failed_agent_queued_until_tick(tm
     assert runtime.health == 'failed'
 
     started = dispatcher.tick()
-    assert len(started) == 1
+    assert started == ()
+    queued = dispatcher.get(receipt.jobs[0].job_id)
+    assert queued is not None
+    assert queued.status is JobStatus.ACCEPTED
     runtime = registry.get('codex')
     assert runtime is not None
-    assert runtime.state is AgentState.BUSY
-    assert runtime.health == 'restored'
+    assert runtime.state is AgentState.FAILED
+    assert runtime.health == 'failed'
 
 
-def test_dispatcher_single_target_submit_with_missing_runtime_and_restore_state_starts_via_tick_handoff(
+def test_dispatcher_single_target_submit_with_missing_runtime_keeps_queued_without_synthetic_runtime(
     tmp_path: Path,
 ) -> None:
     project_root = tmp_path / 'repo-missing-runtime'
@@ -2539,11 +2542,11 @@ def test_dispatcher_single_target_submit_with_missing_runtime_and_restore_state_
     assert registry.get('codex') is None
 
     started = dispatcher.tick()
-    assert len(started) == 1
-    runtime = registry.get('codex')
-    assert runtime is not None
-    assert runtime.state is AgentState.BUSY
-    assert runtime.health == 'restored'
+    assert started == ()
+    queued = dispatcher.get(receipt.jobs[0].job_id)
+    assert queued is not None
+    assert queued.status is JobStatus.ACCEPTED
+    assert registry.get('codex') is None
 
 
 def test_dispatcher_restore_running_jobs_marks_unrecoverable_execution_incomplete(tmp_path: Path) -> None:

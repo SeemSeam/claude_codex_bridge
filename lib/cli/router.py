@@ -94,6 +94,11 @@ def print_start_help(*, file=None) -> None:
                                     Run one worker/reviewer/orchestrator/round-checker round and write loop artifacts.
               ccb kill             Stop the current project's background runtime.
               ccb kill -f          Force cleanup project-owned runtime residue.
+              ccb cleanup --dry-run [--json]  Preview project cache cleanup without deleting anything.
+              ccb cleanup --select <category>... --dry-run [--json]
+                                    Review selected cache categories and emit a confirmation digest.
+              ccb cleanup --select <category>... --confirm <digest> [--json]
+                                    Irreversibly delete reviewed cache categories for the stopped project.
               ccb cleanup          Prune safe provider rebuildable caches after ccbd is stopped.
               ccb cleanup --legacy-provider-caches
                                     Also remove caches for project roots that no longer exist.
@@ -347,16 +352,41 @@ _COMMAND_HELP = {
           `ccb ps` remains a compatibility alias.
     """,
     "doctor-storage": """
-        usage: ccb doctor storage [--json]
+        usage: ccb doctor storage [--allocated] [--json]
+               ccb [--project PATH ...] doctor storage --allocated [--global] [--json]
 
         Storage diagnostics subview:
-          ccb doctor storage        Show .ccb storage class totals and largest entries.
-          ccb doctor storage --json Emit full storage classification payload.
+          ccb doctor storage                    Show .ccb storage class totals and largest entries.
+          ccb doctor storage --json             Emit v1 storage classification payload.
+          ccb doctor storage --allocated        Show read-only allocated block usage for one project.
+          ccb doctor storage --allocated --json Emit allocated block usage payload without bootstrapping.
+          Repeat --project before doctor for multiple projects. --global adds verified CCB roots;
+          without explicit projects it reports global usage only.
+    """,
+    "doctor-resources": """
+        usage: ccb doctor resources [--json]
+               ccb --project PATH [--project PATH ...] doctor resources [--json]
+
+        Memory diagnostics subview:
+          ccb doctor resources         Show read-only project memory totals by metric, role, agent, and provider.
+          ccb doctor resources --json  Emit project memory usage payload without bootstrapping.
+          Repeat --project before doctor to count shared processes only once across projects.
     """,
     "cleanup": """
         usage: ccb cleanup [--legacy-provider-caches]
+               ccb cleanup --dry-run [--json]
+               ccb cleanup --select <category>... --dry-run [--json]
+               ccb cleanup --select <category>... --confirm <digest> [--json]
 
         Storage cleanup:
+          ccb cleanup --dry-run [--json]
+                        Preview candidates and blockers only. Cannot be combined with legacy cleanup.
+          ccb cleanup --select <category>... --dry-run [--json]
+                        Review selected cache categories for the stopped current project and print a confirmation digest.
+                        Repeat --select once per category: claude_tool_cache, gemini_tool_cache,
+                        claude_version_cache, pane_crash_log. Selection never includes legacy cleanup.
+          ccb cleanup --select <category>... --confirm <digest> [--json]
+                        Irreversibly delete the reviewed categories after matching the digest; no auto-retry on failure.
           ccb cleanup   Prune safe rebuildable caches for the stopped current project.
           ccb cleanup --legacy-provider-caches
                         Also remove legacy provider caches whose recorded project roots no longer exist.
@@ -538,13 +568,14 @@ _COMMAND_HELP = {
               write `.ccb/runtime/loops/<loop-id>/` artifacts.
     """,
     "doctor": """
-        usage: ccb doctor [ps|logs <agent>|storage] [--output [PATH]]
+        usage: ccb doctor [ps|logs <agent>|storage|resources] [--output [PATH]]
 
         Deep diagnostics:
           ccb doctor               Print project diagnostic summary.
           ccb doctor ps            Show the runtime/session/workspace diagnostics subview.
           ccb doctor logs <agent>  Tail the runtime/session log diagnostics subview for one agent.
-          ccb doctor storage       Show .ccb storage class totals.
+          ccb doctor storage       Show .ccb storage class totals (`--allocated` for read-only block usage).
+          ccb doctor resources     Show read-only project memory usage (`--json` for structured payload).
           ccb doctor --output      Export a support bundle to the default path.
           ccb doctor --output PATH Export a support bundle to PATH.
           `ccb ps` and `ccb logs <agent>` remain compatibility entrypoints.

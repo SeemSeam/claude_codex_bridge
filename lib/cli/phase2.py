@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Sequence, TextIO
@@ -16,7 +17,15 @@ from cli.phase2_runtime import (
     stream_is_tty as _stream_is_tty_impl,
 )
 from cli.phase2_services import build_phase2_dispatch_services
-from cli.render import render_kill, write_lines
+from cli.render import (
+    render_cleanup_preview,
+    render_cleanup_selection_execute,
+    render_cleanup_selection_review,
+    render_doctor_resources,
+    render_doctor_storage_allocated,
+    render_kill,
+    write_lines,
+)
 from cli.services.ack import ack_reply
 from cli.services.ask import exit_code_for_ask_status, submit_ask, watch_ask_job, write_ask_output
 from cli.services.cancel import cancel_job
@@ -28,7 +37,15 @@ from cli.services.config_ui import open_config_ui_url, prepare_config_ui
 from cli.services.config_validate import effective_config_context, migrate_config_context, validate_config_context
 from cli.services.project_command_approval import approve_project_commands_context, inspect_project_commands
 from cli.services.doctor import doctor_summary
-from cli.services.doctor_storage import doctor_storage_summary
+from cli.services.doctor_resources import (
+    doctor_resources,
+    sanitize_doctor_resources_error,
+)
+from cli.services.doctor_storage import (
+    doctor_storage_allocated,
+    doctor_storage_summary,
+    sanitize_doctor_storage_error,
+)
 from cli.services.diagnostics import export_diagnostic_bundle
 from cli.services.fault import arm_fault_rule, clear_fault_rule, list_fault_rules
 from cli.services.frontdesk_intake_command import frontdesk_intake_command
@@ -77,6 +94,14 @@ def maybe_handle_phase2(
     command = parse_phase2_command(argv, config_command=config_command, err=err)
     if command is None:
         return 2
+    if _is_doctor_storage_allocated(command):
+        return _handle_doctor_storage_allocated(command, cwd=cwd, out=out, err=err)
+    if _is_doctor_resources(command):
+        return _handle_doctor_resources(command, cwd=cwd, out=out, err=err)
+    if command.kind == 'cleanup' and (command.selected_categories or command.confirm_digest is not None):
+        return _handle_cleanup_selection(command, cwd=cwd, out=out, err=err)
+    if command.kind == 'cleanup' and command.dry_run:
+        return _handle_cleanup_preview(command, cwd=cwd, out=out, err=err)
 
     try:
         try:
@@ -93,6 +118,8 @@ def maybe_handle_phase2(
 
 
 def _command_requires_bootstrap_config(command) -> bool:
+    if _is_doctor_storage_allocated(command) or _is_doctor_resources(command):
+        return False
     kind = getattr(command, 'kind', None)
     return kind not in {
         'cleanup',
@@ -107,6 +134,158 @@ def _command_requires_bootstrap_config(command) -> bool:
         'question',
         'reload',
     }
+
+
+def _handle_cleanup_preview(command, *, cwd: Path | None, out: TextIO, err: TextIO) -> int:
+    from resource_usage.cleanup_preview import preview_cleanup
+    from resource_usage.discovery import resolve_project
+
+    try:
+        payload = preview_cleanup(resolve_project(cwd or Path.cwd(), project=command.project))
+    except (ValueError, RuntimeError, OSError) as exc:
+        reason = 'invalid or unavailable project' if isinstance(exc, ValueError) else 'cleanup preview failed'
+        print(f'command_status: failed\nerror: {reason}', file=err)
+        return 1
+    if command.json_output:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), file=out)
+    else:
+        write_lines(out, render_cleanup_preview(payload))
+    return 0
+
+
+_SELECTION_ERROR_CODES = frozenset({
+    'invalid_selection',
+    'blocked',
+    'stale',
+    'busy',
+    'unsupported',
+    'partial',
+    'error',
+})
+
+
+def _safe_selection_error_code(exc: Exception) -> str:
+    code = str(exc).strip()
+    return code if code in _SELECTION_ERROR_CODES else 'error'
+
+
+def _handle_cleanup_selection(command, *, cwd: Path | None, out: TextIO, err: TextIO) -> int:
+    from resource_usage.cleanup_selection import SelectionError, execute_selection, review_selection
+    from resource_usage.discovery import resolve_project
+
+    is_execute = command.confirm_digest is not None
+    try:
+        project = resolve_project(cwd or Path.cwd(), project=command.project)
+        categories = list(command.selected_categories)
+        if is_execute:
+            payload = execute_selection(project, categories, command.confirm_digest)
+        else:
+            payload = review_selection(project, categories)
+    except ValueError:
+        print('command_status: failed\nerror: invalid or unavailable project', file=err)
+        return 1
+    except SelectionError as exc:
+        reason = _safe_selection_error_code(exc)
+        lines = [
+            'command_status: failed',
+            f'error: {reason}',
+        ]
+        if reason == 'partial':
+            lines.append('note: deletion may be partially complete; do not auto-retry; re-run with --dry-run to review')
+        else:
+            lines.append('note: no automatic retry; re-run with --dry-run to review')
+        print('\n'.join(lines), file=err)
+        return 1
+    except (RuntimeError, OSError):
+        action = 'cleanup execution failed' if is_execute else 'cleanup review failed'
+        print(f'command_status: failed\nerror: {action}\nnote: no automatic retry', file=err)
+        return 1
+
+    if command.json_output:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), file=out)
+    elif is_execute:
+        write_lines(out, render_cleanup_selection_execute(payload))
+    else:
+        write_lines(out, render_cleanup_selection_review(payload))
+    return 0
+
+
+def _explicit_scope(command, cwd):
+    from resource_usage.scope import resolve_projects
+
+    paths = command.projects or ((command.project,) if command.project else ())
+    return resolve_projects(cwd or Path.cwd(), paths)
+
+
+def _is_doctor_storage_allocated(command) -> bool:
+    return (
+        getattr(command, 'kind', None) == 'doctor'
+        and bool(getattr(command, 'storage', False))
+        and bool(getattr(command, 'allocated', False))
+    )
+
+
+def _handle_doctor_storage_allocated(
+    command,
+    *,
+    cwd: Path | None,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    try:
+        if command.projects or command.include_global:
+            from resource_usage.disk import scan_allocated_many
+
+            payload = scan_allocated_many(_explicit_scope(command, cwd), include_global=command.include_global)
+        else:
+            payload = doctor_storage_allocated(cwd=cwd, project=command.project)
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(
+            f'command_status: failed\nerror: {sanitize_doctor_storage_error(exc)}',
+            file=err,
+        )
+        return 1
+    if bool(getattr(command, 'json_output', False)):
+        out.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        out.write('\n')
+        return 0
+    write_lines(out, render_doctor_storage_allocated(payload))
+    return 0
+
+
+def _is_doctor_resources(command) -> bool:
+    return (
+        getattr(command, 'kind', None) == 'doctor'
+        and bool(getattr(command, 'resources', False))
+    )
+
+
+def _handle_doctor_resources(
+    command,
+    *,
+    cwd: Path | None,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    try:
+        if command.projects:
+            from resource_usage.memory import scan_memory_many
+
+            payload = scan_memory_many(_explicit_scope(command, cwd))
+        else:
+            payload = doctor_resources(cwd=cwd, project=command.project)
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(
+            f'command_status: failed\nerror: {sanitize_doctor_resources_error(exc)}',
+            file=err,
+        )
+        return 1
+    if bool(getattr(command, 'json_output', False)):
+        out.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        out.write('\n')
+        return 0
+    write_lines(out, render_doctor_resources(payload))
+    return 0
 
 
 def _render_kill_without_anchor(command, *, cwd: Path | None, out: TextIO) -> int:
@@ -170,7 +349,9 @@ def _dispatch_services():
         open_config_ui_url=open_config_ui_url,
         clear_fault_rule=clear_fault_rule,
         doctor_summary=doctor_summary,
+        doctor_resources=doctor_resources,
         doctor_storage_summary=doctor_storage_summary,
+        doctor_storage_allocated=doctor_storage_allocated,
         effective_config_context=effective_config_context,
         exit_code_for_ask_status=exit_code_for_ask_status,
         export_diagnostic_bundle=export_diagnostic_bundle,

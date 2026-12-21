@@ -4,8 +4,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from ccbd.services.project_namespace_pane import ProjectNamespacePaneRecord
-from ccbd.services.project_namespace_pane import snapshot_project_namespace_panes
+from ccbd.services.project_namespace_pane import (
+    ProjectNamespacePaneRecord,
+    inspect_project_namespace_pane,
+    snapshot_project_namespace_panes,
+)
 from ccbd.services.project_namespace_runtime.materialize_topology import (
     _list_sidebar_geometry_records,
     existing_topology_agent_panes,
@@ -501,3 +504,50 @@ def test_authoritative_topology_cmd_is_unique_and_fail_closed() -> None:
         topology_plan=topology_plan,
         pane_records=duplicate_cmd,
     ) == 'topology_cmd_panes_changed'
+
+
+def test_namespace_pid_and_command_only_queried_for_launch() -> None:
+    class Backend:
+        def _tmux_run(self, args, **kwargs):
+            del kwargs
+            if args[:3] == ['list-panes', '-a', '-F']:
+                assert '#{pane_pid}' not in args[3] and '#{pane_current_command}' not in args[3]
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=(
+                        '%1\tccb-demo\t@0\tmain\t0\tagent\tomp1\tmain\t\t\tproj-1\tccbd\t7'
+                        '\tomp1\tomp1\tlabel-1\tborder-1\tactive-1\tccb-omp1-abc\t120\t80\n'
+                    ),
+                )
+            if args[:4] == ['display-message', '-p', '-t', '%1']:
+                evidence = args[4].endswith('#{pane_pid}\t#{pane_current_command}')
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=(
+                        '%1\tccb-demo\t@0\tmain\t0\tagent\tomp1\tmain\t\t\tproj-1\tccbd\t7'
+                        '\tomp1\tomp1\tlabel-1\tborder-1\tactive-1\tccb-omp1-abc\t120\t80'
+                        + ('\t42010\tbun\n' if evidence else '\n')
+                    ),
+                )
+            raise AssertionError(f'unexpected tmux args: {args}')
+
+    backend = Backend()
+    records = snapshot_project_namespace_panes(backend)
+    assert records is not None
+    assert records['%1'].pane_pid is None
+    assert records['%1'].pane_current_command is None
+    assert inspect_project_namespace_pane(backend, '%1').pane_pid is None
+
+    inspected = inspect_project_namespace_pane(backend, '%1', launch_evidence=True)
+    assert inspected is not None
+    assert inspected.pane_pid == 42010
+    assert inspected.pane_current_command == 'bun'
+    assert inspected.ccb_session_id == 'ccb-omp1-abc'
+
+
+def test_inspect_namespace_pane_rejects_redirected_tmux_target() -> None:
+    class Backend:
+        def _tmux_run(self, args, **kwargs):
+            return SimpleNamespace(returncode=0, stdout='%2\tccb-demo\t0\tagent\tomp1\tproj-1\tccbd\n')
+
+    assert inspect_project_namespace_pane(Backend(), '%1') is None

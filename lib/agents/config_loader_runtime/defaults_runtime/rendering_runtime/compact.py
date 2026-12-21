@@ -33,7 +33,7 @@ def core_agent_defaults_match(spec) -> bool:
         and spec.model is None
         and spec.thinking is None
         and not spec.startup_args
-        and not spec.env
+        and not spec.explicit_env()
     )
 
 

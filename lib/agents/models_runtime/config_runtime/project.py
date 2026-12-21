@@ -7,6 +7,7 @@ from ..names import SCHEMA_VERSION, AgentValidationError
 from .loop_capacity import LoopCapacityConfig
 from .workflow import CONFIG_SCHEMA_V2, CONFIG_SCHEMA_V3, WorkflowConfig
 from .maintenance import MaintenanceHeartbeatConfig
+from .residency import IMPLICIT_RESIDENCY, ResidencyConfig, resolve_agent_residency
 from .topology import (
     SidebarSpec,
     SidebarViewSpec,
@@ -23,6 +24,21 @@ from .topology import (
     validate_windows_reference_agents,
 )
 from .validation import normalize_agent_specs, normalize_default_agents, resolve_layout_spec
+
+
+def _inherit_residency(spec, *, policy: ResidencyConfig, inherit_new: bool, preserved: bool):
+    """The Agent under the project residency policy.
+
+    ``inherit_new`` means the table chose its mode, so every Agent takes it. Otherwise only an
+    Agent that already inherited a mode is resolved again: a rebuild then carries the implicit
+    default without adding it to an Agent that never had it. A preserved Agent keeps the mode of
+    the session it already holds.
+    """
+    if preserved:
+        return spec
+    if inherit_new or spec.inherited_env_keys:
+        return resolve_agent_residency(spec, residency=policy)
+    return spec
 
 
 @dataclass(frozen=True)
@@ -43,6 +59,9 @@ class ProjectConfig:
     loop_capacity: LoopCapacityConfig | None = None
     runtime_mux_backend: str | None = None
     workflow: WorkflowConfig | None = None
+    residency: ResidencyConfig | None = None
+    # Ordinary Agents kept for a session that predates the implicit default; never part of the record.
+    residency_preserved: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.version not in {CONFIG_SCHEMA_V2, CONFIG_SCHEMA_V3}:
@@ -54,7 +73,18 @@ class ProjectConfig:
         if self.version == CONFIG_SCHEMA_V3 and self.workflow is None:
             raise AgentValidationError('version 3 requires workflow authority')
         explicit_windows = bool(self.windows_explicit) if self.windows_explicit is not None else self.windows is not None
-        normalized_agents = normalize_agent_specs(self.agents, allow_empty=explicit_windows)
+        residency = self.residency
+        inherit_new = residency is not None and residency.default_mode_explicit
+        preserved = frozenset(self.residency_preserved)
+        normalized_agents = {
+            name: _inherit_residency(
+                spec,
+                policy=residency if residency is not None else IMPLICIT_RESIDENCY,
+                inherit_new=inherit_new,
+                preserved=name in preserved,
+            )
+            for name, spec in normalize_agent_specs(self.agents, allow_empty=explicit_windows).items()
+        }
         defaults = normalize_default_agents(self.default_agents, normalized_agents=normalized_agents, allow_empty=explicit_windows)
         if explicit_windows:
             windows_input = tuple(self.windows or ())
@@ -139,6 +169,8 @@ class ProjectConfig:
             payload['runtime'] = {'mux': {'backend': self.runtime_mux_backend}}
         if self.workflow is not None:
             payload['workflow'] = self.workflow.to_record()
+        if self.residency is not None:
+            payload['residency'] = self.residency.to_record()
         return payload
 
 

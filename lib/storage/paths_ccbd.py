@@ -232,6 +232,10 @@ class CcbdOpsPathMixin:
         return self.ccbd_dir / 'reload-handoff.json'
 
     @property
+    def ccbd_move_recovery_path(self):
+        return self.ccbd_dir / 'move-recovery.json'
+
+    @property
     def ccbd_active_followups_path(self):
         return self.ccbd_dir / 'active-followups.jsonl'
 

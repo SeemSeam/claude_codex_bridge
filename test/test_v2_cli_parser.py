@@ -326,6 +326,87 @@ def test_parse_cleanup(parser: CliParser) -> None:
         project=None,
         legacy_provider_caches=True,
     )
+    for flags in (['--dry-run', '--json'], ['--json', '--dry-run']):
+        assert parser.parse(['cleanup', *flags]) == ParsedCleanupCommand(project=None, dry_run=True, json_output=True)
+    for flags in (['--json'], ['--dry'], ['--dry-run', '--legacy-provider-caches'],
+                  ['--dry-run', '--dry-run'], ['--global'], ['--dry-run', '--project', 'other']):
+        with pytest.raises(CliUsageError):
+            parser.parse(['cleanup', *flags])
+
+
+def test_parse_cleanup_selection(parser: CliParser) -> None:
+    digest = 'a' * 64
+    assert parser.parse(['cleanup', '--select', 'pane_crash_log', '--dry-run']) == ParsedCleanupCommand(
+        project=None,
+        dry_run=True,
+        selected_categories=('pane_crash_log',),
+    )
+    assert parser.parse([
+        'cleanup', '--json', '--select', 'pane_crash_log', '--select', 'claude_tool_cache', '--dry-run',
+    ]) == ParsedCleanupCommand(
+        project=None,
+        dry_run=True,
+        json_output=True,
+        selected_categories=('pane_crash_log', 'claude_tool_cache'),
+    )
+    assert parser.parse([
+        'cleanup', '--select', 'pane_crash_log', '--confirm', digest,
+    ]) == ParsedCleanupCommand(
+        project=None,
+        selected_categories=('pane_crash_log',),
+        confirm_digest=digest,
+    )
+    assert parser.parse([
+        'cleanup', '--confirm', digest, '--select', 'pane_crash_log', '--select', 'gemini_tool_cache', '--json',
+    ]) == ParsedCleanupCommand(
+        project=None,
+        json_output=True,
+        selected_categories=('pane_crash_log', 'gemini_tool_cache'),
+        confirm_digest=digest,
+    )
+
+    invalid_cases = (
+        ['--select', 'pane_crash_log'],
+        ['--select'],
+        ['--select', ''],
+        ['--select', '   '],
+        ['--select', '--dry-run'],
+        ['--select', 'pane_crash_log', '--select', 'pane_crash_log', '--dry-run'],
+        ['--select', 'omp_tool_cache', '--dry-run'],
+        ['--select', '../agents', '--confirm', digest],
+        ['--select', '*', '--dry-run'],
+        ['--select', 'pane_crash_log', '--confirm', digest + '\n'],
+        ['--select', 'pane_crash_log', '--confirm', 'a' * 63],
+        ['--confirm', digest],
+        ['--select', 'pane_crash_log', '--confirm'],
+        ['--select', 'pane_crash_log', '--confirm', ''],
+        ['--select', 'pane_crash_log', '--confirm', '--json'],
+        ['--select', 'pane_crash_log', '--dry-run', '--confirm', digest],
+        ['--select', 'pane_crash_log', '--legacy-provider-caches', '--dry-run'],
+        ['--select', 'pane_crash_log', '--legacy-provider-caches', '--confirm', digest],
+        ['--select', 'pane_crash_log', '--dry-run', '--dry-run'],
+        ['--select', 'pane_crash_log', '--confirm', digest, '--confirm', 'b' * 64],
+        ['--select', 'pane_crash_log', '--dry-run', '--json', '--json'],
+        ['--sel', 'pane_crash_log', '--dry-run'],
+        ['--select', 'pane_crash_log', '--conf', digest],
+        ['--select=pane_crash_log', '--dry-run'],
+    )
+    for flags in invalid_cases:
+        with pytest.raises(CliUsageError):
+            parser.parse(['cleanup', *flags])
+    with pytest.raises(CliUsageError):
+        parser.parse(['--project', 'A', '--project', 'B', 'cleanup', '--select', 'pane_crash_log', '--dry-run'])
+
+
+def test_multiple_projects_only_for_read_only_reports(parser: CliParser) -> None:
+    prefix = ['--project', 'A', '--project', 'B']
+    for suffix in ([], ['cleanup'], ['cleanup', '--dry-run'], ['kill'], ['doctor', 'storage'], ['doctor']):
+        with pytest.raises(CliUsageError):
+            parser.parse(prefix + suffix)
+    with pytest.raises(CliUsageError):
+        parser.parse(['--project', '--project', 'B', 'cleanup'])
+    with pytest.raises(CliUsageError):
+        parser.parse(['--project', 'A'] * 65 + ['doctor', 'resources'])
 
 
 def test_parse_removed_attach_command_is_not_active(parser: CliParser) -> None:
@@ -506,6 +587,49 @@ def test_parse_doctor_bundle(parser: CliParser) -> None:
     )
     with pytest.raises(CliUsageError, match='doctor --bundle'):
         parser.parse(['doctor', '--bundle'])
+
+
+def test_parse_doctor_storage_allocated_and_boundaries(parser: CliParser) -> None:
+    assert parser.parse(['doctor', 'storage', '--allocated']) == ParsedDoctorCommand(
+        project=None,
+        storage=True,
+        json_output=False,
+        allocated=True,
+    )
+    assert parser.parse(['doctor', 'storage', '--allocated', '--json']) == ParsedDoctorCommand(
+        project=None,
+        storage=True,
+        json_output=True,
+        allocated=True,
+    )
+    assert parser.parse(['doctor', 'storage', '--json', '--allocated']) == ParsedDoctorCommand(
+        project=None,
+        storage=True,
+        json_output=True,
+        allocated=True,
+    )
+    assert parser.parse(['--project', '/tmp/demo', 'doctor', 'storage', '--allocated', '--json']) == ParsedDoctorCommand(
+        project='/tmp/demo',
+        storage=True,
+        json_output=True,
+        allocated=True,
+    )
+    with pytest.raises(CliUsageError) as exc_post_project:
+        parser.parse(['doctor', 'storage', '--allocated', '--project', '/tmp/secret-proj'])
+    assert '/tmp/secret-proj' not in str(exc_post_project.value)
+    with pytest.raises(CliUsageError):
+        parser.parse(['doctor', 'storage', '--project', '/tmp/secret-proj'])
+    assert parser.parse(['doctor', 'storage', '--allocated', '--global']).include_global
+    with pytest.raises(CliUsageError):
+        parser.parse(['doctor', 'storage', '--global'])
+    with pytest.raises(CliUsageError):
+        parser.parse(['doctor', 'storage', '--global', '--global', '--allocated'])
+    with pytest.raises(CliUsageError):
+        parser.parse(['doctor', '--allocated'])
+    with pytest.raises(CliUsageError):
+        parser.parse(['doctor', 'storage', '--alloc'])
+    with pytest.raises(CliUsageError):
+        parser.parse(['doctor', 'storage', '--allocated', 'extra'])
 
 
 def test_parse_repair_rejects_invalid_forms(parser: CliParser) -> None:

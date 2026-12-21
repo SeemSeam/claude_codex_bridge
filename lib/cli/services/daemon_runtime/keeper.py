@@ -119,12 +119,23 @@ def record_running_intent(context) -> bool:
     return startup_requested
 
 
-def record_shutdown_intent(context, *, reason: str) -> None:
+def record_shutdown_intent(context, *, reason: str, stop_intent: str | None = None, generation: int | None = None) -> bool:
+    """Mark the project stopped and record why, so its keeper lets go; whether the intent was written.
+
+    ``stop_intent`` names the daemon stop the caller asked for, with the generation of the mount it
+    asked. The intent is then written only while the lifecycle still carries exactly that stop:
+    stopped by it, in a phase that stop leaves, at that generation. A lifecycle that merely says
+    stopped proves nothing, as a startup failure or an earlier stop says so too, and a replacement
+    mount is another daemon's. Under the same lock, a start that came since has set the lifecycle
+    running again, and its mount keeps its keeper.
+    """
     store = CcbdLifecycleStore(context.paths)
     manager = MountManager(context.paths)
     guard = OwnershipGuard(context.paths, manager)
     with guard.startup_lock():
         current = store.load()
+        if stop_intent is not None and not _carries_stop(current, context.project.project_id, stop_intent, generation):
+            return False
         now = utc_now()
         if current is None:
             current = lifecycle_from_inspection(
@@ -150,6 +161,24 @@ def record_shutdown_intent(context, *, reason: str) -> None:
                 reason=reason,
             )
         )
+        return True
+
+
+def _carries_stop(lifecycle, project_id: str, stop_intent: str, generation: int | None) -> bool:
+    """Whether the lifecycle is this project's, stopped by exactly the stop named, at the mount asked about.
+
+    The daemon records the stop it accepted as the lifecycle's shutdown intent and leaves it there
+    through stopping and unmounting. A generation is compared only when one is known.
+    """
+    if (
+        lifecycle is None
+        or lifecycle.project_id != project_id
+        or lifecycle.shutdown_intent != stop_intent
+        or lifecycle.desired_state != 'stopped'
+        or lifecycle.phase not in ('stopping', 'unmounted')
+    ):
+        return False
+    return generation is None or int(lifecycle.generation) == int(generation)
 
 
 def finalize_shutdown_lifecycle(context) -> None:

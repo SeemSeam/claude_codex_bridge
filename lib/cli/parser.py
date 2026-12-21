@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import sys
 from typing import Iterable
 
@@ -94,7 +95,19 @@ _COMMAND_PARSERS = {
 class CliParser:
     def parse(self, argv: Iterable[str]) -> ParsedCommand:
         tokens = list(argv)
-        project, tokens = parse_global_options(tokens, error_type=CliUsageError)
+        projects, tokens = parse_global_options(tokens, error_type=CliUsageError)
+        if len(projects) > 1:
+            from resource_usage.scope import MAX_PROJECTS
+
+            if len(projects) > MAX_PROJECTS:
+                raise CliUsageError(f'at most {MAX_PROJECTS} projects are allowed')
+            if tokens[:2] == ['doctor', 'resources'] or (
+                tokens[:2] == ['doctor', 'storage'] and '--allocated' in tokens[2:]
+            ):
+                parsed = parse_doctor(tokens[1:], project=None, error_type=CliUsageError)
+                return replace(parsed, projects=projects)
+            raise CliUsageError('multiple projects require doctor resources or doctor storage --allocated')
+        project = projects[0] if projects else None
         if not tokens:
             return ParsedStartCommand(project=project, agent_names=(), restore=True, auto_permission=True)
         command = tokens[0]

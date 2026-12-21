@@ -10,7 +10,7 @@ from message_bureau import CallbackEdgeRecord, CallbackEdgeState, MessageState, 
 from storage.text_artifacts import maybe_spill_text, preview_text
 
 from .records import append_event, append_job, get_job
-from .runtime_state import sync_runtime
+from .admission import Admission, admission_pending, recover_admission
 
 CALLBACK_ROUTE_MODE = 'chain'
 CALLBACK_CONTINUATION_MESSAGE_TYPE = 'chain_continuation'
@@ -44,7 +44,8 @@ def validate_nested_ask_request(dispatcher, request: MessageEnvelope) -> None:
     )
 
 
-def register_callback_edge(dispatcher, *, request: MessageEnvelope, jobs: tuple, message_id: str, accepted_at: str) -> None:
+def prepare_callback_edge(dispatcher, *, request: MessageEnvelope, jobs: tuple, message_id: str,
+                          accepted_at: str) -> CallbackEdgeRecord | None:
     validate_callback_request(dispatcher, request)
     if not request_callback_route(request):
         return
@@ -53,7 +54,7 @@ def register_callback_edge(dispatcher, *, request: MessageEnvelope, jobs: tuple,
     parent = _active_parent_job(dispatcher, request.from_actor)
     parent_message = _message_for_job(dispatcher, parent)
     child = jobs[0]
-    edge = CallbackEdgeRecord(
+    return CallbackEdgeRecord(
         edge_id=dispatcher._new_id('cb'),
         parent_job_id=parent.job_id,
         parent_message_id=parent_message.message_id,
@@ -80,7 +81,18 @@ def register_callback_edge(dispatcher, *, request: MessageEnvelope, jobs: tuple,
             'review_tree_digest': request.route_options.get('review_tree_digest'),
         },
     )
-    dispatcher._message_bureau.record_callback_edge(edge)
+
+
+def register_callback_edge(dispatcher, *, edge: CallbackEdgeRecord, child: JobRecord, recovering: bool) -> None:
+    bureau = dispatcher._message_bureau
+    existing = bureau.callback_edge_for_child_job(child.job_id) if recovering else None
+    if existing is None:
+        bureau.record_callback_edge(edge)
+    elif existing != edge:
+        raise dispatcher._dispatch_error('conflicting admission callback')
+    if recovering and any(event.type == 'callback_edge_created' and event.job_id == child.job_id
+                          for event in dispatcher._event_store.read_since(child.agent_name)[1]):
+        return
     append_event(
         dispatcher,
         child,
@@ -92,12 +104,14 @@ def register_callback_edge(dispatcher, *, request: MessageEnvelope, jobs: tuple,
             'callback_target_agent': edge.callback_target_agent,
             'original_caller': edge.original_caller,
         },
-        timestamp=accepted_at,
+        timestamp=edge.created_at,
     )
 
 
 def validate_callback_request(dispatcher, request: MessageEnvelope) -> None:
     parent = _active_parent_job(dispatcher, request.from_actor)
+    if parent is not None and parent.cancel_requested_at is not None:
+        raise dispatcher._dispatch_error('sender parent job is being cancelled')
     allowed_targets = _allowed_chain_targets(parent)
     if not request_callback_route(request):
         if allowed_targets:
@@ -197,6 +211,9 @@ def submit_callback_continuation(
             accepted_at=finished_at,
         )
     except Exception as exc:
+        if admission_pending(dispatcher):
+            # A prepared continuation is recoverable, not a failed chain.
+            raise
         return fail_callback_edge(
             dispatcher,
             updated,
@@ -230,6 +247,7 @@ def repair_callback_edges(dispatcher) -> tuple[CallbackEdgeRecord, ...]:
     if dispatcher._message_bureau is None:
         return ()
     with dispatcher._chain_transition_lock:
+        recover_admission(dispatcher)
         return _repair_callback_edges_locked(dispatcher)
 
 
@@ -475,7 +493,15 @@ def terminalize_cancelled_parent_edge(
     updated_at: str,
 ) -> CallbackEdgeRecord:
     latest = dispatcher._message_bureau.callback_edge(edge.edge_id) or edge
-    if latest.state in _TERMINAL_CALLBACK_STATES:
+    if latest.state is CallbackEdgeState.CONTINUATION_SUBMITTED and latest.continuation_job_id:
+        continuation = get_job(dispatcher, latest.continuation_job_id)
+        if (continuation is not None and continuation.status.value in {'accepted', 'queued'}
+                and continuation.request.route_options.get('chain_edge_id') == latest.edge_id):
+            dispatcher.cancel(continuation.job_id, record_reply=False)
+        elif (continuation is None or continuation.status.value != 'cancelled'
+              or continuation.request.route_options.get('chain_edge_id') != latest.edge_id):
+            return latest
+    elif latest.state in _TERMINAL_CALLBACK_STATES:
         return latest
     return dispatcher._message_bureau.update_callback_edge(
         latest,
@@ -536,39 +562,9 @@ def _submit_continuation_job(dispatcher, *, request: MessageEnvelope, parent_mes
         created_at=accepted_at,
         updated_at=accepted_at,
     )
-    append_job(dispatcher, job)
-    append_event(
-        dispatcher,
-        job,
-        'job_accepted' if status is JobStatus.ACCEPTED else 'job_queued',
-        {'status': status.value, 'chain_continuation': True},
-        timestamp=accepted_at,
-    )
-    dispatcher._state.enqueue_for(job.target_kind, job.target_name, job.job_id)
-    sync_runtime(dispatcher, job.agent_name)
-    dispatcher._message_bureau.record_retry_attempt(parent_message_id, job, accepted_at=accepted_at)
-    parent_message = dispatcher._message_bureau._message_store.get_latest(parent_message_id)
-    if parent_message is not None:
-        _append_submission_job(dispatcher, parent_message.submission_id, job_id=job.job_id, updated_at=accepted_at)
+    Admission((job,), retry_message_id=parent_message_id, continuation=True).prepare(dispatcher)
     return job.job_id, parent_message_id
 
-
-def _append_submission_job(dispatcher, submission_id: str | None, *, job_id: str, updated_at: str) -> None:
-    if not submission_id:
-        return
-    current = dispatcher._submission_store.get_latest(submission_id)
-    if current is None:
-        return
-    job_ids = list(current.job_ids)
-    if job_id not in job_ids:
-        job_ids.append(job_id)
-    dispatcher._submission_store.append(
-        replace(
-            current,
-            job_ids=job_ids,
-            updated_at=updated_at,
-        )
-    )
 
 
 def _existing_continuation_job(dispatcher, edge: CallbackEdgeRecord):

@@ -133,6 +133,53 @@ mkdir -p .ccb
 
 点击 CCB sidebar 左上角的 **⚙ 设置** 图标即可打开本地配置控制面；也可以在项目目录运行 `ccb config ui`。
 
+点击「采样内存」或运行 `ccb doctor resources`（脚本可加 `--json`），只读查看当前项目受管进程的内存快照。Linux 分列 PSS 和 SwapPss，macOS 显示物理内存占用（physical footprint），两种口径不可互换。两端的 RSS 仅供参考，相加可能重复计算共享页。缺失指标显示为未知，不是零。Agent 和 Provider 分组是同一批进程的不同视图，不能叠加。
+
+面板还可以按项目和 Agent 排序：选择已授权的范围，再点「采样内存」。调度空闲只表示没有执行中或排队的调度任务，编辑器和工具仍可能在工作，空闲占用不等于可释放内存。
+
+新启动的受管 OMP 窗格在 Bun 扩展确认原生空闲、没有待处理消息和草稿时，默认空闲 5 分钟回收一次堆内存。项目守护进程默认空闲 10 分钟后回收不可达对象，在支持的 Linux 环境还会归还分配器的空闲页。两者均不退出 Agent、不丢弃会话。可在启动守护进程前设置 `CCB_OMP_IDLE_GC_SECONDS`（10～86400 秒）或 `CCB_CCBD_IDLE_TRIM_SECONDS`（30～86400 秒），设为 `0` 单独关闭对应回收。采样本身不触发回收。
+
+另有两个可选设置。Linux 下 `CCB_CCBD_PRESSURE_TRIM=1` 允许已空闲至少 30 秒的守护进程在近 10 秒内存等待占比达到 10%（PSI `some avg10`）时提前回收；关闭守护进程回收也会关闭此触发条件。支持 `mcp.idleStopMinutes` 的 OMP 版本可用 `CCB_OMP_MCP_IDLE_MINUTES`（1～1440）设置原生共享 MCP 服务的空闲超时；不主动开启共享、不接管私有服务，留空沿用原生策略。
+
+打开磁盘管理后，先按项目和 Agent 统计占用，默认不勾选。勾选整个项目或个别 Agent，点击「清理选项」才核验所选范围内的会话、可重建缓存和过期崩溃日志。在「查看明细」中可逐条排除，审核后再确认。总占用包含目录和共享块，项目和 Agent 分项只统计文件块。待清理和已删除大小按文件逻辑字节计算，不保证释放等量空间。只读盘点也可运行 `ccb doctor storage --allocated`（脚本可加 `--json`）。
+
+默认仅扫描当前项目。使用临时令牌时，点击「显示全部注册项目」可纳入已停止的可信 CCB 项目。面板读取当前环境和用户默认注册表；若指定了 Mobile Host 目录，则仅使用该目录。受保护的项目仅可查看，请先完成待处理任务、停止对应项目，再重新扫描。也可运行 `CCB_HISTORY_PROJECTS=registered ccb config ui` 使用当前环境的注册表，或把 `CCB_HISTORY_PROJECTS` 设为项目绝对路径列表（Unix 用 `:`、Windows 用 `;` 分隔）。不会搜索整块磁盘，固定令牌不能跨项目访问。
+
+- 按时间清理（1–3650 天，默认 7 天）时，额外保留最近 N 次对话；也可忽略时间，只按数量保留最近 N 次（1–1000）。每个项目的每个 Agent、每种 Provider 独立计算。即使所有对话都早于一周，仍保留最新一次；时间并列时可能保留更多。
+- 仅保留当前对话时，当前绑定和最新对话不同则两者都保留。指定会话模式可单选较新的历史，不受天数限制。取消勾选只影响本次选择；永久保留的会话需先解除保护才能删除。
+- 确认前自动复核所选内容，两分钟内确认。只有「全部清空」并额外确认才可能删除最新对话，且须选择该 Agent 的全部合格历史。单个 Agent 超过 200 条时，先按时间或数量分批清理。手动指定会话和全清均不含缓存及日志。
+- 可保存常用保留策略和提醒阈值。交互式启动时每天最多发起一次后台空间检查；磁盘可用空间低于 10%，或最近 24 小时面板按已保存策略核验的候选逻辑大小超过阈值（默认 1 GiB）时提醒。可推迟 24 小时。后台不读取会话正文、不删除文件。清理后面板自动刷新；项目或文件发生变化时可能跳过部分内容，请核对结果。
+- 预览会核验 Codex、OMP、Pi、Claude、Gemini、Droid、Kimi、Grok、DeepSeek 和 Agy 的受管会话文件，按 Provider 展示可清理、受保护和无法核验的记录。项目必须已停止且空闲，执行前还会重新核验。即使全部清空也会保留恢复引用、关联会话和无法核验的文件。外部主目录与原生数据库不在清理范围内。
+
+多项目对比时，把每个 `--project` 放在 `doctor` 之前：
+
+```sh
+ccb --project ./A --project ./B doctor resources --json
+ccb --project ./A --project ./B doctor storage --allocated --global --json
+```
+
+这些 v2 报告中的 `project_N` 对应第 N 个项目参数（最多 64 个），重复目录或别名只保留首次位置。共享进程、共享分配块只计一次，文件逻辑大小按路径计算。单独运行 `ccb doctor storage --allocated --global` 只盘点已核验的 CCB 安装和缓存目录，不含当前项目；要合并项目需显式指定。全局占用不代表可以清理。
+
+磁盘报告用 `project_1:lab`、`project_2:lab` 区分同名 Agent。总占用包含目录块（`directory_bytes`），项目和 Agent 分项仅列文件块。
+
+多项目内存报告分别列出各项目的覆盖情况（`coverage`）和原因（`errors_by_reason`），区分运行记录缺少 PID 和进程已退出。存在采样缺口且没有可核验进程时，内存显示为未知，不算作零。
+
+在 tmux 中启动或重新启动 OMP、Pi 时，如果缺少 Provider PID，CCB 会核验本次启动、窗格归属和实际进程，核验通过才记录 PID。资源扫描不查询 tmux，也不会为旧会话补填 PID。
+
+磁盘分配报告按项目、Agent、Provider 展开可重建缓存（`rebuildable_cache`）。共享块只计一次，无法唯一归属的 Agent 或 Provider 为 `null`。跨存储类别的硬链接块不计入缓存。这是占用量，不是预计可释放空间。
+
+运行 `ccb cleanup --dry-run [--json]`，只读查看当前项目的候选、预计可释放空间和阻塞原因。未知不等于零。**单独运行 `ccb cleanup` 仍会执行原有清理，不是选择界面。**
+
+先停止项目。面板中按 Agent 选择缓存类别，不会连带清理其他 Agent。命令行 `--select` 则覆盖当前项目内该类别的所有合格项：
+
+```bash
+ccb cleanup --select gemini_tool_cache --dry-run
+# 核对类别和数量后，用本次复核输出的摘要替换 DIGEST；删除不可撤销。
+ccb cleanup --select gemini_tool_cache --confirm DIGEST
+```
+
+可重复指定 `--select`，仅支持 `claude_tool_cache`、`gemini_tool_cache`、`claude_version_cache` 和 `pane_crash_log`。不包括旧版共享缓存、外部缓存或会话历史，不与 `--legacy-provider-caches` 混用。缓存盘点中的 OMP 占用不代表允许删除。项目活跃或所选候选变化时须重新预览；执行中断可能只完成部分删除，请重新盘点，勿直接重试。
+
 #### 固化本地 Config UI 访问
 
 Config UI 始终只绑定 loopback。若需要固定本地端口和 token，请在 `.ccb/ccb.config` 中配置 token 的**来源**，不要将 token 明文写入该文件：

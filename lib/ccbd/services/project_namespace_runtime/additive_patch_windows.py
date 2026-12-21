@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import shlex
 from typing import Any
 
 from agents.models import (
@@ -12,11 +11,10 @@ from agents.models import (
     parse_layout_spec,
 )
 from terminal_runtime.placeholders import pane_placeholder_cmd
-from terminal_runtime.tmux_theme import tmux_theme_profile
 from project_command_trust import require_project_command_approval
 
 from .backend import apply_pane_identity, create_window, respawn_pane, session_window_target, split_pane, window_root_pane
-from .sidebar_helper import SIDEBAR_HELPER_ID_OPTION, sidebar_helper_fingerprint
+from .materialize_topology import create_window_sidebar
 
 
 @dataclass
@@ -46,6 +44,7 @@ def create_new_windows(
     result: WindowPatchResult | None = None,
     excluded_agents: tuple[str, ...] | set[str] = (),
     timeout_s: float | None,
+    move_pane_journal=None,
 ) -> WindowPatchResult:
     result = result or WindowPatchResult()
     for window in _new_windows(old_topology, new_topology):
@@ -57,6 +56,7 @@ def create_new_windows(
             result=result,
             timeout_s=timeout_s,
             excluded_agents=excluded_agents,
+            move_pane_journal=move_pane_journal,
         )
     return result
 
@@ -70,6 +70,7 @@ def _create_single_window(
     result: WindowPatchResult,
     timeout_s: float | None,
     excluded_agents: tuple[str, ...] | set[str],
+    move_pane_journal=None,
 ) -> None:
     window_name = str(window.name)
     record = create_window(
@@ -81,6 +82,10 @@ def _create_single_window(
         timeout_s=timeout_s,
     )
     result.created_windows.append(window_name)
+    if move_pane_journal is not None:
+        # Names alone are insufficient for authenticated cleanup: retain the
+        # actual physical window id of the created destination.
+        move_pane_journal.record_created_window(window_name, record.window_id)
     root_pane = window_root_pane(
         backend,
         target_window=session_window_target(current.tmux_session_name, record.window_id or window_name),
@@ -123,38 +128,18 @@ def _maybe_create_sidebar(
     result: WindowPatchResult,
     timeout_s: float | None,
 ) -> str:
-    sidebar = getattr(window, 'sidebar', None)
-    if sidebar is None:
-        return root_pane
     window_name = str(window.name)
-    user_root = split_pane(
+    user_root, sidebar_pane = create_window_sidebar(
+        controller,
         backend,
-        target=root_pane,
-        direction='right',
-        percent=_user_pane_percent_for_sidebar(getattr(sidebar, 'width', '15%')),
-        project_root=controller._layout.project_root,
+        window=window,
+        root_pane=root_pane,
+        namespace_epoch=current.namespace_epoch,
         timeout_s=timeout_s,
     )
-    _append_unique(result.created_panes, user_root)
-    _respawn_sidebar(backend, root_pane, getattr(sidebar, 'launch_args', ()), cwd=str(controller._layout.project_root), timeout_s=timeout_s)
-    apply_pane_identity(
-        backend,
-        pane_id=root_pane,
-        title='sidebar',
-        agent_label='sidebar',
-        project_id=controller._project_id,
-        role='sidebar',
-        slot_key=f'sidebar:{window_name}',
-        window_name=window_name,
-        sidebar_instance=window_name,
-        namespace_epoch=current.namespace_epoch,
-        managed_by='ccbd',
-    )
-    helper_identity = sidebar_helper_fingerprint()
-    setter = getattr(backend, 'set_pane_user_option', None)
-    if helper_identity and callable(setter):
-        setter(root_pane, SIDEBAR_HELPER_ID_OPTION, helper_identity)
-    result.sidebar_panes[window_name] = root_pane
+    if sidebar_pane is not None:
+        _append_unique(result.created_panes, user_root if user_root != root_pane else sidebar_pane)
+        result.sidebar_panes[window_name] = sidebar_pane
     return user_root
 
 
@@ -364,24 +349,6 @@ def _right_pane_percent(node) -> int:
     total = max(1, node.leaf_count)
     right_count = max(1, node.right.leaf_count)
     return max(1, min(99, round((right_count * 100) / total)))
-
-
-def _user_pane_percent_for_sidebar(width: object) -> int:
-    text = str(width or '').strip()
-    if text.endswith('%'):
-        try:
-            sidebar_percent = int(text[:-1])
-        except Exception:
-            sidebar_percent = 15
-        return max(10, min(99, 100 - sidebar_percent))
-    return 85
-
-
-def _respawn_sidebar(backend, pane_id: str, launch_args: tuple[str, ...], *, cwd: str, timeout_s: float | None) -> None:
-    args = tuple(launch_args or ())
-    command = ' '.join(shlex.quote(str(part)) for part in args) if args else pane_placeholder_cmd()
-    command = f'CCB_SIDEBAR_THEME_PROFILE={shlex.quote(tmux_theme_profile())} {command}'
-    respawn_pane(backend, pane_id=pane_id, command=command, cwd=cwd, timeout_s=timeout_s)
 
 
 def _append_unique(values: list[str], value: str) -> None:

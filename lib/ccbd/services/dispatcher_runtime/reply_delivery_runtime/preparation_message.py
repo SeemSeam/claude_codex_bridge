@@ -3,10 +3,12 @@ from __future__ import annotations
 from ccbd.api_models import DeliveryScope, MessageEnvelope, TargetKind
 from mailbox_kernel import InboundEventStatus
 from message_bureau.models import AttemptRecord, AttemptState, MessageRecord, MessageState
+from message_bureau.reply_payloads import delivery_job_id_from_payload, reply_id_from_payload
 
+from ..admission import Admission
 from ..records import append_event
 from ..submission_models import _JobDraft
-from ..submission_recording import _build_job_record, _enqueue_submitted_job
+from ..submission_recording import _build_job_record
 from .constants import (
     REPLY_DELIVERY_INBOUND_EVENT_OPTION,
     REPLY_DELIVERY_MESSAGE_TYPE,
@@ -37,10 +39,10 @@ def build_reply_delivery_request(dispatcher, *, reply, project_id: str, agent_na
     )
 
 
-def append_reply_delivery_message(dispatcher, *, reply, agent_name: str, accepted_at: str, spec, job_id: str) -> None:
+def _delivery_records(dispatcher, *, reply, agent_name: str, accepted_at: str, spec, job_id: str):
     message_id = dispatcher._new_id('msg')
     attempt_id = dispatcher._new_id('att')
-    dispatcher._message_bureau._message_store.append(
+    message = (
         MessageRecord(
             message_id=message_id,
             origin_message_id=reply.message_id,
@@ -58,7 +60,7 @@ def append_reply_delivery_message(dispatcher, *, reply, agent_name: str, accepte
             message_state=MessageState.QUEUED,
         )
     )
-    dispatcher._message_bureau._attempt_store.append(
+    attempt = (
         AttemptRecord(
             attempt_id=attempt_id,
             message_id=message_id,
@@ -72,6 +74,7 @@ def append_reply_delivery_message(dispatcher, *, reply, agent_name: str, accepte
             attempt_state=AttemptState.PENDING,
         )
     )
+    return {'message': message.to_record(), 'attempt': attempt.to_record()}
 
 
 def record_reply_delivery_scheduled(dispatcher, job, *, inbound_event_id: str, reply_id: str, accepted_at: str) -> None:
@@ -112,15 +115,14 @@ def build_reply_delivery_job(dispatcher, *, agent_name: str, head, reply, accept
         },
         workspace_path=workspace_path,
     )
-    job, status = _build_job_record(
+    job, _ = _build_job_record(
         dispatcher,
         draft,
         job_id=job_id,
         submission_id=None,
         accepted_at=accepted_at,
     )
-    _enqueue_submitted_job(dispatcher, job, status=status, accepted_at=accepted_at)
-    append_reply_delivery_message(
+    records = _delivery_records(
         dispatcher,
         reply=reply,
         agent_name=agent_name,
@@ -128,23 +130,37 @@ def build_reply_delivery_job(dispatcher, *, agent_name: str, head, reply, accept
         spec=spec,
         job_id=job_id,
     )
-    rewrite_reply_head(
-        dispatcher,
-        head,
-        reply_id=reply.reply_id,
-        delivery_job_id=job_id,
-        status=InboundEventStatus.QUEUED,
-        updated_at=accepted_at,
-        clear_progress=True,
-    )
-    record_reply_delivery_scheduled(
-        dispatcher,
-        job,
-        inbound_event_id=head.inbound_event_id,
-        reply_id=reply.reply_id,
-        accepted_at=accepted_at,
-    )
+    Admission((job,), reply_delivery=records).prepare(dispatcher)
     return job
+
+
+def apply_reply_delivery(dispatcher, job, records, *, recovering):
+    bureau = dispatcher._message_bureau
+    message = MessageRecord.from_record(records['message'])
+    attempt = AttemptRecord.from_record(records['attempt'])
+    event_id = job.provider_options[REPLY_DELIVERY_INBOUND_EVENT_OPTION]
+    reply_id = job.provider_options[REPLY_DELIVERY_REPLY_ID_OPTION]
+    head = bureau._mailbox_kernel.head_pending_event(job.agent_name)
+    if (head is None or head.inbound_event_id != event_id or reply_id_from_payload(head.payload_ref) != reply_id
+            or delivery_job_id_from_payload(head.payload_ref) not in (None, job.job_id)):
+        raise dispatcher._dispatch_error('reply delivery head changed during admission')
+    for store, key, row in ((bureau._message_store, message.message_id, message),
+                            (bureau._attempt_store, attempt.attempt_id, attempt)):
+        existing = store.get_latest(key) if recovering else None
+        if existing is None:
+            store.append(row)
+        elif existing != row:
+            raise dispatcher._dispatch_error('conflicting reply delivery admission')
+    if not delivery_job_id_from_payload(head.payload_ref):
+        rewrite_reply_head(dispatcher, head, reply_id=reply_id, delivery_job_id=job.job_id,
+                           status=InboundEventStatus.QUEUED, updated_at=job.created_at, clear_progress=True)
+    elif recovering:
+        bureau._mailbox_kernel.rebuild_mailbox_summary(job.agent_name, updated_at=job.created_at)
+    if recovering and any(event.job_id == job.job_id and event.type == 'reply_delivery_scheduled'
+                          for event in dispatcher._event_store.read_since(job.agent_name)[1]):
+        return
+    record_reply_delivery_scheduled(dispatcher, job, inbound_event_id=event_id,
+                                    reply_id=reply_id, accepted_at=job.created_at)
 
 
 __all__ = [

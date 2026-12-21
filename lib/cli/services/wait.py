@@ -5,7 +5,7 @@ import time
 from ccbd.socket_client import CcbdClientError
 
 from .daemon import CcbdServiceError, connect_mounted_daemon
-from .wait_runtime import WaitSummary, wait_for_replies as _wait_for_replies_impl
+from .wait_runtime import WaitSummary, WaitTimeoutError, wait_for_replies as _wait_for_replies_impl
 
 
 def wait_for_replies(context, command) -> WaitSummary:
@@ -20,4 +20,4 @@ def wait_for_replies(context, command) -> WaitSummary:
     )
 
 
-__all__ = ['WaitSummary', 'wait_for_replies']
+__all__ = ['WaitSummary', 'WaitTimeoutError', 'wait_for_replies']

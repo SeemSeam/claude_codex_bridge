@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import re
 
 from .ops_views_common import binding_line, herdr_surface_lines
 
@@ -365,4 +367,363 @@ def render_doctor_storage(payload: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(lines)
 
 
-__all__ = ['render_doctor', 'render_doctor_storage']
+def render_doctor_storage_allocated(payload: Mapping[str, object]) -> tuple[str, ...]:
+    coverage = _format_token(payload.get('coverage'), default='unknown')
+    lines = [
+        f'storage_report: {_format_token(payload.get("report"), default="storage_allocated")}',
+        f'storage_schema_version: {_format_optional_int(payload.get("schema_version"))}',
+        f'storage_scope: {_format_token(payload.get("scope"), default="project")}',
+        f'storage_coverage: {coverage}',
+        f'storage_observed_at: {_format_token(payload.get("observed_at"), default="")}',
+        f'storage_logical_bytes: {_format_optional_int(payload.get("logical_bytes"))}',
+        f'storage_allocated_bytes: {_format_optional_int(payload.get("allocated_bytes"))}',
+        f'storage_directory_bytes: {_format_optional_int(payload.get("directory_bytes"))}',
+        f'storage_shared_bytes: {_format_optional_int(payload.get("shared_bytes"))}',
+        f'storage_file_count: {_format_optional_int(payload.get("file_count"))}',
+    ]
+    for reason, count in _sorted_safe_error_items(payload.get('errors_by_reason')):
+        lines.append(f'storage_error: reason={reason} count={_format_optional_int(count)}')
+    for view in ('project', 'global'):
+        for key, summary in _sorted_bucket_items(payload.get(f'by_{view}')):
+            lines.append(
+                f'storage_{view}: {view}={key} '
+                f'logical_bytes={_format_optional_int(summary.get("logical_bytes"))} '
+                f'allocated_bytes={_format_optional_int(summary.get("allocated_bytes"))} '
+                f'file_count={_format_optional_int(summary.get("file_count"))}'
+            )
+    for storage_class, summary in _sorted_bucket_items(payload.get('by_class')):
+        lines.append(
+            'storage_class: '
+            f'class={storage_class} '
+            f'logical_bytes={_format_optional_int(summary.get("logical_bytes"))} '
+            f'allocated_bytes={_format_optional_int(summary.get("allocated_bytes"))} '
+            f'file_count={_format_optional_int(summary.get("file_count"))}'
+        )
+    for provider, summary in _sorted_bucket_items(payload.get('by_provider')):
+        lines.append(
+            'storage_provider: '
+            f'provider={provider} '
+            f'logical_bytes={_format_optional_int(summary.get("logical_bytes"))} '
+            f'allocated_bytes={_format_optional_int(summary.get("allocated_bytes"))} '
+            f'file_count={_format_optional_int(summary.get("file_count"))}'
+        )
+    for agent, summary in _sorted_bucket_items(payload.get('by_agent')):
+        lines.append(
+            'storage_agent: '
+            f'agent={agent} '
+            f'logical_bytes={_format_optional_int(summary.get("logical_bytes"))} '
+            f'allocated_bytes={_format_optional_int(summary.get("allocated_bytes"))} '
+            f'file_count={_format_optional_int(summary.get("file_count"))}'
+        )
+    rebuildable_rows = _sorted_rebuildable_cache_rows(payload.get('rebuildable_cache'))
+    if rebuildable_rows:
+        lines.append('storage_rebuildable_cache_note: inventory only; not an estimate of reclaimable space')
+        for row in rebuildable_rows:
+            lines.append(
+                'storage_rebuildable_cache: '
+                f'project={row.project} '
+                f'agent={row.agent} '
+                f'provider={row.provider} '
+                f'logical_bytes={_format_optional_int(row.logical_bytes)} '
+                f'allocated_bytes={_format_optional_int(row.allocated_bytes)} '
+                f'file_count={_format_optional_int(row.file_count)}'
+            )
+    return tuple(lines)
+
+
+_RESOURCE_ROLE_ORDER = ('core', 'provider', 'helper', 'tool', 'shared', 'unattributed')
+_SAFE_REASON_CODE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
+_SAFE_STORAGE_PROJECT_RE = re.compile(r'project|shared|global|project_[1-9][0-9]?')
+_SAFE_AGENT_TOKEN_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+_SAFE_PROVIDER_TOKEN_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,63}$')
+_PROJECT_COVERAGE_VALUES = frozenset({'complete', 'partial', 'unsupported'})
+_REBUILDABLE_CACHE_KEYS = frozenset({
+    'project',
+    'agent',
+    'provider',
+    'logical_bytes',
+    'allocated_bytes',
+    'file_count',
+})
+
+
+@dataclass(frozen=True, slots=True)
+class _RebuildableCacheRow:
+    project: str
+    agent: str
+    provider: str
+    logical_bytes: int | None
+    allocated_bytes: int | None
+    file_count: int | None
+
+
+def render_doctor_resources(payload: Mapping[str, object]) -> tuple[str, ...]:
+    coverage = _format_token(payload.get('coverage'), default='unknown')
+    platform_name = _format_token(payload.get('platform'), default='unknown')
+    observed_at = _format_token(payload.get('observed_at'), default='unknown')
+    lines = [
+        f'resources_report: {_format_token(payload.get("report"), default="resources")}',
+        f'resources_schema_version: {_format_optional_int(payload.get("schema_version"))}',
+        f'resources_scope: {_format_token(payload.get("scope"), default="project")}',
+        f'resources_platform: {platform_name}',
+        f'resources_coverage: {coverage}',
+        f'resources_observed_at: {observed_at}',
+        f'resources_process_count: {_format_optional_int(payload.get("process_count"))}',
+        f'resources_pss_bytes: {_format_optional_int(payload.get("pss_bytes"))}',
+        f'resources_swap_pss_bytes: {_format_optional_int(payload.get("swap_pss_bytes"))}',
+        f'resources_rss_bytes: {_format_optional_int(payload.get("rss_bytes"))}',
+        f'resources_footprint_bytes: {_format_optional_int(payload.get("footprint_bytes"))}',
+    ]
+    for reason, count in _sorted_safe_error_items(payload.get('errors_by_reason')):
+        lines.append(f'resources_error: reason={reason} count={_format_optional_int(count)}')
+    for label, summary in _sorted_resource_project_items(payload.get('by_project')):
+        project_line = f'resources_project: project={label}'
+        if label != 'shared' and 'coverage' in summary:
+            project_line = f'{project_line} coverage={_format_project_coverage(summary.get("coverage"))}'
+        lines.append(f'{project_line} {_format_resource_bucket(summary)}')
+        if label != 'shared':
+            for reason, count in _sorted_safe_error_items(summary.get('errors_by_reason')):
+                lines.append(
+                    f'resources_error: project={label} reason={reason} count={_format_optional_int(count)}'
+                )
+        for agent, bucket in _sorted_bucket_items(summary.get('by_agent')):
+            lines.append(f'resources_agent: project={label} agent={agent} {_format_resource_bucket(bucket)}')
+    for role, summary in _sorted_role_bucket_items(payload.get('by_role')):
+        lines.append(f'resources_role: role={role} {_format_resource_bucket(summary)}')
+    for agent, summary in _sorted_bucket_items(payload.get('by_agent')):
+        lines.append(f'resources_agent: agent={agent} {_format_resource_bucket(summary)}')
+    for provider, summary in _sorted_bucket_items(payload.get('by_provider')):
+        lines.append(f'resources_provider: provider={provider} {_format_resource_bucket(summary)}')
+    return tuple(lines)
+
+
+def render_cleanup_preview(payload: Mapping[str, object]) -> tuple[str, ...]:
+    def totals(row: Mapping[str, object]) -> str:
+        return ' '.join(f'{key}={_format_optional_int(row.get(key))}' for key in (
+            'candidate_count', 'logical_bytes', 'estimated_reclaimable_bytes',
+        ))
+
+    lines = [
+        'cleanup_preview: read-only; no files deleted',
+        f'coverage: {payload["coverage"]}',
+        f'blocked: {str(payload["blocked"]).lower()}',
+        f'total: {totals(payload)}',
+    ]
+    for name, row in _sorted_bucket_items(payload.get('by_category')):
+        lines.append(f'category: {_safe_reason_code(name)} {totals(row)}')
+    for key, label in (('errors_by_reason', 'error'), ('skipped_by_reason', 'skipped')):
+        for reason, count in _sorted_safe_error_items(payload.get(key)):
+            lines.append(f'{label}: reason={reason} count={_format_optional_int(count)}')
+    return tuple(lines)
+
+
+def render_cleanup_selection_review(payload: Mapping[str, object]) -> tuple[str, ...]:
+    categories = [
+        _safe_reason_code(item)
+        for item in (payload.get('categories') or ())
+        if isinstance(item, str)
+    ]
+    digest = _format_token(payload.get('digest'), default='unknown')
+    totals = ' '.join(
+        f'{key}={_format_optional_int(payload.get(key))}'
+        for key in ('candidate_count', 'logical_bytes', 'estimated_reclaimable_bytes')
+    )
+    return (
+        'cleanup_selection_review: read-only; no files deleted',
+        'scope: current_project',
+        f'categories: {",".join(categories) if categories else "none"}',
+        f'total: {totals}',
+        f'digest: {digest}',
+        'warning: confirmed deletion is irreversible and will not auto-retry on failure',
+        f'confirm: re-run with --select <category> and --confirm {digest}',
+    )
+
+
+def render_cleanup_selection_execute(payload: Mapping[str, object]) -> tuple[str, ...]:
+    categories = [
+        _safe_reason_code(item)
+        for item in (payload.get('categories') or ())
+        if isinstance(item, str)
+    ]
+    removed_count = _format_optional_int(payload.get('removed_count'))
+    return (
+        'cleanup_selection_execute: completed; deletion is irreversible',
+        'scope: current_project',
+        f'categories: {",".join(categories) if categories else "none"}',
+        f'removed_count: {removed_count}',
+        'note: no automatic retry is performed on failure',
+    )
+
+
+def _format_token(value: object, *, default: str) -> str:
+    if not isinstance(value, str):
+        return default
+    text = value.strip()
+    if not text or any(ch.isspace() for ch in text):
+        return default
+    return text
+
+
+def _safe_reason_code(value: object) -> str:
+    if not isinstance(value, str):
+        return 'unknown_reason'
+    text = value.strip()
+    if _SAFE_REASON_CODE_RE.fullmatch(text):
+        return text
+    return 'unknown_reason'
+
+
+def _format_storage_project(value: object) -> str:
+    if isinstance(value, str) and _SAFE_STORAGE_PROJECT_RE.fullmatch(value):
+        return value
+    return 'unknown'
+
+
+def _format_cache_agent(value: object) -> str:
+    if isinstance(value, str) and '..' not in value and _SAFE_AGENT_TOKEN_RE.fullmatch(value):
+        return value
+    return 'unknown'
+
+
+def _format_cache_provider(value: object) -> str:
+    if isinstance(value, str) and _SAFE_PROVIDER_TOKEN_RE.fullmatch(value):
+        return value
+    return 'unknown'
+
+
+def _format_project_coverage(value: object) -> str:
+    if isinstance(value, str) and value in _PROJECT_COVERAGE_VALUES:
+        return value
+    return 'unknown'
+
+
+def _project_sort_key(project: str) -> tuple[int, int, str]:
+    if project == 'project':
+        return (0, 0, project)
+    if project.startswith('project_'):
+        return (1, int(project[len('project_'):]), project)
+    if project == 'global':
+        return (2, 0, project)
+    if project == 'shared':
+        return (3, 0, project)
+    return (4, 0, project)
+
+
+def _sorted_rebuildable_cache_rows(value: object) -> list[_RebuildableCacheRow]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        return []
+    rows: list[_RebuildableCacheRow] = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            continue
+        if not any(key in item for key in _REBUILDABLE_CACHE_KEYS):
+            continue
+        rows.append(
+            _RebuildableCacheRow(
+                project=_format_storage_project(item.get('project')),
+                agent=_format_cache_agent(item.get('agent')),
+                provider=_format_cache_provider(item.get('provider')),
+                logical_bytes=_optional_nonneg_int(item.get('logical_bytes')),
+                allocated_bytes=_optional_nonneg_int(item.get('allocated_bytes')),
+                file_count=_optional_nonneg_int(item.get('file_count')),
+            )
+        )
+    rows.sort(
+        key=lambda row: (
+            row.allocated_bytes is None,
+            -(row.allocated_bytes or 0),
+            row.logical_bytes is None,
+            -(row.logical_bytes or 0),
+            row.file_count is None,
+            -(row.file_count or 0),
+            _project_sort_key(row.project),
+            row.agent == 'unknown',
+            row.agent,
+            row.provider == 'unknown',
+            row.provider,
+        )
+    )
+    return rows
+
+
+def _sorted_resource_project_items(value: object) -> list[tuple[str, Mapping[str, object]]]:
+    if not isinstance(value, Mapping):
+        return []
+    items = [
+        (_format_storage_project(name), summary)
+        for name, summary in value.items()
+        if isinstance(summary, Mapping)
+    ]
+    items.sort(key=lambda item: _project_sort_key(item[0]))
+    return items
+
+
+def _sorted_safe_error_items(value: object) -> list[tuple[str, int | None]]:
+    if not isinstance(value, Mapping):
+        return []
+    merged: dict[str, int | None] = {}
+    for raw_reason, raw_count in value.items():
+        reason = _safe_reason_code(raw_reason)
+        count = _optional_nonneg_int(raw_count)
+        if reason not in merged:
+            merged[reason] = count
+        elif merged[reason] is not None and count is not None:
+            merged[reason] += count
+        else:
+            merged[reason] = None
+    return sorted(merged.items(), key=lambda item: item[0])
+
+
+def _sorted_role_bucket_items(value: object) -> list[tuple[str, Mapping[str, object]]]:
+    if not isinstance(value, Mapping):
+        return []
+    rank = {name: index for index, name in enumerate(_RESOURCE_ROLE_ORDER)}
+    items = [
+        (str(name), summary)
+        for name, summary in value.items()
+        if isinstance(summary, Mapping)
+    ]
+    items.sort(key=lambda item: (rank.get(item[0], len(rank)), item[0]))
+    return items
+
+
+def _format_resource_bucket(summary: Mapping[str, object]) -> str:
+    return (
+        f'process_count={_format_optional_int(summary.get("process_count"))} '
+        f'pss_bytes={_format_optional_int(summary.get("pss_bytes"))} '
+        f'swap_pss_bytes={_format_optional_int(summary.get("swap_pss_bytes"))} '
+        f'rss_bytes={_format_optional_int(summary.get("rss_bytes"))} '
+        f'footprint_bytes={_format_optional_int(summary.get("footprint_bytes"))}'
+    )
+
+
+def _optional_nonneg_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _format_optional_int(value: object) -> str:
+    parsed = _optional_nonneg_int(value)
+    return str(parsed) if parsed is not None else 'unknown'
+
+
+def _sorted_bucket_items(value: object) -> list[tuple[str, Mapping[str, object]]]:
+    if not isinstance(value, Mapping):
+        return []
+    return [
+        (str(name), summary)
+        for name, summary in sorted(value.items(), key=lambda item: str(item[0]))
+        if isinstance(summary, Mapping)
+    ]
+
+
+__all__ = [
+    'render_cleanup_preview',
+    'render_cleanup_selection_execute',
+    'render_cleanup_selection_review',
+    'render_doctor',
+    'render_doctor_resources',
+    'render_doctor_storage',
+    'render_doctor_storage_allocated',
+]

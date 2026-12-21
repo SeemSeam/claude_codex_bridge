@@ -325,6 +325,8 @@ def _copy_config(
         loop_capacity=config.loop_capacity,
         workflow=config.workflow,
         runtime_mux_backend=config.runtime_mux_backend,
+        residency=config.residency,
+        residency_preserved=config.residency_preserved,
     )
 
 

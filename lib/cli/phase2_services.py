@@ -14,7 +14,9 @@ from cli.render import (
     render_config_validate,
     render_doctor,
     render_doctor_bundle,
+    render_doctor_resources,
     render_doctor_storage,
+    render_doctor_storage_allocated,
     render_fault_arm,
     render_fault_clear,
     render_fault_list,
@@ -57,7 +59,8 @@ from cli.services.config_ui import open_config_ui_url, prepare_config_ui
 from cli.services.config_validate import effective_config_context, migrate_config_context, validate_config_context
 from cli.services.project_command_approval import approve_project_commands_context, inspect_project_commands
 from cli.services.doctor import doctor_summary
-from cli.services.doctor_storage import doctor_storage_summary
+from cli.services.doctor_resources import doctor_resources
+from cli.services.doctor_storage import doctor_storage_allocated, doctor_storage_summary
 from cli.services.diagnostics import export_diagnostic_bundle
 from cli.services.fault import arm_fault_rule, clear_fault_rule, list_fault_rules
 from cli.services.frontdesk_intake_command import frontdesk_intake_command
@@ -105,7 +108,9 @@ def build_phase2_dispatch_services(**overrides):
         open_config_ui_url=open_config_ui_url,
         clear_fault_rule=clear_fault_rule,
         doctor_summary=doctor_summary,
+        doctor_resources=doctor_resources,
         doctor_storage_summary=doctor_storage_summary,
+        doctor_storage_allocated=doctor_storage_allocated,
         effective_config_context=effective_config_context,
         exit_code_for_ask_status=exit_code_for_ask_status,
         export_diagnostic_bundle=export_diagnostic_bundle,
@@ -146,7 +151,9 @@ def build_phase2_dispatch_services(**overrides):
         render_config_validate=render_config_validate,
         render_doctor=render_doctor,
         render_doctor_bundle=render_doctor_bundle,
+        render_doctor_resources=render_doctor_resources,
         render_doctor_storage=render_doctor_storage,
+        render_doctor_storage_allocated=render_doctor_storage_allocated,
         render_fault_arm=render_fault_arm,
         render_fault_clear=render_fault_clear,
         render_fault_list=render_fault_list,

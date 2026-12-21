@@ -113,6 +113,14 @@ def test_control_plane_env_keeps_pi_execution_policy(monkeypatch) -> None:
     assert env['CCB_PI_NO_TERMINAL_TIMEOUT_S'] == '1800'
 
 
+def test_control_plane_env_keeps_exact_pi_native_tui_opt_in(monkeypatch) -> None:
+    monkeypatch.setenv('CCB_PI_NATIVE_TUI', '1')
+    assert control_plane_env()['CCB_PI_NATIVE_TUI'] == '1'
+
+    monkeypatch.setenv('CCB_PI_NATIVE_TUI', '0')
+    assert control_plane_env()['CCB_PI_NATIVE_TUI'] == '0'
+
+
 def test_control_plane_env_keeps_managed_provider_no_terminal_timeouts(monkeypatch) -> None:
     monkeypatch.setenv('CCB_CLAUDE_NO_TERMINAL_TIMEOUT_S', '1800')
     monkeypatch.setenv('CCB_CODEX_NO_TERMINAL_TIMEOUT_S', '1800')

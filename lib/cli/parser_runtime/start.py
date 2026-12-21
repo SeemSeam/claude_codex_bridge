@@ -9,15 +9,13 @@ from .common import parse_args
 _REMOVED_START_FLAGS = {'-a', '--auto', '-r', '--resume', '--restore'}
 
 
-def parse_global_options(tokens: list[str], *, error_type) -> tuple[str | None, list[str]]:
-    remaining = list(tokens)
-    project: str | None = None
-    while remaining and remaining[0] == '--project':
-        remaining.pop(0)
-        if not remaining:
+def parse_global_options(tokens: list[str], *, error_type) -> tuple[tuple[str, ...], list[str]]:
+    index = 0
+    while index < len(tokens) and tokens[index] == '--project':
+        if index + 1 >= len(tokens) or not tokens[index + 1].strip() or tokens[index + 1].startswith('--'):
             raise error_type('--project requires a path')
-        project = remaining.pop(0)
-    return project, remaining
+        index += 2
+    return tuple(tokens[1:index:2]), tokens[index:] if index else tokens
 
 
 def parse_start(tokens: list[str], *, project: str | None, error_type) -> ParsedStartCommand:

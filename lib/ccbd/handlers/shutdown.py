@@ -9,6 +9,8 @@ def build_shutdown_handler(app):
             reason='shutdown',
             clear_start_policy=True,
         )
-        return summary.to_record(), app.socket_server.request_shutdown
+        # A worker that refused the graceful stop keeps its pane, and the daemon keeps serving.
+        after_response = None if summary.unsettled_workers else app.socket_server.request_shutdown
+        return summary.to_record(), after_response
 
     return handle

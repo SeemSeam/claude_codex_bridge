@@ -165,6 +165,53 @@ A blank project starts light: CCB opens one `main` window with a single agent na
 
 Click the **⚙ Settings** icon at the top-left of the CCB sidebar to open the local configuration control panel. You can also run `ccb config ui` from the project directory.
 
+Use **Sample memory** or run `ccb doctor resources` (add `--json` for scripts) for a read-only snapshot of managed processes in the current project. Linux reports PSS and SwapPss separately; macOS reports physical footprint. Neither is a substitute for the other. Both show RSS for reference; summing RSS can double-count shared pages. Missing metrics are unknown, not zero. Agent and provider groups are different views of the same processes, not extra memory.
+
+The panel can also rank authorized projects and their Agents in one sample. Select the scope, then click **Sample memory**. A scheduler-idle Agent has no running or queued dispatch, but its editor or tools may still be active. Its memory is not an estimate of reclaimable space.
+
+New managed OMP panes with the Bun extension can collect garbage once after 5 minutes of native idle, with no pending messages or draft. After 10 quiet minutes the project daemon collects unreachable objects and, where supported on Linux, returns unused allocator pages. Neither action exits an Agent or discards the session. Before starting the daemon, set `CCB_OMP_IDLE_GC_SECONDS` (10–86400) or `CCB_CCBD_IDLE_TRIM_SECONDS` (30–86400) to adjust the intervals; `0` disables that action. Sampling does not trigger either action.
+
+Two settings are opt-in. On Linux, `CCB_CCBD_PRESSURE_TRIM=1` lets a daemon idle for at least 30 seconds collect earlier if memory stalls reach 10% over 10 seconds (PSI `some avg10`); disabling daemon collection also disables this trigger. `CCB_OMP_MCP_IDLE_MINUTES` (1–1440) sets the native idle timeout for shared MCP servers on OMP versions supporting `mcp.idleStopMinutes`. It does not enable sharing or manage private servers. Leave it unset to keep the provider policy.
+
+Disk management first shows disk usage by project and agent. Nothing is selected. Select projects or individual agents and open **Cleanup options** to check their sessions, rebuildable caches and expired crash logs. Use **Details** to exclude records before review. Total allocation includes directories and shared blocks; project and agent rows show file blocks. Selected and deleted sizes are logical bytes, not guaranteed free space. For a read-only disk report, run `ccb doctor storage --allocated` (add `--json` for scripts).
+
+By default the panel covers only the current project. With a temporary token, choose **Show all registered projects** to include trusted CCB projects, even when stopped. This reads the configured and default user registries, or only the explicit Mobile Host directory if set. Protected projects are read-only: finish pending work, stop the project, then rescan. Alternatively start `CCB_HISTORY_PROJECTS=registered ccb config ui` for the configured registry, or set `CCB_HISTORY_PROJECTS` to absolute project paths separated by `:` on Unix or `;` on Windows. No disk-wide search. A project-configured token cannot access other projects.
+
+- Choose an age (1–3650 days, initially 7) and keep at least the last N conversations, or keep the last N regardless of age (1–1000). Each project, agent and provider keeps its own latest conversation even when all are old. Ties may keep more.
+- Keeping just the current conversation also preserves the latest if different. Pick individual sessions to ignore age without bypassing protections. Unchecking a row excludes it from this selection; pinning protects it until explicitly unpinned.
+- Confirm within two minutes of automatic review. Only **Clear all** with extra confirmation can include the latest conversation. It requires every eligible record for each selected agent. Above 200 candidates per agent, reduce them by age or count first. Individual-session and clear-all modes exclude caches and logs.
+- Save a regular retention policy and reminder threshold. Interactive startup schedules a daily background free-space check. Reminders flag less than 10% free space or a panel scan from the last 24 hours whose verified candidates under the saved policy exceed the threshold (initially 1 GiB of logical data). Snooze for 24 hours. Background checks never read conversations or delete files. The panel refreshes after cleanup; review any skips if projects or files changed.
+- Preview checks managed transcripts for Codex, OMP, Pi, Claude, Gemini, Droid, Kimi, Grok, DeepSeek and Agy. It shows eligible, protected and unverified records by provider. Deletion requires a stopped, idle project and a fresh check. Even Clear all preserves recovery references, linked sessions and unverified files. External homes and native databases are outside the cleanup scope.
+
+To compare projects, put each `--project` before `doctor`:
+
+```sh
+ccb --project ./A --project ./B doctor resources --json
+ccb --project ./A --project ./B doctor storage --allocated --global --json
+```
+
+In these v2 reports, `project_N` refers to the Nth argument (up to 64). Aliases keep the first position. Shared processes and allocated blocks count once; logical sizes count each path. `ccb doctor storage --allocated --global` alone checks verified CCB installation and cache roots, not the current project. Add explicit projects to include them. Global usage is not a cleanup recommendation.
+
+Disk reports distinguish names such as `project_1:lab` and `project_2:lab`. The total includes directory blocks (`directory_bytes`); the project and agent breakdowns count file blocks only.
+
+In multi-project memory reports, each project has its own `coverage` and `errors_by_reason`. Missing runtime PIDs and exited processes are reported separately. If no processes can be verified for an affected project, its memory is unknown, not zero.
+
+When starting or restarting OMP or Pi in tmux, CCB can record a missing provider PID after verifying the launch, pane ownership and live process. Resource scans do not query tmux or backfill existing sessions.
+
+The allocated disk report breaks down `rebuildable_cache` by project, Agent and provider. A shared block counts once; a mixed Agent or provider is `null`. Links spanning storage classes do not contribute blocks to the cache total. This is usage, not an estimate of space you can free.
+
+Use `ccb cleanup --dry-run [--json]` to review the current project's candidates, estimated reclaimable space and blockers without deleting anything. Unknown estimates are not zero. **Bare `ccb cleanup` still runs the original cleanup; it does not open a picker.**
+
+Stop the project first. In Config UI, selecting a cache category under one agent leaves other agents alone. On the CLI, `--select` covers all eligible items in the category across agents in the current project:
+
+```bash
+ccb cleanup --select gemini_tool_cache --dry-run
+# Check the categories and count, then replace DIGEST with the review digest. Deletion is permanent.
+ccb cleanup --select gemini_tool_cache --confirm DIGEST
+```
+
+Repeat `--select` for additional categories. Only `claude_tool_cache`, `gemini_tool_cache`, `claude_version_cache` and `pane_crash_log` are selectable. Legacy shared caches, external caches and session history are excluded. Do not combine with `--legacy-provider-caches`. OMP usage in the inventory does not authorize deletion. If the project starts or candidates change, review again. Interrupted cleanup may be partial; rescan instead of retrying blindly.
+
 #### Persistent local Config UI access
 
 The Config UI always binds to loopback. To use a stable local port and token, configure a token **source** in `.ccb/ccb.config`; never put a literal token in that file:

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from agents.models import AgentState
 from ccbd.api_models import JobRecord, JobStatus, TargetKind
 from completion.models import CompletionDecision
 
@@ -10,6 +9,7 @@ from ..completion import build_terminal_state, merge_terminal_decision
 from ..records import append_event, append_job
 from ..runtime_state import sync_runtime
 from .artifacts import spill_terminal_reply_if_needed
+from .outbox import prepare_terminal
 
 
 def persist_terminal_completion(
@@ -32,6 +32,13 @@ def persist_terminal_completion(
         terminal_decision,
         finished_at=finished_at,
     )
+    terminal = replace(
+        current,
+        status=JobStatus(terminal_decision.status.value),
+        terminal_decision=terminal_decision.to_record(),
+        updated_at=finished_at,
+    )
+    prepare_terminal(dispatcher, terminal, cancellation=False, record_reply=True)
     if dispatcher._completion_tracker is not None:
         dispatcher._completion_tracker.finish(current.job_id)
     dispatcher._snapshot_writer.write_completion(
@@ -43,12 +50,6 @@ def persist_terminal_completion(
         updated_at=finished_at,
     )
     append_event(dispatcher, current, 'completion_terminal', terminal_decision.to_record(), timestamp=finished_at)
-    terminal = replace(
-        current,
-        status=JobStatus(terminal_decision.status.value),
-        terminal_decision=terminal_decision.to_record(),
-        updated_at=finished_at,
-    )
     append_job(dispatcher, terminal)
     append_event(
         dispatcher,
@@ -65,7 +66,7 @@ def finish_terminal_runtime(dispatcher, current: JobRecord) -> None:
     if dispatcher._execution_service is not None:
         dispatcher._execution_service.finish(current.job_id)
     if current.target_kind is TargetKind.AGENT:
-        sync_runtime(dispatcher, current.agent_name, state=AgentState.IDLE)
+        sync_runtime(dispatcher, current.agent_name)
 
 
 __all__ = ['finish_terminal_runtime', 'persist_terminal_completion']

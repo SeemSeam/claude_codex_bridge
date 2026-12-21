@@ -117,7 +117,7 @@ def test_launcher_restore_policy_and_native_payload(monkeypatch, tmp_path, resto
     monkeypatch.setattr(launcher, "build_native_start_cmd", lambda *a, **kw:
                         "omp --resume manual" if explicit else f"omp {launcher.OMP_RESTART_SESSION_MARKER}")
     spec = SimpleNamespace(name="demo", startup_args=("--resume", "manual") if explicit else (),
-                           provider_command_template=None)
+                           provider_command_template=None, env={})
     command = launcher._build_start_cmd(launcher._launch_config(), SimpleNamespace(restore=restore),
                                        spec, tmp_path, "ccb-new", prepared_state=prepared)
     assert shlex.split(command) == (["omp", "--resume", "manual"] if explicit else
@@ -143,7 +143,8 @@ def test_darwin_launcher_keeps_native_command_without_collab(monkeypatch, tmp_pa
     monkeypatch.setattr('provider_backends.omp.platform.sys', SimpleNamespace(platform='darwin'))
     prepared = dict(workspace_path=str(tmp_path), omp_home=str(tmp_path / 'home'),
                     omp_state_dir=str(tmp_path / 'state'))
-    spec = SimpleNamespace(name='demo', startup_args=(), provider_command_template=None)
+    spec = SimpleNamespace(name='demo', startup_args=(), provider_command_template=None, env={})
+    monkeypatch.delenv('CCB_OMP_MCP_IDLE_MINUTES', raising=False)
     monkeypatch.setattr(launcher, 'provider_start_parts', lambda _: ('omp',))
     monkeypatch.setattr(launcher, 'socket_temp_root', lambda: tmp_path)
     monkeypatch.setattr(launcher, '_prepare_collab_binding', lambda *a: pytest.fail('Collab binding created'))
@@ -175,7 +176,7 @@ def test_linux_collab_binding_failure_does_not_launch_native(monkeypatch, tmp_pa
     monkeypatch.setattr('provider_backends.omp.platform.sys', SimpleNamespace(platform='linux'))
     prepared = dict(workspace_path=str(tmp_path), omp_home=str(tmp_path / 'home'),
                     omp_state_dir=str(tmp_path / 'state'))
-    spec = SimpleNamespace(name='demo', startup_args=(), provider_command_template=None)
+    spec = SimpleNamespace(name='demo', startup_args=(), provider_command_template=None, env={})
     monkeypatch.setattr(launcher, 'provider_start_parts', lambda _: ('omp',))
     def fail(*args):
         raise RuntimeError('binding unavailable')

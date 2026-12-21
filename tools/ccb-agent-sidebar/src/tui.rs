@@ -1523,6 +1523,9 @@ pub(crate) fn agent_row_spans(agent: &AgentView, theme: SidebarTheme) -> Vec<Spa
         Span::raw(format!("{active} ")),
         Span::raw(display_name),
     ];
+    if let Some(badge) = residency_badge(agent.residency_state.as_deref(), theme) {
+        spans.push(badge);
+    }
     if auth_blocked {
         spans.push(Span::styled(" [login]", Style::default().fg(theme.danger)));
     } else {
@@ -1567,6 +1570,23 @@ pub(crate) fn agent_row_spans(agent: &AgentView, theme: SidebarTheme) -> Vec<Spa
         ));
     }
     spans
+}
+
+fn residency_badge(state: Option<&str>, theme: SidebarTheme) -> Option<Span<'static>> {
+    // Cached residency only, never inferred from activity: resident, always,
+    // absent and unknown states leave the row unchanged.
+    let (label, color) = match state? {
+        "cold" => ("待唤醒", theme.muted),
+        "quiescing" => ("休眠中", theme.info),
+        "hibernated" => ("已休眠", theme.muted),
+        "waking" => ("唤醒中", theme.warning),
+        "blocked" => ("已阻塞", theme.danger),
+        _ => return None,
+    };
+    Some(Span::styled(
+        format!(" [{label}]"),
+        Style::default().fg(color),
+    ))
 }
 
 fn reload_drain_label(agent: &AgentView) -> Option<String> {
@@ -4116,5 +4136,106 @@ mod tests {
             "should include last-4 of current_job_id, got: {text}"
         );
         assert!(!text.contains("·0"), "no queue depth marker, got: {text}");
+    }
+
+    #[test]
+    fn agent_row_places_residency_badge_after_display_name_before_provider() {
+        let mut agent = agent_fixture("agent1", "pi", "idle", "○", "dark_gray", 2, None);
+        agent.display_name = "Agent One".into();
+        agent.residency_state = Some("hibernated".into());
+        let theme = SidebarTheme::default_dark();
+        let spans = agent_row_spans(&agent, theme);
+        let text = spans_text(&spans);
+        assert!(
+            text.contains("Agent One [已休眠] [pi]"),
+            "badge should sit between display name and provider, got: {text}"
+        );
+        let name_index = spans
+            .iter()
+            .position(|span| span.content.contains("Agent One"))
+            .expect("display name span");
+        let badge_index = spans
+            .iter()
+            .position(|span| span.content.contains("已休眠"))
+            .expect("residency badge span");
+        let provider_index = spans
+            .iter()
+            .position(|span| span.content.contains("[pi]"))
+            .expect("provider span");
+        assert!(name_index < badge_index, "badge follows the display name");
+        assert!(badge_index < provider_index, "badge precedes the provider tag");
+        assert_eq!(spans[badge_index].style.fg, Some(theme.muted));
+    }
+
+    #[test]
+    fn residency_badge_labels_and_colors_follow_cached_state() {
+        let theme = SidebarTheme::default_dark();
+        let expected = [
+            ("cold", "待唤醒", theme.muted),
+            ("quiescing", "休眠中", theme.info),
+            ("hibernated", "已休眠", theme.muted),
+            ("waking", "唤醒中", theme.warning),
+            ("blocked", "已阻塞", theme.danger),
+        ];
+        for (state, label, color) in expected {
+            let badge = residency_badge(Some(state), theme).expect("badgeable state renders");
+            assert_eq!(badge.content.as_ref(), format!(" [{label}]"));
+            assert_eq!(badge.style.fg, Some(color), "color for {state}");
+        }
+    }
+
+    #[test]
+    fn residency_badge_absent_without_badgeable_state() {
+        let theme = SidebarTheme::default_dark();
+        for state in [
+            None,
+            Some(""),
+            Some("resident"),
+            Some("always"),
+            Some("absent"),
+            Some("unknown"),
+        ] {
+            assert!(
+                residency_badge(state, theme).is_none(),
+                "{state:?} must not add a badge"
+            );
+        }
+        let agent = agent_fixture("agent1", "pi", "idle", "○", "dark_gray", 0, None);
+        let text = spans_text(&agent_row_spans(&agent, theme));
+        assert!(
+            !text.contains("休眠") && !text.contains("待唤醒"),
+            "unchanged row must not gain a badge, got: {text}"
+        );
+    }
+
+    #[test]
+    fn narrow_agent_row_keeps_name_and_residency_over_trailing_metadata() {
+        let mut response = sample_response();
+        response.view.agents[0].provider = "pi".into();
+        response.view.agents[0].activity_symbol = Some("○".into());
+        response.view.agents[0].residency_state = Some("hibernated".into());
+        response.view.agents[0].queue_depth = 2;
+        response.view.agents[0].current_job_id = Some("job_7deaebaf8043".into());
+        let mut app = SidebarApp::new("main".into());
+        app.apply_response(response);
+
+        let backend = TestBackend::new(24, 14);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+
+        let rendered = terminal.backend().to_string();
+        assert!(rendered.contains("agent1"), "name survives, got: {rendered}");
+        assert!(
+            rendered.contains("[已休眠]"),
+            "residency badge survives narrow width, got: {rendered}"
+        );
+        assert!(
+            !rendered.contains("[pi]"),
+            "trailing provider tag clips first, got: {rendered}"
+        );
+        assert!(
+            !rendered.contains("·2") && !rendered.contains("#8043"),
+            "queue and job metadata clip first, got: {rendered}"
+        );
     }
 }

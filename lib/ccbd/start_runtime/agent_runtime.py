@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import math
-from time import monotonic_ns
-
+import sys
+from time import monotonic_ns, time
+from ccbd import worker_lifecycle
 from ccbd.models import CcbdStartupAgentResult
 from terminal_runtime.tmux_identity import pane_visual
 
@@ -23,6 +24,36 @@ _AGENT_TIMING_FIELDS = (
     'authority_commit',
     'restore_bookkeeping',
 )
+
+
+_TMUX_LAUNCH_SHELL_NAMES = frozenset({'ash', 'bash', 'dash', 'fish', 'ksh', 'sh', 'zsh'})
+_TMUX_PROVIDER_PROCESS_NAMES = {
+    'omp': frozenset({'omp', 'bun'}),
+    'pi': frozenset({'pi', 'node', 'nodejs', 'bun'}),
+}
+
+
+def _worker_launch_gate(runtime_service, *, namespace_backend_impl, assigned_pane_ref):
+    """The settled-worker gate for a start-flow launch that replaces the assigned pane.
+
+    Only a tmux-family pane can host a proven worker: herdr panes are not tmux, so no
+    gate is built there and the launch behaves exactly as before. ``None`` also keeps a
+    caller without layout or registry unfenced, as ``worker_lifecycle`` already allows.
+    """
+    if str(namespace_backend_impl or '').strip().lower() == 'herdr':
+        return None
+    if isinstance(assigned_pane_ref, dict) and str(assigned_pane_ref.get('backend_impl') or '').strip() == 'herdr':
+        return None
+    layout = getattr(runtime_service, '_layout', None)
+    registry = getattr(runtime_service, '_registry', None)
+    if layout is None or registry is None:
+        return None
+
+    def gate(agent_name, launch):
+        return worker_lifecycle.launch_past_worker(
+            worker_lifecycle.source_for(layout, registry), agent_name, launch)
+
+    return gate
 
 
 def _namespace_assigned_pane_id(
@@ -73,6 +104,152 @@ def _best_effort_resolve_pane_pid(*, pane_id, namespace_backend_impl, resolver) 
         return None
 
 
+def _is_exact_tmux_pane_id(value: object) -> bool:
+    text = str(value or '').strip()
+    return text.startswith('%') and text.isascii() and text[1:].isdigit()
+
+
+def _normalized_process_name(value: object) -> str:
+    raw = str(value or '').strip()
+    if not raw or raw.startswith('-'):
+        return ''
+    return raw.replace('\\', '/').rsplit('/', 1)[-1].lower()
+
+
+def _is_launch_shell_name(value: object) -> bool:
+    raw = str(value or '').strip()
+    if not raw:
+        return False
+    name = raw.lstrip('-').replace('\\', '/').rsplit('/', 1)[-1].lower()
+    return name in _TMUX_LAUNCH_SHELL_NAMES
+
+
+def _process_name_matches_provider(value: object, *, provider: str) -> bool:
+    return _normalized_process_name(value) in _TMUX_PROVIDER_PROCESS_NAMES[provider]
+
+
+def _default_process_source():
+    try:
+        if sys.platform == 'linux':
+            from resource_usage.linux import LinuxSource
+
+            return LinuxSource()
+        if sys.platform == 'darwin':
+            from resource_usage.macos import MacOSSource
+
+            return MacOSSource()
+    except Exception:
+        return None
+    return None
+
+
+def _verify_tmux_launch_provider_pid(
+    pane_pid: int,
+    *,
+    provider: str,
+    process_source,
+    launch_started_at: float,
+) -> int | None:
+    """Verify the actual kernel PID matches OMP/Pi, never a shell.
+
+    When ``sh -lc`` / login shell remains as ``pane_pid``, accept only a
+    validated unique direct matching child process (verified ppid, monotonic
+    start identity, and no unrelated direct sibling jobs).
+    """
+    if process_source is None:
+        return None
+    try:
+        root = process_source.info(pane_pid)
+        # Linux btime is rounded to whole seconds; start ticks also truncate.
+        tolerance = 1.05 if process_source.platform == 'linux' else 0.0
+        if root.pid != pane_pid or root.started_at < launch_started_at - tolerance:
+            return None
+        candidate = root
+        if _is_launch_shell_name(root.name):
+            children = process_source.children(pane_pid)
+            if len(children) != 1 or children[0] == pane_pid:
+                return None
+            candidate = process_source.info(children[0])
+            if candidate.pid != children[0] or candidate.ppid != pane_pid or candidate.start < root.start:
+                return None
+            if process_source.info(pane_pid) != root or process_source.children(pane_pid) != children:
+                return None
+        if not _process_name_matches_provider(candidate.name, provider=provider):
+            return None
+        if process_source.info(candidate.pid) != candidate:
+            return None
+        return candidate.pid
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def _best_effort_resolve_tmux_launch_pane_pid(
+    *,
+    binding_state,
+    agent_name: str,
+    provider: str,
+    launch_started_at: float,
+    project_id: str,
+    tmux_socket_path: str | None,
+    tmux_session_name: str | None,
+    assigned_pane_id: str | None,
+    namespace_epoch: int | None,
+    workspace_window_id: str | None,
+    window_name: str | None,
+    resolver,
+    process_source=None,
+) -> int | None:
+    """Resolve runtime_pid for fresh OMP/Pi tmux launches from verified kernel + pane evidence.
+
+    Fail-closed: only accepts a kernel-verified OMP/Pi PID (either ``pane_pid``
+    itself or a validated unique direct child of a launch shell) when the fresh
+    launch created a live binding in the current project tmux namespace/socket
+    and all pane ownership options (including per-launch ``ccb_session_id``)
+    match. Never trusts ``pane_current_command`` alone, never adopts a shell or
+    arbitrary job, and leaves other providers and herdr untouched.
+    """
+    binding = binding_state.binding
+    pane_id = binding_state.project_socket_active_pane_id
+    if resolver is None or binding is None or not _is_exact_tmux_pane_id(pane_id):
+        return None
+    # runtime_pane_facts only sets project_socket_active_pane_id on a socket match.
+    if (
+        not tmux_socket_path or not binding.tmux_socket_path
+        or binding.provider != provider or binding.terminal != 'tmux'
+        or binding.pane_state != 'alive' or binding_state.runtime_ref != f'tmux:{pane_id}'
+        or binding.pane_id != pane_id or binding.active_pane_id != pane_id
+        or (assigned_pane_id is not None and assigned_pane_id != pane_id)
+        or not project_id or not agent_name or not binding.ccb_session_id
+    ):
+        return None
+    try:
+        record = resolver(pane_id)
+    except Exception:
+        return None
+    if record is None or record.pane_id != pane_id or not record.matches_authoritative_topology(
+        tmux_session_name=tmux_session_name, project_id=project_id, role='agent',
+        slot_key=agent_name, window_name=window_name or None, namespace_epoch=namespace_epoch,
+    ):
+        return None
+    if record.agent_label != agent_name or record.ccb_session_id != binding.ccb_session_id:
+        return None
+    if not window_name and workspace_window_id and record.window_id != workspace_window_id:
+        return None
+    pane_pid = record.pane_pid
+    if type(pane_pid) is not int or pane_pid <= 0:
+        return None
+    if not (_process_name_matches_provider(record.pane_current_command, provider=provider)
+            or _is_launch_shell_name(record.pane_current_command)):
+        return None
+    source = process_source if process_source is not None else _default_process_source()
+    return _verify_tmux_launch_provider_pid(
+        pane_pid,
+        provider=provider,
+        launch_started_at=launch_started_at,
+        process_source=source,
+    )
+
+
 def _runtime_ref_prefix(
     namespace_backend_impl: str | None,
     assigned_pane_ref: dict[str, object] | None,
@@ -107,6 +284,7 @@ def start_agent_runtime(
     style_index: int,
     project_id: str,
     tmux_socket_path: str | None,
+    tmux_session_name: str | None = None,
     namespace_backend_impl: str | None = None,
     namespace_epoch: int | None,
     ensure_agent_runtime_fn,
@@ -122,8 +300,11 @@ def start_agent_runtime(
     provider_prepare_ms: float = 0.0,
     binding_reject_reason: str | None = None,
     pane_runtime_pid_resolver=None,
+    tmux_pane_evidence_resolver=None,
+    process_source=None,
 ) -> StartAgentExecution:
     started_ns = monotonic_ns()
+    launch_started_at = time()
     timings_ms: dict[str, float] = {}
     facts_started_ns = monotonic_ns()
     try:
@@ -164,6 +345,11 @@ def start_agent_runtime(
             provider_prepared=provider_prepared,
             effective_command=effective_command,
             reused_pane_identity_current=reused_pane_identity_current,
+            worker_gate_fn=_worker_launch_gate(
+                runtime_service,
+                namespace_backend_impl=namespace_backend_impl,
+                assigned_pane_ref=assigned_pane_ref,
+            ),
             timings_ms=timings_ms,
         )
     except Exception as exc:
@@ -211,6 +397,11 @@ def start_agent_runtime(
             or getattr(namespace_record, 'window_name', None)
             or _binding_attr(binding_state.binding, 'tmux_window_name')
         )
+        backend = namespace_backend_impl or (assigned_pane_ref or {}).get('backend_impl') or 'tmux'
+        fresh_tmux_launch = (
+            binding_state.agent_action in {'launched', 'relaunched'}
+            and spec.provider in _TMUX_PROVIDER_PROCESS_NAMES and backend == 'tmux'
+        )
         attach_kwargs = dict(
             agent_name=agent_name,
             workspace_path=str(plan.workspace_path),
@@ -257,6 +448,18 @@ def start_agent_runtime(
             managed_by='ccbd',
             binding_source='provider-session',
         )
+        if fresh_tmux_launch:
+            # The same pane can host successive launches. Never inherit its previous PID.
+            attach_kwargs['fresh_launch'] = True
+            if not attach_kwargs['runtime_pid'] and not getattr(spec, 'provider_command_template', None):
+                attach_kwargs['runtime_pid'] = _best_effort_resolve_tmux_launch_pane_pid(
+                    binding_state=binding_state, agent_name=agent_name, provider=spec.provider,
+                    launch_started_at=launch_started_at, project_id=project_id,
+                    tmux_socket_path=tmux_socket_path, tmux_session_name=tmux_session_name,
+                    assigned_pane_id=assigned_pane_id, namespace_epoch=namespace_epoch,
+                    workspace_window_id=workspace_window_id, window_name=window_name,
+                    resolver=tmux_pane_evidence_resolver, process_source=process_source,
+                )
         attempt_id = str(getattr(existing, 'mount_attempt_id', '') or '').strip() or None
     except Exception as exc:
         _record_elapsed_ms(timings_ms, 'pane_and_runtime_facts', facts_started_ns)

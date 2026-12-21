@@ -93,6 +93,12 @@ def _delivery_lease(service, agent_name: str, inbound_event_id: str, timestamp: 
 
 
 def _refresh_current(service, agent_name: str, current, timestamp: str):
+    lease = service._lease_store.load(agent_name)
+    if lease is None or lease.lease_state is not service._lease_state_acquired:
+        head = head_pending_event(service, agent_name)
+        if head is None or head.inbound_event_id != current.inbound_event_id:
+            return None
+        service._lease_store.save(_delivery_lease(service, agent_name, current.inbound_event_id, timestamp))
     rebuild_mailbox_summary(service, agent_name, updated_at=timestamp)
     return current
 

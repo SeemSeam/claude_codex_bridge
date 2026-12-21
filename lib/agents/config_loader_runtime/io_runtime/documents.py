@@ -20,7 +20,7 @@ from ..defaults import build_default_project_config
 from ..parsing import validate_project_config
 from ..paths import project_config_path, user_default_config_path
 
-_ALLOWED_HYBRID_TOP_LEVEL_KEYS = {'agents', 'maintenance', 'loop', 'config_ui'}
+_ALLOWED_HYBRID_TOP_LEVEL_KEYS = {'agents', 'maintenance', 'loop', 'config_ui', 'residency'}
 _HYBRID_HEADER_OWNED_AGENT_KEYS = {'provider', 'workspace_mode'}
 
 
@@ -281,6 +281,8 @@ def _merge_hybrid_overlay(
         merged['loop'] = overlay_document['loop']
     if 'config_ui' in overlay_document:
         merged['config_ui'] = overlay_document['config_ui']
+    if 'residency' in overlay_document:
+        merged['residency'] = overlay_document['residency']
     return merged
 
 
@@ -335,7 +337,13 @@ def load_project_config(project_root: Path, *, include_loop_overlays: bool = Tru
         )
     user_default_path = user_default_config_path()
     if user_default_path.exists():
-        config = validate_project_config(_load_config_document(user_default_path), source_path=user_default_path)
+        # Roles and loop profiles of a user default resolve as before; only the sessions that
+        # keep an ordinary Agent under the implicit residency default are read from the project.
+        config = validate_project_config(
+            _load_config_document(user_default_path),
+            source_path=user_default_path,
+            history_root=project_root,
+        )
         _propagate_runtime_mux_backend(config)
         return ConfigLoadResult(
             config=config,

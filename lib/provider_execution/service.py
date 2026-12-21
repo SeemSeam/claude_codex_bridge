@@ -22,12 +22,21 @@ from .service_runtime import (
     acknowledge,
     acknowledge_item,
     active_runtime_snapshots,
+    forget_cleanup,
+    persist_cleanup,
     persist_submission,
+    persist_start_intent,
     poll_updates,
+    release_settled,
     restore_submission,
 )
+from .dispatch_handoff import DispatchHandoffEvidence, handoff_evidence_of
 from .service_state import ExecutionServiceRuntimeState, ExecutionServiceStateMixin
 from .state_store import ExecutionStateStore
+
+
+class StartRevoked(Exception):
+    """A dispatcher reservation was cancelled before start could commit."""
 
 
 class ExecutionService(ExecutionServiceStateMixin):
@@ -51,6 +60,35 @@ class ExecutionService(ExecutionServiceStateMixin):
             active_transition_lock=RLock(),
         )
         self._draft_guards = {}
+        self._polling = {}
+        self._residency = None
+        self._cleanup_adopted = False
+
+    def bind_residency(self, coordinator, lease_path=None) -> None:
+        """Publish the dispatcher's residency coordinator to the adapters that route worker jobs.
+
+        Until a dispatcher is bound, no job is ever handed to a residency worker.
+        """
+        from .residency_route import ResidencyRoute
+
+        self._residency = ResidencyRoute(coordinator, lease_path)
+        adapters = getattr(self._registry, 'adapters', None)
+        for adapter in adapters() if callable(adapters) else ():
+            bind = getattr(adapter, 'bind_route', None)
+            if callable(bind):
+                bind(self._residency)
+
+    def _settled_state(self, job_id: str):
+        """The submission of a terminal result left on disk by this or an earlier daemon, if any."""
+        if self._residency is None or self._state_store is None:
+            return None
+        try:
+            persisted = self._state_store.load(job_id)
+        except (OSError, ValueError):
+            return None
+        if persisted is not None and persisted.pending_decision is not None:
+            return persisted.submission
+        return None
 
     def draft_allows_start(self, job, *, runtime_context) -> bool:
         from .draft_guard import DraftGuard, resolve_job_target
@@ -99,9 +137,29 @@ class ExecutionService(ExecutionServiceStateMixin):
                 return {'job_id': active_job_id, 'reason': 'waiting_for_provider_confirmation'}
         return {}
 
-    def start(self, job: JobRecord, *, runtime_context: ProviderRuntimeContext | None = None) -> ProviderSubmission | None:
+    def reserve_start(self, job_id: str) -> object:
+        # Reserve before publishing RUNNING. A concurrent cancel/finish can
+        # invalidate this permission even before the adapter is entered.
+        token = object()
+        with self._active_transition_lock:
+            if job_id in self._starting or job_id in self._active:
+                raise RuntimeError('provider start already in progress')
+            self._starting[job_id] = token
+        return token
+
+    def release_start(self, job_id: str, token: object) -> None:
+        with self._active_transition_lock:
+            if self._starting.get(job_id) is token:
+                del self._starting[job_id]
+
+    def start(self, job: JobRecord, *, runtime_context: ProviderRuntimeContext | None = None,
+              reservation: object | None = None) -> ProviderSubmission | None:
         start_token = object()
         with self._active_transition_lock:
+            if reservation is not None:
+                if self._starting.get(job.job_id) is not reservation:
+                    raise StartRevoked(job.job_id)
+                del self._starting[job.job_id]
             now = self._clock()
             if self._fault_injection is not None:
                 injected = self._fault_injection.consume_for_job(job, now=now)
@@ -113,6 +171,8 @@ class ExecutionService(ExecutionServiceStateMixin):
             adapter = self._registry.get(job.provider)
             if adapter is None:
                 return None
+            # Durable intent precedes the call that may dispatch the prompt.
+            persist_start_intent(self, job, runtime_context=runtime_context, now=now)
             self._starting[job.job_id] = start_token
         try:
             submission = adapter.start(job, context=runtime_context, now=now)
@@ -129,7 +189,17 @@ class ExecutionService(ExecutionServiceStateMixin):
                 self._persist(job.job_id)
                 return submission
         _cancel_submission(adapter, submission)
+        if reservation is not None:
+            raise StartRevoked(job.job_id)
         return None
+
+    def dispatch_handoff_evidence(self, job_id: str) -> DispatchHandoffEvidence | None:
+        """Durable handoff evidence for a job; it outlives the process that wrote it."""
+        if self._state_store is None:
+            return None
+        with self._active_transition_lock:
+            persisted = self._state_store.load(job_id)
+        return None if persisted is None else handoff_evidence_of(persisted)
 
     def cancel(self, job_id: str) -> None:
         with self._active_transition_lock:
@@ -137,11 +207,18 @@ class ExecutionService(ExecutionServiceStateMixin):
             submission = self._active.pop(job_id, None)
             self._runtime_contexts.pop(job_id, None)
             self._pending_replays.pop(job_id, None)
+            settled = self._settled_state(job_id)
+            # What the provider still owes outlives the execution state, until the adapter confirms it.
+            for owed in (submission, settled):
+                persist_cleanup(self, owed)
             if self._state_store is not None:
                 self._state_store.remove(job_id)
+        if settled is not None:
+            release_settled(self, settled)
         if submission is not None:
             adapter = self._registry.get(submission.provider)
-            _cancel_submission(adapter, submission)
+            if _cancel_submission(adapter, submission):
+                forget_cleanup(self, job_id)
 
     def capture_cancel_evidence(self, job_id: str) -> CompletionDecision | None:
         """Best-effort provider evidence capture before destructive cancellation."""
@@ -169,8 +246,11 @@ class ExecutionService(ExecutionServiceStateMixin):
             self._active.pop(job_id, None)
             self._runtime_contexts.pop(job_id, None)
             self._pending_replays.pop(job_id, None)
+            settled = self._settled_state(job_id)
+            persist_cleanup(self, settled)  # an owed acknowledgement outlives the state it came from
             if self._state_store is not None:
                 self._state_store.remove(job_id)
+        release_settled(self, settled)
 
     def acknowledge(self, job_id: str) -> None:
         with self._active_transition_lock:
@@ -180,9 +260,11 @@ class ExecutionService(ExecutionServiceStateMixin):
         with self._active_transition_lock:
             acknowledge_item(self, job_id, event_seq=event_seq)
 
-    def restore(self, job: JobRecord, *, runtime_context: ProviderRuntimeContext | None = None) -> ExecutionRestoreResult:
+    def restore(self, job: JobRecord, *, runtime_context: ProviderRuntimeContext | None = None,
+                defer_cleanup: bool = False, resume_unsent: bool = True) -> ExecutionRestoreResult:
         with self._active_transition_lock:
-            return restore_submission(self, job, runtime_context=runtime_context)
+            return restore_submission(self, job, runtime_context=runtime_context,
+                                      defer_cleanup=defer_cleanup, resume_unsent=resume_unsent)
 
     def poll(self) -> tuple[ExecutionUpdate, ...]:
         return poll_updates(self)
@@ -244,6 +326,10 @@ class ExecutionService(ExecutionServiceStateMixin):
                     reason=reason,
                     mechanism='missing_active_submission',
                 )
+            if request.job_id in self._polling and self._polling[request.job_id]:
+                # A followup must not replace a deferred send's armed receipt.
+                return ActiveFollowupResult(submission=submission, status='rejected',
+                                            reason='active_submission_starting', mechanism='dispatch_pending')
             adapter = self._registry.get(submission.provider)
             inject_fn = getattr(adapter, 'inject_active_followup', None) if adapter is not None else None
             if not callable(inject_fn):
@@ -321,20 +407,24 @@ def _complete_herdr_pane_ref(value: object) -> bool:
     )
 
 
-def _cancel_submission(adapter, submission: ProviderSubmission) -> None:
+def _cancel_submission(adapter, submission: ProviderSubmission) -> bool:
+    """Interrupt the provider turn this submission owns.
+
+    False when the adapter still owes provider-side cleanup for it; that cleanup then stays recorded.
+    """
     if submission.provider == 'opencode' and submission.runtime_state.get('native_v2'):
         provider_cancel = getattr(adapter, 'cancel', None)
         if callable(provider_cancel):
-            provider_cancel(submission)
-        return  # Native session work must never be cancelled through terminal keys.
+            return provider_cancel(submission) is not False
+        return True  # Native session work must never be cancelled through terminal keys.
     if submission.provider == 'omp' and submission.runtime_state.get('reply_receipt_transport'):
-        return
+        return True
     if submission.runtime_state.get('draft_guard_enabled') and submission.runtime_state.get('prompt_sent') is False:
-        return  # This job owns no provider turn or composer content yet.
+        return True  # This job owns no provider turn or composer content yet.
     provider_cancel = getattr(adapter, 'cancel', None) if adapter is not None else None
-    if callable(provider_cancel):
-        provider_cancel(submission)
+    pending = callable(provider_cancel) and provider_cancel(submission) is False
     interrupt_active_submission(submission)
+    return not pending
 
 
 __all__ = ["ExecutionRestoreResult", "ExecutionService", "ExecutionUpdate"]

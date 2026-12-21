@@ -85,6 +85,11 @@ def resolve_requested_project_root(command, *, cwd: Path, project_discovery_erro
 
 def should_bootstrap_if_missing(command) -> bool:
     kind = getattr(command, 'kind', None)
+    if kind == 'doctor' and (
+        (getattr(command, 'storage', False) and getattr(command, 'allocated', False))
+        or getattr(command, 'resources', False)
+    ):
+        return False
     return kind not in {
         'cleanup',
         'config-validate',

@@ -6,8 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from ccbd.reload_move_recovery import MoveRecoveryMarker, MoveRecoveryStore
+from ccbd.reload_plan import build_reload_dry_run_plan
 from ccbd.services.project_namespace import ProjectNamespaceController
-from ccbd.services.project_namespace_runtime import build_namespace_topology_plan
+from ccbd.services.project_namespace_runtime import advance_namespace_layout_signature, build_namespace_topology_plan
 from ccbd.services.project_namespace_runtime.models import ProjectNamespace
 from ccbd.services.project_namespace_runtime.backend import prepare_server
 from ccbd.services.project_namespace_state import (
@@ -1210,6 +1212,8 @@ class _FakeTmuxBackend:
     tmux_calls: list[tuple[list[str], bool]] = field(default_factory=list)
     window_visibility_lag: dict[str, int] = field(default_factory=dict)
     pane_visibility_lag: dict[str, int] = field(default_factory=dict)
+    dead_panes: set[str] = field(default_factory=set)
+    respawn_calls: list[str] = field(default_factory=list)
     pane_counter: int = 0
     window_counter: int = 0
     server_killed: bool = False
@@ -1267,6 +1271,8 @@ class _FakeTmuxBackend:
     def respawn_pane(self, pane_id: str, *, cmd: str, cwd: str | None = None, remain_on_exit: bool = True) -> None:
         del cwd, remain_on_exit
         self.pane_options.setdefault(pane_id, {})['@respawn_cmd'] = cmd
+        self.dead_panes.discard(pane_id)
+        self.respawn_calls.append(pane_id)
 
     def _window_record(self, target: str) -> dict[str, object] | None:
         session_name, _, maybe_window = target.partition(':')
@@ -1333,7 +1339,7 @@ class _FakeTmuxBackend:
             'window_name': str(record['name']),
             'window_width': str(int(record.get('width', 160) or 160)),
             'pane_id': pane_id,
-            'pane_dead': '0',
+            'pane_dead': '1' if pane_id in self.dead_panes else '0',
             'pane_title': str(self.pane_titles.get(pane_id, '') or ''),
             'pane_width': str(int(self.pane_widths.get(pane_id, record.get('width', 160)) or 160)),
             'pane_active': '1' if active else '0',
@@ -2426,3 +2432,422 @@ def test_project_namespace_controller_bootstraps_with_silent_session_before_serv
     assert _clipboard_bind_call('Enter') in backend.tmux_calls
     assert (['bind-key', '-r', 'L', 'resize-pane', '-R', '5'], True) in backend.tmux_calls
     assert (['kill-server'], True) in backend.tmux_calls
+
+
+def test_project_namespace_repairs_dead_sidebar_in_place_without_recreate(tmp_path: Path) -> None:
+    project_root = tmp_path / 'repo-sidebar-repair'
+    (project_root / '.ccb').mkdir(parents=True)
+    (project_root / '.ccb' / 'ccb.config').write_text(
+        """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+""",
+        encoding='utf-8',
+    )
+    config = load_project_config(project_root).config
+    layout = PathLayout(project_root)
+    backend = _FakeTmuxBackend()
+    controller = ProjectNamespaceController(
+        layout,
+        'proj-sidebar-repair',
+        clock=lambda: '2026-04-03T02:24:00Z',
+        backend_factory=lambda socket_path=None: backend,
+    )
+    topology_plan = build_namespace_topology_plan(
+        config,
+        ccbd_socket_path=str(layout.ccbd_socket_path),
+        project_root=str(project_root),
+    )
+
+    first = controller.ensure(topology_plan=topology_plan)
+    agent_pane_id = controller._last_materialized_agent_panes.get('agent1')
+    assert agent_pane_id and agent_pane_id != '%1'
+    sidebar_pane_id = next(
+        pane_id
+        for pane_id, record in controller._last_topology_pane_records.items()
+        if record.role == 'sidebar'
+    )
+
+    backend.dead_panes.add(sidebar_pane_id)
+    respawns_before = len(backend.respawn_calls)
+    second = controller.ensure(topology_plan=topology_plan)
+
+    assert second.created_this_call is False
+    assert second.namespace_epoch == first.namespace_epoch
+    assert backend.server_killed is False
+    assert all(args[0] != 'kill-server' for args, _capture in backend.tmux_calls)
+    assert controller._last_sidebar_repair == {
+        'repaired': [sidebar_pane_id],
+        'blocked_windows': [],
+        'recreate_cause': None,
+    }
+    # The initial materialization already respawned this pane once; the repair
+    # must show up as exactly one NEW in-place respawn and revived liveness.
+    assert len(backend.respawn_calls) == respawns_before + 1
+    assert backend.respawn_calls[-1] == sidebar_pane_id
+    assert sidebar_pane_id not in backend.dead_panes
+    assert backend.pane_options[sidebar_pane_id]['@ccb_slot'] == 'sidebar:main'
+    assert backend.pane_options[agent_pane_id]['@ccb_slot'] == 'agent1'
+    assert '@respawn_cmd' not in backend.pane_options[agent_pane_id]
+    assert agent_pane_id not in backend.respawn_calls[respawns_before:]
+
+
+def test_project_namespace_blocks_repair_on_ambiguous_sidebar_ownership(tmp_path: Path) -> None:
+    project_root = tmp_path / 'repo-sidebar-ambiguous'
+    (project_root / '.ccb').mkdir(parents=True)
+    (project_root / '.ccb' / 'ccb.config').write_text(
+        """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+""",
+        encoding='utf-8',
+    )
+    config = load_project_config(project_root).config
+    layout = PathLayout(project_root)
+    backend = _FakeTmuxBackend()
+    controller = ProjectNamespaceController(
+        layout,
+        'proj-sidebar-ambiguous',
+        clock=lambda: '2026-04-03T02:25:00Z',
+        backend_factory=lambda socket_path=None: backend,
+    )
+    topology_plan = build_namespace_topology_plan(
+        config,
+        ccbd_socket_path=str(layout.ccbd_socket_path),
+        project_root=str(project_root),
+    )
+
+    first = controller.ensure(topology_plan=topology_plan)
+    sidebar_pane_id = next(
+        pane_id
+        for pane_id, record in controller._last_topology_pane_records.items()
+        if record.role == 'sidebar'
+    )
+    duplicate_pane_id = backend.split_pane(sidebar_pane_id, 'right', 50)
+    backend.pane_options[duplicate_pane_id] = {
+        key: value
+        for key, value in backend.pane_options.get(sidebar_pane_id, {}).items()
+        if key != '@respawn_cmd'
+    }
+    agent_pane_id = controller._last_materialized_agent_panes['agent1']
+    respawns_before = len(backend.respawn_calls)
+    sidebar_options_before = dict(backend.pane_options.get(sidebar_pane_id, {}))
+
+    second = controller.ensure(topology_plan=topology_plan)
+
+    assert second.created_this_call is False
+    assert second.namespace_epoch == first.namespace_epoch
+    assert backend.server_killed is False
+    assert all(args[0] != 'kill-server' for args, _capture in backend.tmux_calls)
+    assert controller._last_sidebar_repair == {
+        'repaired': [],
+        'blocked_windows': ['main'],
+        'recreate_cause': 'topology_sidebar_repair_blocked:main',
+    }
+    assert backend.pane_options[agent_pane_id]['@ccb_slot'] == 'agent1'
+    assert '@respawn_cmd' not in backend.pane_options[agent_pane_id]
+    assert duplicate_pane_id in backend.pane_options
+    assert backend.pane_options[duplicate_pane_id]['@ccb_role'] == 'sidebar'
+    # The sidebar pane was respawned during initial materialization, so absence
+    # of @respawn_cmd proves nothing: verify no NEW respawn happened instead.
+    assert len(backend.respawn_calls) == respawns_before
+    assert backend.pane_options.get(sidebar_pane_id, {}) == sidebar_options_before
+
+
+def _move_fence_project_controller(tmp_path: Path, *, project_id: str):
+    project_root = tmp_path / f'repo-{project_id}'
+    (project_root / '.ccb').mkdir(parents=True)
+    (project_root / '.ccb' / 'ccb.config').write_text(
+        """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+""",
+        encoding='utf-8',
+    )
+    config = load_project_config(project_root).config
+    layout = PathLayout(project_root)
+    backend = _FakeTmuxBackend()
+    controller = ProjectNamespaceController(
+        layout,
+        project_id,
+        clock=lambda: '2026-04-03T03:10:00Z',
+        backend_factory=lambda socket_path=None: backend,
+    )
+    topology_plan = build_namespace_topology_plan(
+        config,
+        ccbd_socket_path=str(layout.ccbd_socket_path),
+        project_root=str(project_root),
+    )
+    return layout, backend, controller, topology_plan
+
+
+def _write_move_recovery_marker(layout: PathLayout, *, project_id: str, epoch: int, recovery_required: bool) -> None:
+    MoveRecoveryStore(layout).save(
+        MoveRecoveryMarker(
+            project_id=project_id,
+            started_at='2026-04-03T03:00:00Z',
+            updated_at='2026-04-03T03:05:00Z',
+            daemon_pid=4242,
+            daemon_instance_id='daemon-instance-1',
+            generation=7,
+            old_config_signature='old-signature',
+            target_config_signature='target-signature',
+            stage='physical_move',
+            reason='unresolved_pane_residue' if recovery_required else '',
+            recovery_required=recovery_required,
+            namespace_epoch=epoch,
+            affected_agents=('agent1',),
+        )
+    )
+
+
+def test_project_namespace_ensure_refuses_recreation_under_move_recovery_fence(
+    tmp_path: Path,
+) -> None:
+    layout, backend, controller, topology_plan = _move_fence_project_controller(
+        tmp_path,
+        project_id='proj-move-fence',
+    )
+
+    first = controller.ensure(topology_plan=topology_plan)
+    _write_move_recovery_marker(
+        layout,
+        project_id='proj-move-fence',
+        epoch=first.namespace_epoch,
+        recovery_required=True,
+    )
+    windows = backend._session_windows(layout.ccbd_tmux_session_name)
+    windows.clear()
+
+    second = controller.ensure(
+        topology_plan=topology_plan,
+        force_recreate=True,
+        layout_signature='changed-signature',
+    )
+
+    assert second.created_this_call is False
+    assert second.namespace_epoch == first.namespace_epoch
+    assert backend.server_killed is False
+    assert all(args[0] != 'kill-server' for args, _capture in backend.tmux_calls)
+    assert controller._last_move_recovery_fence['stage'] == 'physical_move'
+    assert controller._last_move_recovery_fence['recovery_required'] is True
+    assert controller._last_move_recovery_fence_cause == (
+        'move_recovery_fenced:physical_move:unresolved_pane_residue'
+    )
+
+
+def test_project_namespace_ensure_fences_on_crash_intent_marker(tmp_path: Path) -> None:
+    layout, backend, controller, topology_plan = _move_fence_project_controller(
+        tmp_path,
+        project_id='proj-move-fence-intent',
+    )
+
+    first = controller.ensure(topology_plan=topology_plan)
+    _write_move_recovery_marker(
+        layout,
+        project_id='proj-move-fence-intent',
+        epoch=first.namespace_epoch,
+        recovery_required=False,
+    )
+    windows = backend._session_windows(layout.ccbd_tmux_session_name)
+    windows.clear()
+
+    second = controller.ensure(topology_plan=topology_plan)
+
+    assert second.created_this_call is False
+    assert second.namespace_epoch == first.namespace_epoch
+    assert backend.server_killed is False
+    assert controller._last_move_recovery_fence['stage'] == 'physical_move'
+    assert controller._last_move_recovery_fence['recovery_required'] is False
+    assert controller._last_move_recovery_fence_cause == 'move_recovery_fenced:physical_move:move_recovery_required'
+
+    MoveRecoveryStore(layout).clear()
+
+    third = controller.ensure(topology_plan=topology_plan)
+
+    # With the marker cleared the fence no longer fires: ensure proceeds
+    # normally and the destroyed topology is now allowed to recreate.
+    assert third.created_this_call is True
+    assert third.namespace_epoch > first.namespace_epoch
+    assert backend.server_killed is True
+    assert controller._last_move_recovery_fence is None
+    assert controller._last_move_recovery_fence_cause is None
+
+
+BASE_PUB_CONFIG = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex, agent2:claude"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+"""
+
+ADD_REVIEW_PUB_CONFIG = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex, agent2:claude"
+review = "agent3:codex"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+"""
+
+
+def _publication_project(tmp_path: Path, *, project_id: str):
+    """Controller with a live fake session holding the old topology."""
+    project_root = tmp_path / f'repo-{project_id}'
+    (project_root / '.ccb').mkdir(parents=True)
+    (project_root / '.ccb' / 'ccb.config').write_text(BASE_PUB_CONFIG, encoding='utf-8')
+    layout = PathLayout(project_root)
+    backend = _FakeTmuxBackend()
+    controller = ProjectNamespaceController(
+        layout,
+        project_id,
+        clock=lambda: '2026-12-19T00:00:00Z',
+        backend_factory=lambda socket_path=None: backend,
+    )
+    old_config = load_project_config(project_root).config
+    old_plan = build_namespace_topology_plan(old_config)
+    return layout, backend, controller, old_config, old_plan
+
+
+def _apply_dynamic_publication(controller, *, old_config, old_plan, new_plan, new_config):
+    """Run the real patch stage and the real signature handoff — exactly the
+    physical and persisted mutations a structural reload publication makes."""
+    plan = build_reload_dry_run_plan(
+        old_config,
+        new_config,
+        project_id=controller._project_id,
+        current_namespace=controller.load(),
+    )
+    patch = controller.apply_additive_patch(
+        patch_plan=plan['namespace_patch_plan'],
+        old_topology=old_plan,
+        new_topology=new_plan,
+        timeout_s=0.0,
+    )
+    assert patch.status == 'applied'
+    assert patch.diagnostics['namespace_state_written'] is False
+    handoff = advance_namespace_layout_signature(
+        controller,
+        namespace=controller.load(),
+        old_signature=old_plan.signature,
+        target_signature=new_plan.signature,
+    )
+    assert handoff['complete'] is True
+    assert handoff['written'] is True
+    return patch
+
+
+def test_ensure_after_dynamic_publication_handoff_keeps_namespace_alive(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Actual ensure after a dynamic publication: no kill, no recreation.
+
+    The reload's patch stage materializes the new topology on the live fake
+    backend and the publication handoff advances the persisted signature; the
+    subsequent foreground ensure with the effective target topology must reuse
+    the namespace with identical epoch, server, workspace and pane IDs.
+    """
+    monkeypatch.delenv('CCB_TMUX_THEME_PROFILE', raising=False)
+    layout, backend, controller, old_config, old_plan = _publication_project(
+        tmp_path,
+        project_id='proj-pub-handoff',
+    )
+    namespace = controller.ensure(topology_plan=old_plan)
+    assert namespace.namespace_epoch == 1
+    assert backend.server_killed is False
+    epoch = namespace.namespace_epoch
+    agent_panes_before = dict(controller._last_materialized_agent_panes)
+    workspace_window_id_before = namespace.workspace_window_id
+
+    (Path(controller._layout.ccbd_dir).parent.parent / '.ccb' / 'ccb.config').write_text(
+        ADD_REVIEW_PUB_CONFIG,
+        encoding='utf-8',
+    )
+    new_config = load_project_config(Path(controller._layout.ccbd_dir).parent.parent).config
+    new_plan = build_namespace_topology_plan(new_config)
+    assert new_plan.signature != old_plan.signature
+    patch = _apply_dynamic_publication(
+        controller,
+        old_config=old_config,
+        old_plan=old_plan,
+        new_plan=new_plan,
+        new_config=new_config,
+    )
+    assert patch.created_windows == ('review',)
+    assert ProjectNamespaceStateStore(layout).load().layout_signature == new_plan.signature
+
+    ensured = controller.ensure(topology_plan=new_plan)
+
+    assert backend.server_killed is False
+    assert all(args[0] != 'kill-server' for args, _capture in backend.tmux_calls)
+    assert ensured.created_this_call is False
+    assert ensured.namespace_epoch == epoch
+    assert ensured.workspace_window_id == workspace_window_id_before
+    assert dict(controller._last_materialized_agent_panes) == {
+        **agent_panes_before,
+        'agent3': patch.agent_panes['agent3'],
+    }
+    assert ensured.layout_signature == new_plan.signature
+    assert ProjectNamespaceStateStore(layout).load().layout_signature == new_plan.signature
+    assert ProjectNamespaceStateStore(layout).load().namespace_epoch == epoch
+    # The generated review window has exactly one authenticated sidebar and the
+    # pre-existing panes were never touched.
+    for agent, pane_id in agent_panes_before.items():
+        assert backend.pane_options[pane_id]['@ccb_slot'] == agent
+
+
+def test_ensure_after_publication_without_handoff_still_recreates(tmp_path: Path) -> None:
+    """No warm-start adoption: a stale persisted signature still recreates.
+
+    The publication handoff is the only sanctioned signature advance; ensure
+    keeps guarding against signatures that publication never authenticated.
+    """
+    layout, backend, controller, _old_config, old_plan = _publication_project(
+        tmp_path,
+        project_id='proj-pub-stale',
+    )
+    namespace = controller.ensure(topology_plan=old_plan)
+    assert namespace.namespace_epoch == 1
+
+    project_root = Path(controller._layout.ccbd_dir).parent.parent
+    (project_root / '.ccb' / 'ccb.config').write_text(ADD_REVIEW_PUB_CONFIG, encoding='utf-8')
+    new_config = load_project_config(project_root).config
+    new_plan = build_namespace_topology_plan(new_config)
+
+    ensured = controller.ensure(topology_plan=new_plan)
+
+    assert backend.server_killed is True
+    assert ensured.created_this_call is True
+    assert ensured.namespace_epoch == namespace.namespace_epoch + 1
+    assert ensured.layout_signature == new_plan.signature

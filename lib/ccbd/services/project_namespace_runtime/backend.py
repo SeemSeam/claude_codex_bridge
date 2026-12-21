@@ -669,10 +669,19 @@ def move_pane(
             direction=direction,
         )
         return
-    flag = '-h' if direction == 'right' else '-v'
+    # 'right'/'bottom' are the forward append directions; 'left'/'top' place
+    # the pane before the anchor (move-pane -b) and are used by the move
+    # journal's authenticated inverse only.
+    flags = {
+        'right': ['-h'],
+        'left': ['-h', '-b'],
+        'bottom': ['-v'],
+        'top': ['-v', '-b'],
+    }
+    flag_args = flags.get(direction, ['-v'])
     _tmux_run_ready(
         backend,
-        ['move-pane', flag, '-s', source_pane, '-t', anchor_pane],
+        ['move-pane', *flag_args, '-s', source_pane, '-t', anchor_pane],
         failure_message=f'failed to move tmux pane {source_pane!r}',
         timeout_s=timeout_s,
     )

@@ -164,7 +164,7 @@ def _classify_inventory_record(
     size = _record_size(record.get('size_bytes'))
     if bool(record.get('is_symlink')):
         if _is_allowed_provider_secret_symlink(path, layout):
-            return _classify_relative(layout, path, relative_path, size=size, root_kind=root_kind)
+            return _classify_relative(path, relative_path, size=size, root_kind=root_kind)
         symlink_reason = _unsafe_symlink_reason(path, layout)
         if symlink_reason is not None and not _is_marked_projected_symlink(path):
             return StorageEntry(
@@ -175,7 +175,7 @@ def _classify_inventory_record(
                 reason=symlink_reason,
                 root_kind=root_kind,
             )
-    return _classify_relative(layout, path, relative_path, size=size, root_kind=root_kind)
+    return _classify_relative(path, relative_path, size=size, root_kind=root_kind)
 
 
 def _record_size(value: object) -> int:
@@ -203,11 +203,16 @@ def _walk_files(root: Path):
             yield current_path / filename
 
 
+def classify_relative_path(relative_path: str, *, root_kind: str = 'project') -> StorageEntry:
+    """Classify a storage-root-relative path by name alone; no path is stat'ed or resolved."""
+    return _classify_relative(Path(relative_path), relative_path, size=0, root_kind=root_kind, probe_links=False)
+
+
 def _classify_path(layout: PathLayout, root: Path, path: Path, *, root_kind: str) -> StorageEntry:
     size = _safe_size(path)
     relative_path = _relative_display(layout, root, path, root_kind=root_kind)
     if _is_allowed_provider_secret_symlink(path, layout):
-        return _classify_relative(layout, path, relative_path, size=size, root_kind=root_kind)
+        return _classify_relative(path, relative_path, size=size, root_kind=root_kind)
     symlink_reason = _unsafe_symlink_reason(path, layout)
     if symlink_reason is not None and not _is_marked_projected_symlink(path):
         return StorageEntry(
@@ -218,10 +223,17 @@ def _classify_path(layout: PathLayout, root: Path, path: Path, *, root_kind: str
             reason=symlink_reason,
             root_kind=root_kind,
         )
-    return _classify_relative(layout, path, relative_path, size=size, root_kind=root_kind)
+    return _classify_relative(path, relative_path, size=size, root_kind=root_kind)
 
 
-def _classify_relative(layout: PathLayout, path: Path, relative_path: str, *, size: int, root_kind: str) -> StorageEntry:
+def _classify_relative(
+    path: Path,
+    relative_path: str,
+    *,
+    size: int,
+    root_kind: str,
+    probe_links: bool = True,
+) -> StorageEntry:
     parts = Path(relative_path).parts
     if not parts:
         return _entry(path, relative_path, StorageClass.UNKNOWN, size, root_kind=root_kind)
@@ -237,9 +249,18 @@ def _classify_relative(layout: PathLayout, path: Path, relative_path: str, *, si
     if len(parts) >= 2 and parts[0] == 'ccbd':
         return _classify_ccbd(path, relative_path, parts, size=size, root_kind=root_kind)
     if len(parts) >= 3 and parts[0] == 'agents':
-        return _classify_agent(path, relative_path, parts, size=size, root_kind=root_kind)
+        return _classify_agent(path, relative_path, parts, size=size, root_kind=root_kind, probe_links=probe_links)
     if len(parts) >= 3 and parts[0] == 'provider-profiles':
-        return classify_provider_home(path, relative_path, parts[2], parts[1], parts[3:], size=size, root_kind=root_kind)
+        return classify_provider_home(
+            path,
+            relative_path,
+            parts[2],
+            parts[1],
+            parts[3:],
+            size=size,
+            root_kind=root_kind,
+            probe_links=probe_links,
+        )
     if parts == ('state', 'memory.seed.json'):
         return _entry(path, relative_path, StorageClass.AUTHORITY, size, reason='project_memory_seed', root_kind=root_kind)
     if len(parts) == 3 and parts[0] == 'runtime' and parts[1] == 'memory' and parts[2].endswith('.md'):
@@ -298,7 +319,15 @@ def _classify_ccbd(path: Path, relative_path: str, parts: tuple[str, ...], *, si
     return _entry(path, relative_path, StorageClass.UNKNOWN, size, root_kind=root_kind)
 
 
-def _classify_agent(path: Path, relative_path: str, parts: tuple[str, ...], *, size: int, root_kind: str) -> StorageEntry:
+def _classify_agent(
+    path: Path,
+    relative_path: str,
+    parts: tuple[str, ...],
+    *,
+    size: int,
+    root_kind: str,
+    probe_links: bool = True,
+) -> StorageEntry:
     agent = parts[1]
     name = parts[-1]
     if len(parts) == 3 and name in _AGENT_AUTHORITY_FILES:
@@ -313,7 +342,16 @@ def _classify_agent(path: Path, relative_path: str, parts: tuple[str, ...], *, s
     if len(parts) >= 5 and parts[2] == 'provider-state':
         provider = parts[3]
         remainder = parts[5:] if len(parts) >= 5 and parts[4] == 'home' else parts[4:]
-        return classify_provider_home(path, relative_path, provider, agent, remainder, size=size, root_kind=root_kind)
+        return classify_provider_home(
+            path,
+            relative_path,
+            provider,
+            agent,
+            remainder,
+            size=size,
+            root_kind=root_kind,
+            probe_links=probe_links,
+        )
     if len(parts) >= 3 and parts[2] == 'logs':
         return _entry(path, relative_path, StorageClass.RUNTIME_EPHEMERAL, size, agent=agent, reason='agent_log', root_kind=root_kind)
     return _entry(path, relative_path, StorageClass.UNKNOWN, size, agent=agent, root_kind=root_kind)
@@ -602,4 +640,4 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
-__all__ = ['summarize_storage', 'summarize_storage_compact']
+__all__ = ['classify_relative_path', 'summarize_storage', 'summarize_storage_compact']

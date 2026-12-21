@@ -73,6 +73,11 @@ Date: 2026-06-23
 
 ## Next
 
+Resource governance track: start with [read-only accounting](topics/resource-governance.zh.md)
+and the [test gates](topics/resource-governance-tests.zh.md). Keep allocated
+space separate from cleanup eligibility. Require exact-session verification
+before enabling any sleep policy; preserve existing cleanup authority.
+
 Owner request (2026-10-21): prioritize analysis of mounted-Agent process release
 and automatic wake. See [Agent hibernation](topics/agent-hibernation.md) for current
 source findings, eligibility, interaction/queue semantics and proposed rollout.

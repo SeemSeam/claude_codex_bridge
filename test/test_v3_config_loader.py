@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import shutil
 
+import sys
 import pytest
 
 from agents.config_loader import (
@@ -12,6 +13,7 @@ from agents.config_loader import (
     load_project_config,
     render_project_config_text,
 )
+from agents.models import ResidencyConfig
 from cli.context import CliContextBuilder
 from cli.models import ParsedConfigValidateCommand
 from cli.parser import CliParser, CliUsageError
@@ -780,3 +782,56 @@ max_instances = 3
         'max_parallel_workgroups': 1,
         'max_active_dynamic_agents': 7,
     }
+
+
+def test_v3_accepts_residency_and_keeps_frontdesk_interactive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text = _valid_v3_text() + '\n[residency]\ndefault_mode = "auto"\n'
+    project_root = _project(tmp_path, monkeypatch, text=text)
+
+    config = load_project_config(project_root).config
+
+    assert config.residency == ResidencyConfig(default_mode='auto')
+    assert config.residency_preserved == ()
+    if sys.platform == 'linux':
+        # The planner takes the project default the text chose, as a chosen default and not the implicit one.
+        planner = config.agents['planner']
+        assert planner.env == {'CCB_RESIDENCY': 'auto'}
+        assert planner.implicit_residency is False
+    assert 'CCB_RESIDENCY' not in config.agents['frontdesk'].env
+    assert render_project_config_text(config) == text
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='workers exist on Linux tmux only')
+@pytest.mark.parametrize(
+    ('table', 'mode', 'inherited'),
+    [
+        ('', None, True),
+        ('\n[residency]\nidle_s = 60\n', 'auto', True),
+        ('\n[residency]\ndefault_mode = "always"\n', 'always', False),
+    ],
+)
+def test_v3_residents_take_the_implicit_default_unless_the_table_says_otherwise(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    table: str,
+    mode: str | None,
+    inherited: bool,
+) -> None:
+    project_root = _project(tmp_path, monkeypatch, text=_valid_v3_text() + table)
+
+    config = load_project_config(project_root).config
+
+    # Frontdesk is the user's interactive entry whatever the table says.
+    assert 'CCB_RESIDENCY' not in config.agents['frontdesk'].env
+    planner = config.agents['planner']
+    assert ('CCB_RESIDENCY' in planner.env) is inherited
+    assert planner.implicit_residency is inherited
+    # The table as written: absent stays absent, a timing-only table means auto, a chosen mode is kept.
+    assert (config.residency is None) is (mode is None)
+    assert mode is None or config.residency.default_mode == mode
+    assert config.residency_preserved == ()
+    # Version 3 renders its source: an absent table is never written back.
+    assert render_project_config_text(config) == _valid_v3_text() + table

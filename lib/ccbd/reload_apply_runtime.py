@@ -21,6 +21,7 @@ def run_runtime_mount(
     namespace_patch,
     run_runtime_mount_fn,
     run_start_flow_fn,
+    authority_journal=None,
 ):
     if _is_herdr_namespace(namespace):
         return deferred_mount_result(
@@ -43,6 +44,7 @@ def run_runtime_mount(
     }
     if run_start_flow_fn is not None:
         kwargs['run_start_flow_fn'] = run_start_flow_fn
+    move_kwargs = {'authority_journal': authority_journal} if authority_journal is not None else {}
     try:
         if getattr(namespace_patch, 'removed_agents', None):
             return run_removed_agent_unloads(
@@ -60,15 +62,18 @@ def run_runtime_mount(
             return _run_moved_and_added_runtime_updates(
                 app,
                 target_graph,
+                old_graph=old_graph,
                 namespace=namespace,
                 namespace_patch=namespace_patch,
                 run_start_flow_fn=run_start_flow_fn,
+                authority_journal=authority_journal,
             )
         if getattr(namespace_patch, 'moved_agents', None):
             return run_moved_agent_runtime_updates(
                 app,
                 target_graph,
                 patch_result=namespace_patch,
+                **move_kwargs,
             )
         return run_additive_agent_mounts(app, target_graph, **kwargs)
     except Exception as exc:
@@ -98,10 +103,18 @@ def _run_moved_and_added_runtime_updates(
     app,
     target_graph,
     *,
+    old_graph,
     namespace,
     namespace_patch,
     run_start_flow_fn,
+    authority_journal=None,
 ) -> AdditiveRuntimeMountResult:
+    # Preflight every moved worker's persisted ownership before mounting any
+    # new agent: a refusal here leaves the transaction with physical moves but
+    # no authority writes, which the move transaction compensates physically.
+    preflight = _preflight_moved_workers(app, old_graph, target_graph, namespace_patch)
+    if preflight is not None:
+        return preflight
     kwargs = {
         'namespace': namespace,
         'patch_result': namespace_patch,
@@ -111,10 +124,29 @@ def _run_moved_and_added_runtime_updates(
     mount_result = run_additive_agent_mounts(app, target_graph, **kwargs)
     if str(getattr(mount_result, 'status', '') or '') not in PUBLISH_READY_RUNTIME_STATUSES:
         return mount_result
-    move_result = run_moved_agent_runtime_updates(app, target_graph, patch_result=namespace_patch)
+    move_kwargs = {'authority_journal': authority_journal} if authority_journal is not None else {}
+    move_result = run_moved_agent_runtime_updates(
+        app,
+        target_graph,
+        patch_result=namespace_patch,
+        **move_kwargs,
+    )
     if str(getattr(move_result, 'status', '') or '') not in PUBLISH_READY_RUNTIME_STATUSES:
         return move_result
     return _combined_moved_and_mounted_result(move_result, mount_result)
+
+
+def _preflight_moved_workers(app, old_graph, target_graph, namespace_patch):
+    """Runtime owner's admission gate: refuse unproven moved workers pre-mutation."""
+    if old_graph is None:
+        old_graph = app.current_service_graph()
+    from ccbd.reload_runtime_move import preflight_moved_workers
+
+    return preflight_moved_workers(
+        old_graph,
+        target_graph,
+        patch_result=namespace_patch,
+    )
 
 
 def _combined_moved_and_mounted_result(

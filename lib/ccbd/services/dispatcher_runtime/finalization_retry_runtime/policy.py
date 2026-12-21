@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from ccbd.api_models import JobStatus
+from provider_execution.dispatch_handoff import is_ambiguous_handoff_decision
 
 from ..failure_policy import is_nonretryable_api_failure
 from ..finalization_runtime.empty_result_notice import is_pure_empty_provider_outcome
@@ -74,6 +75,10 @@ def is_retryable_failure(
     retry_policy: dict[str, object],
     provider_supports_resume_value: bool,
 ) -> bool:
+    if is_ambiguous_handoff_decision(decision) or decision.diagnostics.get('automatic_retry') is False:
+        # The prompt may already be in the provider; no retry policy,
+        # runtime rule, or diagnostic may replay it automatically.
+        return False
     status = decision.status.value
     if status == JobStatus.INCOMPLETE.value:
         if is_pure_empty_provider_outcome(decision):

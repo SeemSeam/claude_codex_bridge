@@ -33,6 +33,8 @@ class ProjectNamespacePaneRecord:
     managed_by: str | None = None
     namespace_epoch: int | None = None
     alive: bool = False
+    pane_pid: int | None = None
+    pane_current_command: str | None = None
 
     @staticmethod
     def _matches_field(actual: str | None, expected: str, *, allow_missing: bool = False) -> bool:
@@ -152,14 +154,21 @@ class ProjectNamespacePaneRecord:
         return True
 
 
-def inspect_project_namespace_pane(backend, pane_id: str) -> ProjectNamespacePaneRecord | None:
+def inspect_project_namespace_pane(
+    backend, pane_id: str, *, launch_evidence: bool = False,
+) -> ProjectNamespacePaneRecord | None:
     pane_text = str(pane_id or '').strip()
     if not pane_text:
         return None
-    details = _describe_pane_via_tmux(backend, pane_text) if pane_text.startswith('%') else None
-    if details is None:
+    details = (
+        _describe_pane_via_tmux(backend, pane_text, launch_evidence=launch_evidence)
+        if pane_text.startswith('%') else None
+    )
+    if details is None and not launch_evidence:
         details = _describe_pane_via_backend(backend, pane_text)
     if details is None:
+        return None
+    if (launch_evidence or details.get('pane_id')) and pane_text.startswith('%') and _clean(details.get('pane_id')) != pane_text:
         return None
     return ProjectNamespacePaneRecord(
         pane_id=pane_text,
@@ -183,6 +192,8 @@ def inspect_project_namespace_pane(backend, pane_id: str) -> ProjectNamespacePan
         managed_by=_clean(details.get('@ccb_managed_by')),
         namespace_epoch=_clean_int(details.get('@ccb_namespace_epoch')),
         alive=_pane_alive(details),
+        pane_pid=_clean_int(details.get('pane_pid')),
+        pane_current_command=_clean(details.get('pane_current_command')),
     )
 
 
@@ -278,7 +289,7 @@ def backend_socket_matches(backend, tmux_socket_path: str) -> bool:
     return same_tmux_socket_path(backend_socket_path, tmux_socket_path)
 
 
-def _describe_pane_via_tmux(backend, pane_id: str) -> dict[str, str] | None:
+def _describe_pane_via_tmux(backend, pane_id: str, *, launch_evidence: bool) -> dict[str, str] | None:
     runner = getattr(backend, '_tmux_run', None)
     if not callable(runner):
         return None
@@ -312,6 +323,7 @@ def _describe_pane_via_tmux(backend, pane_id: str) -> dict[str, str] | None:
                         '#{@ccb_session_id}',
                         '#{window_width}',
                         '#{pane_width}',
+                        *(('#{pane_pid}', '#{pane_current_command}') if launch_evidence else ()),
                     )
                 ),
             ],
@@ -334,12 +346,16 @@ def _describe_pane_via_tmux(backend, pane_id: str) -> dict[str, str] | None:
         if is_tmux_transient_server_error_text(detail):
             raise TmuxTransientServerUnavailable(detail)
         return None
-    line = ((getattr(cp, 'stdout', '') or '').splitlines() or [''])[0]
-    return _decode_tmux_pane_description(line)
+    lines = (getattr(cp, 'stdout', '') or '').splitlines()
+    if not lines or (launch_evidence and len(lines) != 1):
+        return None
+    return _decode_tmux_pane_description(lines[0], launch_evidence=launch_evidence)
 
 
-def _decode_tmux_pane_description(line: str) -> dict[str, str] | None:
+def _decode_tmux_pane_description(line: str, *, launch_evidence: bool = False) -> dict[str, str] | None:
     parts = line.split('\t')
+    if launch_evidence and (len(parts) != 23 or parts[4] != '0'):
+        return None
     if len(parts) == 7:
         return {
             'pane_id': parts[0].strip(),
@@ -415,7 +431,7 @@ def _decode_tmux_pane_description(line: str) -> dict[str, str] | None:
             '@ccb_managed_by': parts[11].strip(),
             '@ccb_namespace_epoch': parts[12].strip(),
         }
-    if len(parts) not in {19, 21}:
+    if not launch_evidence and len(parts) not in {19, 21}:
         return None
     result = {
         'pane_id': parts[0].strip(),
@@ -438,9 +454,12 @@ def _decode_tmux_pane_description(line: str) -> dict[str, str] | None:
         '@ccb_active_border_style': parts[17].strip(),
         '@ccb_session_id': parts[18].strip(),
     }
-    if len(parts) == 21:
+    if len(parts) >= 21:
         result['window_width'] = parts[19].strip()
         result['pane_width'] = parts[20].strip()
+    if len(parts) == 23:
+        result['pane_pid'] = parts[21].strip()
+        result['pane_current_command'] = parts[22].strip()
     return result
 
 

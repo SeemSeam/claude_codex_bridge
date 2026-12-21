@@ -10,6 +10,7 @@ from ccbd.start_runtime.agent_runtime import start_agent_runtime as start_agent_
 from ccbd.start_runtime.binding import declared_binding_tmux_socket_path as declared_binding_tmux_socket_path_impl
 from ccbd.start_runtime.binding import launch_binding_hint as launch_binding_hint_impl
 from ccbd.start_runtime.binding import relabel_project_namespace_pane as relabel_project_namespace_pane_impl
+from ccbd.start_runtime.binding_runtime.common import binding_pane_id
 from ccbd.start_runtime.binding import usable_agent_only_project_binding as usable_agent_only_project_binding_impl
 from ccbd.start_runtime.binding import usable_project_binding as usable_project_binding_impl
 from ccbd.start_runtime.binding import usable_project_namespace_binding as usable_project_namespace_binding_impl
@@ -61,6 +62,7 @@ def _deps() -> StartFlowDeps:
         inspect_project_namespace_pane_fn=inspect_project_namespace_pane,
         same_tmux_socket_path_fn=same_tmux_socket_path,
         apply_ccb_pane_identity_fn=apply_ccb_pane_identity,
+        binding_pane_id_fn=binding_pane_id,
     )
 
 

@@ -1,0 +1,550 @@
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, replace
+from time import monotonic
+from typing import Any, Callable
+
+from agents.models import normalize_agent_name
+from ccbd.system import utc_now
+
+from .budget import (
+    HOST_ACTIVATION_SLOTS_PER_USER,
+    PROJECT_ACTIVATION_SLOTS,
+    SlotBudget,
+    host_budget_directory,
+)
+from .evaluate import evaluate, hint_fingerprint
+from .executor import ResidencyExecutor
+from .models import ACTIVATING_MODE, OBSERVE_ONLY_MODE, ResidencyObservation, ResidencyReason
+from .panel import MANUAL_ACTIONS, agent_payload, blocked_reason
+
+DEFAULT_SUMMARY_INTERVAL_S = 10.0
+
+
+@dataclass(frozen=True)
+class BackoffPolicy:
+    """Delay before the retry after each consecutive deferral, and when to stop retrying."""
+
+    initial_s: float = 1.0
+    max_s: float = 60.0
+    multiplier: float = 2.0
+    max_failures: int = 5
+
+    def delay(self, failures: int) -> float:
+        return min(self.initial_s * self.multiplier ** max(failures - 1, 0), self.max_s)
+
+
+@dataclass
+class _AgentSlot:
+    failures: int = 0
+    attempts: int = 0
+    hint_fingerprint: tuple | None = None
+    observation: ResidencyObservation | None = None
+    # The manual sleep or wake the agent's next run owes, and how the last one ended.
+    manual: str | None = None
+    manual_running: bool = False
+    last_action: str | None = None
+    last_result: str | None = None
+    last_reason: str | None = None
+    manual_since: float | None = None
+    manual_waits: int = 0
+
+
+def _slot_key(agent_name: object) -> str:
+    return normalize_agent_name(str(agent_name or '').strip())
+
+
+class ResidencyCoordinator:
+    """Demand coordinator for one project dispatcher.
+
+    Admissions raise transient hints through :meth:`notify`; reconciliation
+    compares cheap mailbox summaries to recover a hint that never arrived or was
+    lost; each scheduled evaluation reads the agent's real pending head and
+    records a :class:`ResidencyObservation`. Only a worker the agent's residency
+    policy selects (the dedicated OMP pane or a non-OMP supervisor) or an
+    injected activator can act, under the project and host budgets.
+
+    ``generation`` is the fence: every evaluation carries the generation it
+    started under, and :meth:`close` moves past it, so a result that lands after
+    the coordinator closed is dropped instead of published or acted on.
+    """
+
+    def __init__(
+        self,
+        dispatcher,
+        *,
+        activator: Callable[[ResidencyObservation], None] | None = None,
+        project_budget: SlotBudget | None = None,
+        host_budget: SlotBudget | None = None,
+        executor_factory: Callable[..., Any] = ResidencyExecutor,
+        summary_interval_s: float = DEFAULT_SUMMARY_INTERVAL_S,
+        backoff: BackoffPolicy | None = None,
+        monotonic: Callable[[], float] = monotonic,
+        clock: Callable[[], str] = utc_now,
+    ) -> None:
+        self._dispatcher = dispatcher
+        self._activator = activator
+        self._mode = ACTIVATING_MODE if activator is not None else OBSERVE_ONLY_MODE
+        self._project_budget = project_budget
+        self._host_budget = host_budget
+        self._backoff = backoff or BackoffPolicy()
+        self._summary_interval_s = float(summary_interval_s)
+        self._monotonic = monotonic
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._closed = False
+        self._generation = 1
+        self._last_pass_at = float('-inf')
+        agents = getattr(getattr(dispatcher, '_config', None), 'agents', None) or {}
+        self._slots: dict[str, _AgentSlot] = {_slot_key(name): _AgentSlot() for name in agents}
+        self._workers = {}
+        self._dedicated = activator is None
+        if activator is None:
+            self._sync_workers_locked(set(self._slots))
+        project_id = str(getattr(getattr(dispatcher, '_layout', None), 'project_id', '') or '')
+        self._executor = executor_factory(
+            self._run_agent,
+            name=f'ccbd-residency-{project_id[:12]}' if project_id else 'ccbd-residency',
+        )
+
+    def can_claim(self, name, job_id=None):
+        worker = self._workers.get(name)
+        if worker is not None:
+            return not self._closed and worker.can_claim(job_id)
+        if self._dedicated:
+            return self._ordinary_instance_claims(name)
+        return True
+
+    def _ordinary_instance_claims(self, name) -> bool:
+        """No slot: an ordinary pane takes work; an instance a worker owns never does."""
+        from . import managed, workers
+        dispatcher = self._dispatcher
+        if workers.selected(dispatcher, name) or managed.selected(dispatcher, name):
+            return False
+        if getattr(getattr(dispatcher._config, 'agents', {}).get(name), 'provider', '') == 'omp':
+            # An ondemand OMP worker launch may hold no provider child; it is never an ordinary pane.
+            if workers.retained(dispatcher, name):
+                return False
+            try:
+                (dispatcher._layout.agent_dir(name) / 'hibernation.json').lstat()
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+            return False
+        return not managed.retained(dispatcher, name)
+
+    def worker_control(self, name, job_id=None) -> dict[str, Any] | None:
+        """Control identity of a resident worker that may run a job now; None for every other agent.
+
+        Read by the execution service to address the worker's own task channel.
+        Called before the claim it shares exactly what :meth:`can_claim` admits.
+        Called after it, the job the worker was activated for must be the
+        agent's active job; passing ``job_id`` narrows it to that exact job.
+        """
+        worker = self._workers.get(name)
+        control = getattr(worker, 'control', None)
+        if worker is None or not callable(control) or self._closed:
+            return None
+        return control(job_id)
+
+    def private_worker(self, name) -> bool:
+        """True for a non-OMP worker slot: the composer draft guard inspects an OMP pane alone. A native
+        terminal child's own unsent draft is refused where it matters, by the slot's readiness and the supervisor."""
+        from . import managed
+        return isinstance(self._workers.get(name), managed.ManagedSlot)
+
+    def _agent_mode(self, name):
+        return OBSERVE_ONLY_MODE if self._workers and name not in self._workers else self._mode
+
+    def notify(self, agent_name: str) -> None:
+        """Transient post-admission hint. Never scans and never fails the caller.
+
+        Called inside the dispatcher's committed admission path: a lost hint only
+        delays the observation to the next reconciliation pass.
+        """
+        try:
+            key = _slot_key(agent_name)
+            with self._lock:
+                if self._closed or key not in self._slots:
+                    return
+                self._executor.submit(key)
+        except Exception:
+            pass
+
+    def reconcile(self) -> None:
+        """Periodic cheap reconciliation. Runs inside the dispatcher tick and never fails it."""
+        try:
+            self._reconcile()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        """Fence every agent and stop the worker; a late result is dropped, never applied."""
+        try:
+            with self._lock:
+                self._closed = True
+                self._generation += 1
+                for slot in self._slots.values():
+                    slot.manual = None
+            self._executor.close()
+        except Exception:
+            pass
+
+    def observation_for(self, agent_name: str) -> dict[str, Any]:
+        """Cached observation for a read path. Schedules nothing."""
+        try:
+            key = _slot_key(agent_name)
+        except Exception:
+            key = str(agent_name or '')
+        with self._lock:
+            slot = self._slots.get(key)
+            observation = slot.observation if slot is not None else None
+        if observation is None:
+            observation = ResidencyObservation.pending(key, mode=self._agent_mode(key))
+        result = observation.to_payload()
+        if key in self._workers:
+            result.update(self._workers[key].summary)
+        return result
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                'mode': self._mode,
+                'closed': self._closed,
+                'generation': self._generation,
+                'agents': len(self._slots),
+                'deferred': sum(1 for slot in self._slots.values() if slot.failures),
+                **self._executor.stats(),
+            }
+
+    def _reconcile(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            now = self._monotonic()
+            if now - self._last_pass_at < self._summary_interval_s:
+                return
+            self._last_pass_at = now
+            self._sync_agents_locked()
+            last = {name: slot.hint_fingerprint for name, slot in self._slots.items()}
+        # The first pass knows no fingerprint, so it rebuilds every agent's
+        # observation from durable state after a daemon restart.
+        fingerprints = {name: hint_fingerprint(self._dispatcher, name) for name in last}
+        with self._lock:
+            if self._closed:
+                return
+            for name, fingerprint in fingerprints.items():
+                slot = self._slots.get(name)
+                if slot is None:
+                    continue
+                slot.hint_fingerprint = fingerprint
+                if fingerprint != last[name] or (name in self._workers and not slot.failures
+                                                  and self._workers[name].due(now)):
+                    self._executor.submit(name)
+
+    def _sync_agents_locked(self) -> None:
+        agents = getattr(getattr(self._dispatcher, '_config', None), 'agents', None) or {}
+        configured = {_slot_key(name) for name in agents}
+        for name in configured - set(self._slots):
+            self._slots[name] = _AgentSlot()
+        # A removed agent has no slot, so an evaluation already reading for it
+        # is fenced when it tries to publish.
+        for name in set(self._slots) - configured:
+            del self._slots[name]
+            self._workers.pop(name, None)
+        if self._dedicated:
+            self._sync_workers_locked(configured)
+
+    def _sync_workers_locked(self, configured: set[str]) -> None:
+        """Give every configured agent a slot when its residency policy hands it to a worker.
+
+        The dedicated OMP pane (M5) and the non-OMP supervisor are the two kinds;
+        an explicit ``always`` policy and an unsupported provider get none.
+        """
+        from . import managed
+        from .workers import WorkerSlot, selected
+        for name in configured - self._workers.keys():
+            if selected(self._dispatcher, name):
+                self._workers[name] = WorkerSlot(self, name)
+            elif managed.selected(self._dispatcher, name):
+                self._workers[name] = managed.ManagedSlot(self, name)
+        self._mode = ACTIVATING_MODE if self._workers else OBSERVE_ONLY_MODE
+        if self._workers and self._activator is None:
+            self._activator = lambda obs: self._workers[obs.agent_name].activate(obs)
+
+    def panel(self, action, agent=None) -> dict[str, Any]:
+        """The residency panel's one call: a read-only status, or a manual sleep or wake.
+
+        A status read answers from the cache and touches no worker. A sleep or wake is
+        never run here: it is marked on the agent's slot for the executor key that runs
+        the agent's demand attempts, so the two never meet, and the answer carries it
+        as ``pending`` until its run records how it ended.
+        """
+        with self._lock:
+            try:
+                self._sync_agents_locked()
+            except Exception:
+                pass
+            if action == 'status':
+                return {'status': 'ok', 'agents': self._panel_agents_locked()}
+            refusal = self._queue_manual_locked(action, agent)
+            agents = self._panel_agents_locked()
+        if refusal is not None:
+            return {'status': 'blocked', 'reason': refusal, 'agents': agents}
+        return {'status': 'accepted', 'agents': agents}
+
+    def _panel_agents_locked(self) -> list[dict[str, Any]]:
+        agents = getattr(getattr(self._dispatcher, '_config', None), 'agents', None) or {}
+        rows = []
+        for name, spec in agents.items():
+            key = _slot_key(name)
+            if key in self._slots:
+                rows.append(agent_payload(name, spec, self._slots[key], self._workers.get(key)))
+        return rows
+
+    def _queue_manual_locked(self, action, agent) -> str | None:
+        """Mark a manual sleep or wake for the next run of its agent's key; the refusal's code when nothing was queued."""
+        if action not in MANUAL_ACTIONS:
+            return 'invalid_action'
+        if self._closed:
+            return 'closed'
+        try:
+            key = _slot_key(agent)
+        except Exception:
+            return 'unknown_agent'
+        slot, worker = self._slots.get(key), self._workers.get(key)
+        if slot is None:
+            return 'unknown_agent'
+        if worker is None:
+            # An ordinary pane keeps its own process: no worker of ours could sleep or wake it.
+            return 'not_worker'
+        if slot.manual is not None:
+            return 'busy'
+        slot.manual, slot.manual_since, slot.manual_waits = action, self._monotonic(), 0
+        self._executor.submit(key)
+        return None
+
+    def _run_agent(self, agent_name: str) -> None:
+        with self._lock:
+            slot = self._slots.get(agent_name)
+            if slot is None or self._closed:
+                return
+            generation, attempts = self._generation, slot.attempts
+            # A manual sleep or wake this run owes goes first; a demand attempt
+            # queued behind it never runs beside it.
+            manual = slot.manual if slot.manual is not None and not slot.manual_running else None
+            if manual is not None:
+                slot.manual_running = True
+        if manual is not None:
+            self._manual(agent_name, generation, manual)
+        try:
+            observation = evaluate(
+                self._dispatcher,
+                agent_name,
+                mode=self._agent_mode(agent_name),
+                generation=generation,
+                attempts=attempts,
+                clock=self._clock,
+            )
+        except Exception as exc:
+            self._defer(agent_name, generation, ResidencyReason.SCAN_ERROR, detail=type(exc).__name__)
+            return
+        if not self._record(agent_name, generation, observation):
+            return
+        if not observation.actionable or observation.mode == OBSERVE_ONLY_MODE:
+            if worker := self._workers.get(agent_name):
+                worker.observe(observation)
+            self._settled(agent_name, generation)
+            return
+        self._activate(agent_name, generation, attempts)
+
+    def _activate(self, agent_name: str, generation: int, attempts: int) -> None:
+        project_budget, host_budget = self._budgets()
+        permit = project_budget.try_acquire()
+        host = host_budget.try_acquire() if permit is not None else None
+        if permit is None or host is None:
+            if permit is not None:
+                permit.release()
+            detail = f'project:{project_budget.state}' if permit is None else f'host:{host_budget.state}'
+            waiting = (project_budget if permit is None else host_budget).state == 'busy'
+            self._defer(agent_name, generation, ResidencyReason.BUDGET_WAIT, detail=detail, waiting=waiting)
+            return
+        try:
+            attempts += 1
+            if not self._begin_attempt(agent_name, generation, attempts):
+                return
+            # Re-read the head after the budget wait: a cancelled or finished
+            # head must not be activated.
+            fresh = self._reobserve(agent_name, generation, attempts)
+            if fresh is None:
+                return
+            if not fresh.actionable:
+                self._settled(agent_name, generation)
+                return
+            try:
+                self._activator(fresh)
+            except Exception as exc:
+                from .workers import NativeBusy
+                self._defer(agent_name, generation, ResidencyReason.ACTIVATION_FAILED,
+                            detail=type(exc).__name__, waiting=isinstance(exc, NativeBusy))
+                return
+            # Post-activation truth: a head cancelled or finished while the
+            # activator ran is what the next reader must see.
+            if self._reobserve(agent_name, generation, attempts) is not None:
+                self._settled(agent_name, generation)
+        finally:
+            host.release()
+            permit.release()
+
+    def _budgets(self) -> tuple[SlotBudget, SlotBudget]:
+        project_budget = self._project_budget
+        host_budget = self._host_budget
+        if project_budget is None or host_budget is None:
+            layout = self._dispatcher._layout
+            project_budget = project_budget or SlotBudget(layout.ccbd_dir / 'residency', slots=PROJECT_ACTIVATION_SLOTS)
+            host_budget = host_budget or SlotBudget(host_budget_directory(), slots=HOST_ACTIVATION_SLOTS_PER_USER)
+        return project_budget, host_budget
+
+    def _manual(self, agent_name: str, generation: int, action: str) -> None:
+        """Run one manual sleep or wake and record how it ended; nothing it raises reaches the run after it."""
+        from .workers import Blocked
+
+        reason = None
+        try:
+            worker = self._workers.get(agent_name)
+            if worker is None:
+                raise Blocked('not_worker')
+            if action == 'sleep':
+                worker.sleep()
+            else:
+                self._manual_wake(worker)
+        except Exception as exc:
+            if self._wait_for_opening(agent_name, generation, action, exc):
+                return
+            reason = blocked_reason(exc)
+        with self._lock:
+            slot = self._slots.get(agent_name)
+            # Closed while it ran: a late result is dropped, never recorded.
+            if slot is None or not self._current_locked(generation):
+                return
+            slot.manual, slot.manual_running, slot.manual_since = None, False, None
+            slot.last_action = action
+            slot.last_result = 'ok' if reason is None else 'blocked'
+            slot.last_reason = reason
+
+    def _manual_wake(self, worker) -> None:
+        """A wake no demand asked for, under the budgets every wake answers to."""
+        from .workers import Blocked
+        project_budget, host_budget = self._budgets()
+        permit = project_budget.try_acquire()
+        host = host_budget.try_acquire() if permit is not None else None
+        if permit is None or host is None:
+            budget = project_budget if permit is None else host_budget
+            if permit is not None:
+                permit.release()
+            raise Blocked(f'budget_{budget.state}')
+        try:
+            worker.activate(None)
+        finally:
+            host.release()
+            permit.release()
+
+    def _wait_for_opening(self, agent_name: str, generation: int, action: str, exc: Exception) -> bool:
+        """Keep a manual wake pending while its worker is still opening the instance it acknowledged.
+
+        The wake is never repeated: each retry only waits for that opening and
+        publishes it. The wait ends with the opening, settled or failed, or at the
+        limit every supervised opening has. True means nothing is recorded yet.
+        """
+        from . import managed
+        from .workers import NativeBusy
+
+        if action != 'wake' or not isinstance(exc, NativeBusy):
+            return False
+        with self._lock:
+            slot = self._slots.get(agent_name)
+            if slot is None or not self._current_locked(generation):
+                return True
+            if self._monotonic() - slot.manual_since >= managed.OPEN_LIMIT_S:
+                return False
+            slot.manual_running = False
+            slot.manual_waits += 1
+            self._executor.submit(agent_name, delay_s=self._backoff.delay(slot.manual_waits))
+            return True
+
+    def _record(self, agent_name: str, generation: int, observation: ResidencyObservation) -> bool:
+        """Publish an evaluation unless the generation moved past it."""
+        with self._lock:
+            slot = self._slots.get(agent_name)
+            if slot is None or not self._current_locked(generation):
+                return False
+            slot.observation = observation
+            return True
+
+    def _begin_attempt(self, agent_name: str, generation: int, attempts: int) -> bool:
+        with self._lock:
+            slot = self._slots.get(agent_name)
+            if slot is None or not self._current_locked(generation):
+                return False
+            slot.attempts = attempts
+            return True
+
+    def _reobserve(self, agent_name: str, generation: int, attempts: int) -> ResidencyObservation | None:
+        """Evaluate again and publish; None when the generation fenced it or the read failed."""
+        try:
+            observation = evaluate(
+                self._dispatcher,
+                agent_name,
+                mode=self._agent_mode(agent_name),
+                generation=generation,
+                attempts=attempts,
+                clock=self._clock,
+            )
+        except Exception as exc:
+            self._defer(agent_name, generation, ResidencyReason.SCAN_ERROR, detail=type(exc).__name__)
+            return None
+        return observation if self._record(agent_name, generation, observation) else None
+
+    def _settled(self, agent_name: str, generation: int) -> None:
+        with self._lock:
+            slot = self._slots.get(agent_name)
+            if slot is None or not self._current_locked(generation):
+                return
+            slot.failures = 0
+            slot.attempts = 0
+
+    def _current_locked(self, generation: int) -> bool:
+        return not self._closed and self._generation == generation
+
+    def _defer(self, agent_name: str, generation: int, reason: ResidencyReason, *, detail: str,
+               waiting: bool = False) -> None:
+        """Record why the attempt was deferred and schedule the backoff retry."""
+        observed_at = self._clock()
+        with self._lock:
+            slot = self._slots.get(agent_name)
+            if slot is None or not self._current_locked(generation):
+                return
+            # A held permit or a resident still processing a persisted reply
+            # can outlive the launch retry window. Re-observe the mailbox at
+            # capped intervals; actual startup and identity failures still park.
+            waiting = waiting and agent_name in self._workers
+            slot.failures = min(slot.failures + 1, self._backoff.max_failures + 1)
+            delay = self._backoff.delay(slot.failures)
+            retry = waiting or slot.failures <= self._backoff.max_failures
+            base = slot.observation or ResidencyObservation.pending(agent_name, mode=self._mode)
+            slot.observation = replace(
+                base,
+                reason=reason,
+                actionable=False,
+                observed_at=observed_at,
+                generation=generation,
+                next_attempt_in_s=delay if retry else None,
+                detail=detail,
+            )
+            if retry:
+                self._executor.submit(agent_name, delay_s=delay)
+
+
+__all__ = ['DEFAULT_SUMMARY_INTERVAL_S', 'BackoffPolicy', 'ResidencyCoordinator']

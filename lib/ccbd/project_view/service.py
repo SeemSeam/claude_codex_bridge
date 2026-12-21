@@ -87,6 +87,13 @@ _COMMS_BODY_PREVIEW_LIMIT = 48
 _REPLY_DELIVERY_MESSAGE_TYPE = 'reply_delivery'
 _REPLY_DELIVERY_PROVIDER_OPTION = 'reply_delivery'
 _REPLY_DELIVERY_REPLY_ID_OPTION = 'reply_delivery_reply_id'
+# Residency phases the sidebar may show. ``resident``, ``always``, ``absent`` and
+# ``unknown`` describe states the activity row already expresses, so they project nothing.
+_RESIDENCY_BADGE_STATES = frozenset({'cold', 'quiescing', 'waking', 'hibernated', 'blocked'})
+# A refused wake leaves the worker where it was; callers see it as ``blocked`` (panel.py).
+_RESIDENCY_RENAMED_STATES = {'wake_blocked': 'blocked'}
+# A confirmed sleeping worker's pane is frozen: nothing it shows is fresh evidence.
+_FROZEN_PANE_RESIDENCY_STATES = frozenset({'hibernated'})
 
 
 @dataclass(frozen=True)
@@ -675,6 +682,7 @@ def build_project_view(
             provider_restart_pending=(
                 agent_name.lower() in pending_provider_restart_agents
             ),
+            residency_state=_agent_residency_state(deps.dispatcher, agent_name),
         )
         for order, agent_name in enumerate(_agent_order(deps.config))
     ]
@@ -818,11 +826,16 @@ def _agent_view(
     codex_pane_progress: _CodexPaneProgressTracker | None = None,
     claude_pane_progress: _ClaudePaneProgressTracker | None = None,
     provider_restart_pending: bool = False,
+    residency_state: str | None = None,
 ) -> dict[str, object]:
     spec = deps.config.agents[agent_name]
     runtime = deps.registry.get(agent_name)
     provider_is_codex = _is_codex_provider(spec.provider)
     provider_is_claude = _is_claude_provider(spec.provider)
+    # A confirmed sleeping worker keeps its last frame on screen. Anything that
+    # pane still shows predates the exit: working markers, prompts and error
+    # text are stale, never fresh provider evidence.
+    pane_frozen = residency_state in _FROZEN_PANE_RESIDENCY_STATES
     provider_activity = None
     if not provider_is_codex:
         provider_activity = context.provider_activity_hint(
@@ -831,6 +844,13 @@ def _agent_view(
             runtime=runtime,
             generated_at=generated_at,
         )
+        if pane_frozen:
+            provider_activity = None
+
+    def pane_evidence(pane_id: object) -> str | None:
+        # A frozen pane's content predates the sleep boundary: never evidence.
+        return None if pane_frozen else context.pane_text_hint(pane_id)
+
     job = _top_activity_job(active_job=active_job, queued_jobs=queued_jobs)
     provider_runtime = _select_provider_runtime(
         provider_runtimes,
@@ -843,7 +863,7 @@ def _agent_view(
     provider_runtime_status = None
     provider_session_status = None
     if provider_is_codex:
-        pane_text = context.pane_text_hint(getattr(runtime, 'pane_id', None) if runtime is not None else None)
+        pane_text = pane_evidence(getattr(runtime, 'pane_id', None) if runtime is not None else None)
         provider_session_status = read_codex_session_status(
             _codex_session_root(
                 deps=deps,
@@ -866,7 +886,7 @@ def _agent_view(
                 progress_tracker=codex_pane_progress,
             )
     elif provider_is_claude:
-        pane_text = context.pane_text_hint(getattr(runtime, 'pane_id', None) if runtime is not None else None)
+        pane_text = pane_evidence(getattr(runtime, 'pane_id', None) if runtime is not None else None)
         provider_session_status = read_claude_session_status(
             _claude_transcript_path(runtime),
             min_mtime_s=_job_updated_epoch_for_session_floor(job),
@@ -881,7 +901,7 @@ def _agent_view(
             progress_tracker=claude_pane_progress,
         )
     elif provider_activity is None or _provider_activity_needs_pane_error_probe(provider_activity, generated_at):
-        pane_text = context.pane_text_hint(getattr(runtime, 'pane_id', None) if runtime is not None else None)
+        pane_text = pane_evidence(getattr(runtime, 'pane_id', None) if runtime is not None else None)
     provider_runtime_source = _provider_runtime_source(spec.provider, provider_runtime_status)
     activity = resolve_agent_activity(
         AgentActivityFacts(
@@ -959,6 +979,9 @@ def _agent_view(
     }
     if provider_runtime is not None:
         record['provider_runtime'] = provider_runtime
+    # Optional cached residency phase; omitted when the agent has no residency worker.
+    if residency_state is not None:
+        record['residency_state'] = residency_state
     delivery_wait = getattr(deps.dispatcher, 'delivery_wait_for_agent', None)
     if job is not None and callable(delivery_wait):
         wait = delivery_wait(agent_name)
@@ -970,6 +993,28 @@ def _agent_view(
     if provider_runtime_status is not None:
         record['provider_runtime_status'] = provider_runtime_status.to_record()
     return record
+
+
+def _agent_residency_state(dispatcher: object | None, agent_name: str) -> str | None:
+    """The cached residency phase of an agent's worker, allowlisted for the sidebar.
+
+    Reads the residency coordinator's existing observation only, the way queue
+    detail does: no worker call, no guard read, nothing scheduled. Agents without
+    a worker, and phases the activity row already expresses (``resident``,
+    ``always``, ``absent``, ``unknown``), project nothing.
+    """
+    coordinator = getattr(dispatcher, '_residency', None)
+    if coordinator is None:
+        return None
+    try:
+        summary = coordinator.observation_for(agent_name)
+    except Exception:
+        return None
+    state = summary.get('residency_state') if isinstance(summary, dict) else None
+    if not isinstance(state, str):
+        return None
+    state = _RESIDENCY_RENAMED_STATES.get(state, state)
+    return state if state in _RESIDENCY_BADGE_STATES else None
 
 
 def _agent_display_name(agent_name: object) -> str:

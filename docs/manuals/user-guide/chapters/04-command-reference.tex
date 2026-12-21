@@ -120,6 +120,8 @@ ccb wait-quorum [--timeout N] <quorum> <target>
 
 timeout 必须是正数，quorum 必须是正整数。
 
+超时只结束等待本身，不会取消、重试或重投任务。超时信息会列出仍在运行的任务；此时重新执行同一条等待命令（必要时加大 timeout）即可继续等待同一任务，不要重复发送任务，也不要在任务运行期间停止项目。
+
 \section{生命周期命令}
 
 \begin{longtable}{p{0.30\linewidth}p{0.60\linewidth}}

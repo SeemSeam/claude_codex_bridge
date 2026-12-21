@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from mailbox_kernel import InboundEventStatus
+from message_bureau.reply_payloads import delivery_job_id_from_payload, reply_id_from_payload
+
+from provider_execution.dispatch_handoff import AMBIGUOUS_STATES, DISPATCHED_STATES, decision_handoff_state
 
 from ..records import append_event
 from .common import is_reply_delivery_job, reply_delivery_inbound_event_id, reply_delivery_reply_id
@@ -20,7 +23,9 @@ def resolve_reply_delivery_terminal(dispatcher, job, *, finished_at: str) -> Non
 
     control = dispatcher._message_bureau_control
     current = control._inbound_store.get_latest(job.agent_name, inbound_event_id)
-    if current is None:
+    if (current is None or current.status not in {InboundEventStatus.QUEUED, InboundEventStatus.DELIVERING}
+            or delivery_job_id_from_payload(current.payload_ref) != job.job_id
+            or reply_id_from_payload(current.payload_ref) != reply_id):
         return
 
     if job.status.value == 'completed':
@@ -53,6 +58,7 @@ def resolve_reply_delivery_terminal(dispatcher, job, *, finished_at: str) -> Non
                 'reply_id': reply_id,
                 'terminal_status': job.status.value,
                 'terminal_reason': _terminal_reason(job),
+                **_handoff_payload(job),
             },
             timestamp=finished_at,
         )
@@ -69,6 +75,7 @@ def resolve_reply_delivery_terminal(dispatcher, job, *, finished_at: str) -> Non
                 'terminal_status': job.status.value,
                 'terminal_reason': _terminal_reason(job),
                 'transport_requeues': _transport_requeue_count(dispatcher, job, inbound_event_id=inbound_event_id),
+                **_handoff_payload(job),
             },
             timestamp=finished_at,
         )
@@ -91,6 +98,7 @@ def resolve_reply_delivery_terminal(dispatcher, job, *, finished_at: str) -> Non
             'inbound_event_id': inbound_event_id,
             'reply_id': reply_id,
             'terminal_status': job.status.value,
+            **_handoff_payload(job),
         },
         timestamp=finished_at,
     )
@@ -100,6 +108,10 @@ def _terminal_disposition(dispatcher, job, *, inbound_event_id: str) -> str:
     """Classify a non-completed delivery terminal: requeue, consume, or abandon.
 
     - Cancelled deliveries are never resurrected.
+    - Recorded handoff evidence wins over inference: an ambiguous handoff
+      (the prompt may or may not have been sent) is abandoned visibly and a
+      dispatched one (it left CCB, receipt pending) is consumed; neither is
+      ever redelivered.
     - Terminals after provider acceptance (the prompt entered a processing
       turn) end the delivery once; failures there are not redelivered.
     - Pre-acceptance transport failures requeue so a transient sender/pane
@@ -108,11 +120,19 @@ def _terminal_disposition(dispatcher, job, *, inbound_event_id: str) -> str:
     """
     if job.status.value == 'cancelled':
         return 'consumed'
-    if _delivery_reached_processing(job):
+    handoff = decision_handoff_state(getattr(job, 'terminal_decision', None))
+    if handoff in AMBIGUOUS_STATES:
+        return 'abandoned'
+    if handoff in DISPATCHED_STATES or _delivery_reached_processing(job):
         return 'consumed'
     if _transport_requeue_count(dispatcher, job, inbound_event_id=inbound_event_id) >= _MAX_PRE_DELIVERY_TRANSPORT_REQUEUES:
         return 'abandoned'
     return 'requeued'
+
+
+def _handoff_payload(job) -> dict[str, object]:
+    handoff = decision_handoff_state(getattr(job, 'terminal_decision', None))
+    return {} if handoff is None else {'dispatch_handoff': handoff}
 
 
 def _delivery_reached_processing(job) -> bool:

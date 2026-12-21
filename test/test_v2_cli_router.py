@@ -906,10 +906,11 @@ def test_run_cli_entrypoint_prints_doctor_help_with_converged_subviews() -> None
     )
 
     assert result == 0
-    assert "usage: ccb doctor [ps|logs <agent>|storage] [--output [PATH]]" in stdout.getvalue()
+    assert "usage: ccb doctor [ps|logs <agent>|storage|resources] [--output [PATH]]" in stdout.getvalue()
     assert "ccb doctor ps" in stdout.getvalue()
     assert "ccb doctor logs <agent>" in stdout.getvalue()
     assert "ccb doctor storage" in stdout.getvalue()
+    assert "ccb doctor resources" in stdout.getvalue()
     assert "`ccb ps` and `ccb logs <agent>` remain compatibility entrypoints." in stdout.getvalue()
     assert stderr.getvalue() == ""
 
@@ -928,7 +929,7 @@ def test_run_cli_entrypoint_prints_doctor_help_with_plain_help_token() -> None:
     )
 
     assert result == 0
-    assert "usage: ccb doctor [ps|logs <agent>|storage] [--output [PATH]]" in stdout.getvalue()
+    assert "usage: ccb doctor [ps|logs <agent>|storage|resources] [--output [PATH]]" in stdout.getvalue()
     assert stderr.getvalue() == ""
 
 
@@ -946,8 +947,28 @@ def test_run_cli_entrypoint_prints_doctor_storage_subview_help() -> None:
     )
 
     assert result == 0
-    assert "usage: ccb doctor storage [--json]" in stdout.getvalue()
+    assert "usage: ccb doctor storage [--allocated] [--json]" in stdout.getvalue()
     assert "ccb doctor storage --json" in stdout.getvalue()
+    assert "ccb doctor storage --allocated" in stdout.getvalue()
+    assert "ccb doctor storage --allocated --json" in stdout.getvalue()
+    assert stderr.getvalue() == ""
+
+
+def test_run_cli_entrypoint_prints_doctor_storage_allocated_help_with_project_prefix() -> None:
+    stdout = StringIO()
+    stderr = StringIO()
+
+    result = run_cli_entrypoint(
+        ["--project", "/tmp/demo", "doctor", "storage", "--allocated", "--help"],
+        version="5.2.8",
+        script_root=Path("/tmp/ccb"),
+        cwd=Path("/tmp/project"),
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    assert result == 0
+    assert "usage: ccb doctor storage [--allocated] [--json]" in stdout.getvalue()
     assert stderr.getvalue() == ""
 
 

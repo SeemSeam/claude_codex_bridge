@@ -19,6 +19,7 @@ def remove_agent_panes(
     result,
     timeout_s: float | None,
     excluded_agents: tuple[str, ...] | set[str] = (),
+    move_pane_journal=None,
 ) -> None:
     old_windows = window_map(old_topology)
     new_windows = window_map(new_topology)
@@ -28,10 +29,19 @@ def remove_agent_panes(
         if window_name in removed_windows:
             if str(getattr(old_window, 'kind', '') or '') == 'tool':
                 continue
+            killable_agents = tuple(agent for agent in window_agent_names(old_window) if agent not in excluded)
+            if move_pane_journal is not None and move_pane_journal.maybe_defer_source(
+                window_name,
+                killable_agents=killable_agents,
+            ):
+                # Emptied exclusively by moves: keep the window (its
+                # authenticated sidebar/anchor) alive until the transaction
+                # owner decides commit retirement or physical rollback.
+                continue
             _remove_window_agents(
                 backend,
                 window_name=window_name,
-                agents=tuple(agent for agent in window_agent_names(old_window) if agent not in excluded),
+                agents=killable_agents,
                 existing_agent_panes=existing_agent_panes,
                 current=current,
                 result=result,

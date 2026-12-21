@@ -101,10 +101,11 @@ class RuntimeSupervisor(SupervisorRuntimeStateMixin):
                 run_start_flow_fn=run_start_flow,
             )
 
-    def stop_all(self, *, force: bool) -> StopAllExecution:
+    def stop_all(self, *, force: bool, settled_workers=None) -> StopAllExecution:
         return stop_all_supervisor(
             self,
             force=force,
+            settled_workers=settled_workers,
             cleanup_project_tmux_orphans_by_socket_fn=cleanup_project_tmux_orphans_by_socket,
             tmux_cleanup_history_store_cls=TmuxCleanupHistoryStore,
             stop_all_project_fn=stop_all_project,

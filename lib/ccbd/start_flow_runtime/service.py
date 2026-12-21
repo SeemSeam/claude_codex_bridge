@@ -4,6 +4,7 @@ from pathlib import Path
 import time
 
 from ccbd.models import CcbdStartupAgentResult
+from ccbd.services.project_namespace_pane import backend_socket_matches
 
 from .binding import launch_binding_hint, relabel_project_namespace_pane
 from .service_agents import prepare_agents
@@ -11,12 +12,15 @@ from .service_context import build_start_context, record_namespace_action
 from .service_tmux import (
     bootstrap_cmd_pane_if_needed,
     cleanup_tmux_orphans_if_needed,
+    preallocated_topology_for_background_mount,
     project_socket_active_panes,
     record_active_panes,
     tmux_layout_for_start,
     tmux_namespace_runtime,
 )
 from .summary import StartFlowSummary
+from .worker_readiness import readiness_point, verify_worker_startup
+from .worker_sidecar import worker_sidecars
 
 
 def run_start_flow(
@@ -94,6 +98,22 @@ def run_start_flow(
         namespace_epoch=namespace_epoch,
     )
 
+    if not interactive_tmux_layout:
+        # A background (policy) mount binds each agent to its exact preallocated
+        # topology pane; it never adopts and relabels a legacy pane instead.
+        namespace_agent_panes, namespace_pane_records = preallocated_topology_for_background_mount(
+            tmux_backend=tmux_backend,
+            tmux_socket_path=tmux_socket_path,
+            tmux_session_name=tmux_session_name,
+            project_id=project_id,
+            project_root=project_root,
+            namespace_epoch=namespace_epoch,
+            config=config,
+            paths=paths,
+            targets=targets,
+            namespace_agent_panes=namespace_agent_panes,
+            namespace_pane_records=namespace_pane_records,
+        )
     stage_started_ns = time.monotonic_ns()
     prepared_agents = prepare_agents(
         deps,
@@ -202,6 +222,7 @@ def run_start_flow(
                     style_index=style_index,
                     project_id=project_id,
                     tmux_socket_path=tmux_socket_path,
+                    tmux_session_name=tmux_session_name,
                     namespace_backend_impl=namespace_backend_impl,
                     namespace_ref=namespace_ref,
                     namespace_epoch=namespace_epoch,
@@ -215,12 +236,27 @@ def run_start_flow(
                     binding_reject_reason=prepared.binding_reject_reason,
                     ensure_agent_runtime_fn=deps.ensure_agent_runtime_fn,
                     launch_binding_hint_fn=lambda **kwargs: launch_binding_hint(deps, **kwargs),
-                    relabel_project_namespace_pane_fn=lambda **kwargs: relabel_project_namespace_pane(deps, **kwargs),
+                    relabel_project_namespace_pane_fn=lambda **kwargs: relabel_project_namespace_pane(
+                        deps, assigned_pane_id=assigned_pane_id, **kwargs
+                    ),
                     same_tmux_socket_path_fn=deps.same_tmux_socket_path_fn,
                     pane_runtime_pid_resolver=(
                         (lambda pane_id: _best_effort_query_pane_pid(tmux_backend, namespace_ref, pane_id))
                         if hasattr(tmux_backend, 'pane_process_info')
                         else None
+                    ),
+                    tmux_pane_evidence_resolver=(
+                        None if _namespace_is_herdr(
+                            namespace_backend_family=namespace_backend_family,
+                            namespace_backend_impl=namespace_backend_impl,
+                        ) else (
+                            lambda pane_id: _best_effort_query_tmux_pane_evidence(
+                                tmux_backend,
+                                tmux_socket_path=tmux_socket_path,
+                                inspect_project_namespace_pane_fn=deps.inspect_project_namespace_pane_fn,
+                                pane_id=pane_id,
+                            )
+                        )
                     ),
                 )
             except Exception as exc:
@@ -273,29 +309,50 @@ def run_start_flow(
                         tmux_backend.kill_pane(degraded_pane_id)
                     except Exception:
                         pass
+    # A worker's committed authority says nothing about the worker itself: its
+    # supervisor binds its control socket only inside the new pane process.
+    agent_runtime_commit_ms = _elapsed_ms(agents_started_ns)
+    stage_started_ns = time.monotonic_ns()
+    worker_control = verify_worker_startup(
+        paths=paths,
+        config=config,
+        registry=getattr(runtime_service, '_registry', None),
+        project_id=project_id,
+        workers=worker_sidecars(getattr(paths, 'ccb_dir', None), project_id),
+        agent_names=tuple(
+            str(getattr(item, 'agent_name', '') or '').strip()
+            for item in agent_results
+            if str(getattr(item, 'action', '') or '').strip() in _WORKER_VERIFY_ACTIONS
+        ),
+        tmux_backend_factory=deps.tmux_backend_cls,
+        inspect_fn=deps.inspect_project_namespace_pane_fn,
+    )
+    actions_taken.extend(item.action for item in worker_control)
+    timings_ms['worker_control_verify'] = _elapsed_ms(stage_started_ns)
     if readiness_recorder is not None:
         if provider_runtime_deferred:
-            readiness_recorder.mark(
-                'T4_requested_agents_ready',
-                status='not_reached_at_rpc_return',
-                source='ccbd_start_flow_provider_runtime_deferred_on_herdr',
-                agents=targets,
-                now_ns=time.perf_counter_ns(),
+            t4_status, t4_source, t4_agents = (
+                'not_reached_at_rpc_return',
+                'ccbd_start_flow_provider_runtime_deferred_on_herdr',
+                targets,
             )
         else:
-            readiness_recorder.mark(
-                'T4_requested_agents_ready',
-                source='ccbd_start_flow_authority_committed',
-                agents=targets,
-                now_ns=time.perf_counter_ns(),
-            )
+            t4_status, t4_source, t4_agents = readiness_point(worker_control, targets)
+        readiness_recorder.mark(
+            'T4_requested_agents_ready',
+            status=t4_status,
+            source=t4_source,
+            agents=t4_agents,
+            now_ns=time.perf_counter_ns(),
+        )
         desired_agents = tuple(sorted(config.agents))
-        if provider_runtime_deferred:
+        if t4_status != 'reached':
+            # Nothing is fully warm past a point that was not reached.
             readiness_recorder.mark(
                 'T6_fully_warm',
-                status='not_reached_at_rpc_return',
-                source='ccbd_start_flow_provider_runtime_deferred_on_herdr',
-                agents=targets,
+                status=t4_status,
+                source=t4_source,
+                agents=t4_agents,
                 now_ns=time.perf_counter_ns(),
             )
         elif set(targets) == set(desired_agents):
@@ -313,7 +370,7 @@ def run_start_flow(
                 agents=targets,
                 now_ns=time.perf_counter_ns(),
             )
-    timings_ms['agent_runtime_commit'] = _elapsed_ms(agents_started_ns)
+    timings_ms['agent_runtime_commit'] = agent_runtime_commit_ms
     agent_duration_sum_ms = sum(
         float(getattr(item, 'duration_ms', 0.0) or 0.0)
         for item in agent_results
@@ -478,6 +535,58 @@ def _best_effort_query_pane_pid(tmux_backend, namespace_ref, pane_id: str) -> in
         return None
     pid = info.get('foreground_pid')
     return int(pid) if pid else None
+
+
+# Agent results that left a pane this start may verify; a degraded pane was removed and a
+# deferred one was never launched.
+_WORKER_VERIFY_ACTIONS = frozenset({'launched', 'relaunched', 'attached'})
+
+# These are transient launchers, never additional accepted Provider identities.
+_TMUX_LAUNCH_WRAPPERS = frozenset({'ash', 'bash', 'dash', 'fish', 'ksh', 'sh', 'zsh', 'env', 'python', 'python3'})
+_TMUX_LAUNCH_SETTLE_ATTEMPTS = 4
+_TMUX_LAUNCH_SETTLE_INTERVAL_S = 0.05
+
+
+def _is_launch_wrapper(command: object) -> bool:
+    raw = str(command or '').strip()
+    if not raw:
+        return False
+    name = raw.lstrip('-').replace('\\', '/').rsplit('/', 1)[-1].lower()
+    return name in _TMUX_LAUNCH_WRAPPERS
+
+
+def _best_effort_query_tmux_pane_evidence(
+    tmux_backend,
+    *,
+    tmux_socket_path: str | None,
+    inspect_project_namespace_pane_fn,
+    pane_id: str,
+    sleep_fn=time.sleep,
+    max_settle_attempts: int = _TMUX_LAUNCH_SETTLE_ATTEMPTS,
+    settle_interval_s: float = _TMUX_LAUNCH_SETTLE_INTERVAL_S,
+):
+    """Inspect a bound tmux pane on the current project socket for fresh launch evidence."""
+    if not tmux_socket_path or not backend_socket_matches(tmux_backend, tmux_socket_path):
+        return None
+    try:
+        record = inspect_project_namespace_pane_fn(tmux_backend, pane_id, launch_evidence=True)
+    except Exception:
+        return None
+    remaining = max(0, int(max_settle_attempts))
+    while (
+        remaining > 0
+        and record is not None
+        and getattr(record, 'alive', False) is True
+        and getattr(record, 'pane_pid', None)
+        and _is_launch_wrapper(getattr(record, 'pane_current_command', None))
+    ):
+        remaining -= 1
+        sleep_fn(settle_interval_s)
+        try:
+            record = inspect_project_namespace_pane_fn(tmux_backend, pane_id, launch_evidence=True)
+        except Exception:
+            return None
+    return record
 
 
 def _herdr_deferred_agent_result(agent_name: str, *, prepared) -> CcbdStartupAgentResult:

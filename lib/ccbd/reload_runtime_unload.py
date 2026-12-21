@@ -5,7 +5,11 @@ from time import time
 from agents.models import AgentState
 from ccbd.reload_drain import DrainIntent, plan_drain_transition, retire_record
 from ccbd.reload_runtime_mount_models import AdditiveRuntimeMountResult, blocked_mount_result, unloaded_result
+from ccbd.worker_lifecycle import WORKER_NOT_SETTLED, WorkerBusy, owned, settle
 from provider_runtime.helper_cleanup import terminate_helper_manifest_path
+
+
+WORKER_DRAIN_REASON = 'unload waits for the worker to settle'
 
 
 def run_removed_agent_unloads(
@@ -62,7 +66,10 @@ def pre_namespace_unload_blocker(app, graph, plan: dict[str, object]) -> tuple[o
     )
     if not agents:
         return None
-    return _unload_blocker(app, graph, agents, plan=plan)
+    blocked = _unload_blocker(app, graph, agents, plan=plan)
+    if blocked is not None:
+        return blocked
+    return _settle_workers(app, graph, agents, plan=plan)
 
 
 def _unload_blocker(app, graph, agents: tuple[str, ...], *, plan: dict[str, object] | None = None) -> tuple[object, ...] | None:
@@ -85,6 +92,33 @@ def _unload_blocker(app, graph, agents: tuple[str, ...], *, plan: dict[str, obje
                 agent_name=agent_name,
                 reason='agent_busy',
                 message=f'cannot unload busy agent: {agent_name}',
+            )
+    return None
+
+
+def _settle_workers(app, graph, agents: tuple[str, ...], *, plan: dict[str, object]) -> tuple[object, ...] | None:
+    """Settle every worker the patch removes: its pane is killed before the runtime unload runs.
+
+    The registry's IDLE says nothing about a worker's native session, so the
+    worker itself is asked. The drain record is written first: from then on the
+    agent is draining and nothing wakes the worker after it has settled.
+    """
+    dispatcher = getattr(graph, 'dispatcher', None) or getattr(app, 'dispatcher', None)
+    if dispatcher is None:
+        return None
+    for agent_name in agents:
+        if not owned(dispatcher, agent_name):
+            continue
+        _record_unload_drain(app, plan=plan, agent_name=agent_name, reason=WORKER_DRAIN_REASON)
+        try:
+            settle(dispatcher, agent_name)
+        except WorkerBusy as exc:
+            return _blocked_unload(
+                app,
+                plan=plan,
+                agent_name=agent_name,
+                reason=WORKER_NOT_SETTLED,
+                message=f'cannot unload agent whose worker is not settled: {agent_name} ({exc.reason})',
             )
     return None
 

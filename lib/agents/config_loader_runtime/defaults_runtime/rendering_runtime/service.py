@@ -8,7 +8,7 @@ from agents.models import LayoutLeaf, LayoutNode, is_layout_tool_alias, normaliz
 
 from ..project import build_default_project_config
 from .compact import can_render_compact
-from .serialization import agent_spec_to_hybrid_overlay_dict, loop_capacity_to_config_dict
+from .serialization import agent_spec_to_hybrid_overlay_dict, loop_capacity_to_config_dict, residency_to_config_dict
 
 
 def render_default_project_config_text(*, provider: str | None = None, which_fn=None) -> str:
@@ -24,9 +24,10 @@ def render_project_config_text(config) -> str:
             raise ValueError('version 3 config rendering requires its original source_path')
         return source_path.read_text(encoding='utf-8')
     loop_payload = loop_capacity_to_config_dict(getattr(config, 'loop_capacity', None))
+    residency_payload = residency_to_config_dict(getattr(config, 'residency', None))
     if getattr(config, 'windows_explicit', False):
         return _render_windows_config_text(config)
-    if can_render_compact(config) and not loop_payload:
+    if can_render_compact(config) and not loop_payload and residency_payload is None:
         return f'{config.layout_spec}\n'
     hybrid_layout = _render_hybrid_layout(config)
     overlay_payload = _build_hybrid_overlay_payload(config)
@@ -131,13 +132,16 @@ def _build_hybrid_overlay_payload(config) -> dict[str, object] | None:
         if overlay:
             overlay_agents[name] = overlay
     loop_payload = loop_capacity_to_config_dict(getattr(config, 'loop_capacity', None))
-    if not overlay_agents and not loop_payload:
+    residency_payload = residency_to_config_dict(getattr(config, 'residency', None))
+    if not overlay_agents and not loop_payload and residency_payload is None:
         return None
     payload: dict[str, object] = {}
     if overlay_agents:
         payload['agents'] = overlay_agents
     if loop_payload:
         payload['loop'] = loop_payload
+    if residency_payload:
+        payload['residency'] = residency_payload
     return payload
 
 
@@ -170,6 +174,9 @@ def _build_windows_payload(config) -> dict[str, object]:
     loop_payload = loop_capacity_to_config_dict(getattr(config, 'loop_capacity', None))
     if loop_payload:
         payload['loop'] = loop_payload
+    residency_payload = residency_to_config_dict(getattr(config, 'residency', None))
+    if residency_payload:
+        payload['residency'] = residency_payload
     return payload
 
 

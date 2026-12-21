@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 from agents.models import normalize_agent_name
+from provider_backends.residency import policy
 from terminal_runtime import TmuxBackend
 
 OPENCODE_CLEAR_SUBMIT_DELAY_S = 0.3
@@ -74,6 +75,9 @@ def _clear_agent_context(app, *, backend, agent_name: str) -> dict[str, object]:
     runtime = app.registry.get(agent_name)
     if runtime is None:
         return {'agent': agent_name, 'status': 'skipped', 'reason': 'runtime_missing'}
+    worker = _worker_pane_gate(app, agent_name=agent_name)
+    if worker is not None:
+        return worker
     provider = _agent_provider(app, agent_name)
     if provider == 'dsh':
         session_file = _runtime_session_file(runtime)
@@ -152,6 +156,24 @@ def _clear_agent_context(app, *, backend, agent_name: str) -> dict[str, object]:
         # the reset itself is not observable over tmux keys.
         'confirmed': 'input_delivered',
     }
+
+
+def _worker_pane_gate(app, *, agent_name: str) -> dict[str, object] | None:
+    """The refusal for an Agent whose pane a residency worker owns, or None.
+
+    Such a pane only shows the worker's status and reads no keyboard input, so
+    a command typed into it is lost while looking delivered. The Agent's
+    runtime spec decides, exactly as it did for the launch.
+    """
+    try:
+        worker = policy.mode(app.config.agents.get(agent_name)) in policy.WORKER_MODES
+    except Exception:
+        # An invalid mode is a launch-time config error: it refused the worker,
+        # so there is no worker pane to protect.
+        return None
+    if not worker:
+        return None
+    return {'agent': agent_name, 'status': 'blocked', 'reason': 'residency_worker_pane'}
 
 
 def _clear_busy_gate(app, *, agent_name: str) -> dict[str, object] | None:

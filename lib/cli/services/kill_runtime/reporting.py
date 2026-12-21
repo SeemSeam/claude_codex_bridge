@@ -7,9 +7,18 @@ from ccbd.models import CcbdRuntimeSnapshot, CcbdShutdownReport, cleanup_summari
 from ccbd.services.mount import MountManager
 from ccbd.services.ownership import OwnershipGuard
 from ccbd.system import utc_now
+from ccbd.worker_lifecycle import WORKER_NOT_SETTLED
 
 from ..daemon import KillSummary
 from ..tmux_project_cleanup import ProjectTmuxCleanupSummary
+
+
+def unsettled_worker_warnings(unsettled_workers: dict[str, str]) -> tuple[str, ...]:
+    """One ``worker_not_settled:<agent>:<reason>`` per worker a graceful stop refused to destroy."""
+    return tuple(
+        f"{WORKER_NOT_SETTLED}:{agent_name}:{reason}"
+        for agent_name, reason in sorted(unsettled_workers.items())
+    )
 
 
 def summary_from_stop_all_payload(payload: dict) -> KillSummary:
@@ -24,12 +33,18 @@ def summary_from_stop_all_payload(payload: dict) -> KillSummary:
         for item in (payload.get("cleanup_summaries") or ())
         if isinstance(item, dict)
     )
+    unsettled_workers = {
+        str(item.get("agent_name")): str(item.get("reason"))
+        for item in (payload.get("unsettled_workers") or ())
+        if isinstance(item, dict)
+    }
     return KillSummary(
         project_id=str(payload.get("project_id") or ""),
-        state=str(payload.get("state") or "unmounted"),
+        state=str(payload["state"]),
         socket_path=str(payload.get("socket_path") or ""),
         forced=bool(payload.get("forced")),
         cleanup_summaries=cleanup_summaries,
+        runtime_warnings=unsettled_worker_warnings(unsettled_workers),
     )
 
 
@@ -108,4 +123,5 @@ __all__ = [
     "record_kill_report",
     "snapshot_for_runtime",
     "summary_from_stop_all_payload",
+    "unsettled_worker_warnings",
 ]

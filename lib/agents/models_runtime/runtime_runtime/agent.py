@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from agents.models_runtime.enums import AgentState, RuntimeBindingSource
@@ -60,6 +60,8 @@ class AgentRuntime:
     last_reconcile_at: str | None = None
     last_failure_reason: str | None = None
     mount_attempt_id: str | None = None
+    # Dispatcher idle, not evidence that the native editor or its tools are idle.
+    dispatch_idle_since: str | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         self.agent_name = normalize_agent_name(self.agent_name)
@@ -135,6 +137,7 @@ class AgentRuntime:
             'last_reconcile_at': self.last_reconcile_at,
             'last_failure_reason': self.last_failure_reason,
             'mount_attempt_id': self.mount_attempt_id,
+            **({'dispatch_idle_since': self.dispatch_idle_since} if self.dispatch_idle_since else {}),
         }
 
 

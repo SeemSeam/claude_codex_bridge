@@ -441,9 +441,8 @@ def _copy_omp_auth_database_projection(source: Path, target: Path) -> bool:
         allowed_tables = (
             'auth_credentials',
             'auth_schema_version',
-            # OMP's outer AgentStorage schema version is safe metadata and lets
-            # the managed copy reopen without replaying unrelated migrations.
-            'schema_version',
+            # The rest of AgentStorage is not copied. OMP must initialize
+            # its tables and run their migrations in the fresh database.
         )
         if not _copy_sqlite_table(
             source_connection,

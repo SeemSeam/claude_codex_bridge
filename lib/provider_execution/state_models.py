@@ -7,6 +7,7 @@ from completion.models import CompletionConfidence, CompletionCursor, Completion
 
 from .base import ProviderRuntimeContext, ProviderSubmission
 from .common import deserialize_runtime_state, serialize_runtime_state
+from .dispatch_handoff import DispatchHandoffEvidence
 
 SCHEMA_VERSION = 3
 
@@ -20,6 +21,9 @@ class PersistedExecutionState:
     pending_decision: CompletionDecision | None = None
     pending_items: tuple[CompletionItem, ...] = ()
     applied_event_seqs: tuple[int, ...] = ()
+    # Optional so records written before handoff evidence existed still load;
+    # restore classifies those from the submission markers instead.
+    dispatch_handoff: DispatchHandoffEvidence | None = None
 
     @property
     def job_id(self) -> str:
@@ -40,6 +44,7 @@ class PersistedExecutionState:
             'pending_decision': _decision_to_record(self.pending_decision),
             'pending_items': [_item_to_record(item) for item in self.pending_items],
             'applied_event_seqs': list(self.applied_event_seqs),
+            'dispatch_handoff': None if self.dispatch_handoff is None else self.dispatch_handoff.to_record(),
         }
 
     @classmethod
@@ -56,6 +61,7 @@ class PersistedExecutionState:
             pending_decision=_decision_from_record(record.get('pending_decision')),
             pending_items=tuple(_item_from_record(item) for item in record.get('pending_items', [])),
             applied_event_seqs=tuple(sorted({int(value) for value in record.get('applied_event_seqs', [])})),
+            dispatch_handoff=DispatchHandoffEvidence.from_record(record.get('dispatch_handoff')),
         )
 
 

@@ -165,6 +165,10 @@ pub struct AgentView {
     pub reload_drain: Option<ReloadDrainView>,
     #[serde(default)]
     pub dispatch_blocked_by_reload_drain: bool,
+    /// Cached residency phase (e.g. `hibernated`); absent on old daemons and
+    /// agents without a residency worker.
+    #[serde(default)]
+    pub residency_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
@@ -458,6 +462,44 @@ mod tests {
                 RowTarget::Window("main".into()),
                 RowTarget::Agent("agent1".into())
             ]
+        );
+    }
+
+    #[test]
+    fn residency_state_is_optional_across_daemon_versions() {
+        let old_payload = r#"{
+          "view": {
+            "project": {"display_name": "repo"},
+            "namespace": {"epoch": 3, "active_window": "main", "sidebar": {"view": {}}},
+            "windows": [{"name": "main", "active": true, "agents": ["agent1"]}],
+            "agents": [{"name": "agent1", "provider": "pi", "window": "main", "activity_state": "idle"}],
+            "comms": []
+          },
+          "cache": {"sequence": 7, "ttl_ms": 1000}
+        }"#;
+        let old: ProjectViewResponse = serde_json::from_str(old_payload).unwrap();
+        assert_eq!(old.view.agents[0].residency_state, None);
+
+        let new_payload = r#"{
+          "view": {
+            "project": {"display_name": "repo"},
+            "namespace": {"epoch": 3, "active_window": "main", "sidebar": {"view": {}}},
+            "windows": [{"name": "main", "active": true, "agents": ["agent1"]}],
+            "agents": [{
+              "name": "agent1",
+              "provider": "pi",
+              "window": "main",
+              "activity_state": "idle",
+              "residency_state": "hibernated"
+            }],
+            "comms": []
+          },
+          "cache": {"sequence": 8, "ttl_ms": 1000}
+        }"#;
+        let updated: ProjectViewResponse = serde_json::from_str(new_payload).unwrap();
+        assert_eq!(
+            updated.view.agents[0].residency_state.as_deref(),
+            Some("hibernated")
         );
     }
 

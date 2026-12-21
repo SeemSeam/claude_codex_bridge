@@ -654,6 +654,7 @@ def _dispatch_activation(
 ) -> str | None:
     request = MessageEnvelope(
         project_id=context.project.project_id,
+        client_request_id=f'maintenance:{activation_id}',
         to_agent=target_agent,
         from_actor=MAINTENANCE_HEARTBEAT_ACTOR,
         body=_activation_message(

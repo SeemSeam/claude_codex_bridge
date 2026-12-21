@@ -35,6 +35,7 @@ def resolve_attach_runtime_values(
     provider: str | None,
     runtime_root: str | None,
     runtime_pid: int | None,
+    fresh_launch: bool = False,
     terminal_backend: str | None,
     provider_runtime_backend_ref: Mapping[str, object] | None,
     namespace_ref: Mapping[str, object] | None,
@@ -85,7 +86,9 @@ def resolve_attach_runtime_values(
     next_state = state_for_attach(existing.state if existing is not None else None, next_health)
     pane_id_value = preferred_pane_id(existing, pane_id=pane_id, runtime_ref_value=runtime_ref_value)
     runtime_root_value = preferred_text(existing, 'runtime_root', runtime_root)
-    runtime_pid_value = next_runtime_pid(existing, runtime_pid=runtime_pid, pid=pid)
+    # Relaunch can reuse the same pane, socket and session. The old PID cannot
+    # identify a new provider process, even when all of those fields match.
+    runtime_pid_value = next_runtime_pid(None if fresh_launch else existing, runtime_pid=runtime_pid, pid=pid)
     terminal_backend_value = preferred_terminal_backend(existing, terminal_backend=terminal_backend, runtime_ref_value=runtime_ref_value)
     raw_provider_runtime_backend_ref = preferred_mapping(
         existing,
@@ -126,7 +129,7 @@ def resolve_attach_runtime_values(
     tmux_window_name_value = preferred_text(existing, 'tmux_window_name', tmux_window_name)
     tmux_window_id_value = preferred_text(existing, 'tmux_window_id', tmux_window_id)
     daemon_generation_value = next_daemon_generation(existing, daemon_generation=daemon_generation)
-    authority_epoch_changed = runtime_authority_changed(
+    authority_epoch_changed = fresh_launch or runtime_authority_changed(
         existing,
         runtime_ref=runtime_ref_value,
         session_ref=session_ref_value,

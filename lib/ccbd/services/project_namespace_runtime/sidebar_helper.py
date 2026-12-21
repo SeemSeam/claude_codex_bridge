@@ -73,6 +73,73 @@ def sidebar_respawn_args(
     return missing_sidebar_respawn_args(resolution.reason)
 
 
+def sidebar_launch_plan(
+    launch_args: tuple[str, ...],
+    *,
+    env: Mapping[str, str] | None = None,
+    which=shutil.which,
+    script_root: Path | None = None,
+) -> tuple[tuple[str, ...], str | None]:
+    """Resolve the sidebar helper once for a launch.
+
+    Returns the respawn arguments and the fingerprint of the runtime those
+    arguments execute, so the recorded identity always describes the helper
+    that is actually launched.
+    """
+    root = script_root or _default_script_root()
+    args = tuple(str(part) for part in tuple(launch_args or ()))
+    if args and args[0] != SIDEBAR_BINARY_NAME:
+        return args, _fingerprint_file(Path(args[0]).expanduser())
+    resolution = resolve_sidebar_helper(env=env, which=which, script_root=root)
+    if not resolution.available or resolution.path is None:
+        return missing_sidebar_respawn_args(resolution.reason), None
+    runtime_binary = _sidebar_runtime_binary(Path(resolution.path), script_root=root)
+    return (resolution.path, *args[1:]), _fingerprint_file(runtime_binary)
+
+
+def complete_sidebar_launch_args(
+    launch_args: tuple[str, ...],
+    *,
+    ccbd_socket_path: str | None = None,
+    project_root: str | None = None,
+    pane_window: str | None = None,
+) -> tuple[str, ...] | None:
+    """Complete a sidebar plan argv with required flags it is missing.
+
+    The helper exits immediately with ``missing required argument`` (status 2)
+    when launched without ``--ccbd-socket``, ``--project-root`` or
+    ``--pane-window``, so a deficient plan argv must never reach respawn: the
+    pane dies silently and the sidebar stays down with no diagnostics. Missing
+    flags are appended from the authoritative respawn context; a resolved or
+    custom sidebar binary path (any program named ``ccb-agent-sidebar``) is
+    completed exactly like the symbolic binary name. Returns None when a
+    required flag has neither a plan value nor a context value, so callers can
+    spawn the visible placeholder instead of a doomed argv. Genuinely different
+    pane commands (a first token that is not a sidebar program) pass through
+    unchanged and are launched as-is.
+    """
+    args = tuple(str(part) for part in tuple(launch_args or ()))
+    if args and not _is_sidebar_program(args[0]):
+        return args
+    completed = list(args or (SIDEBAR_BINARY_NAME,))
+    for flag, value in (
+        ('--ccbd-socket', ccbd_socket_path),
+        ('--project-root', project_root),
+        ('--pane-window', pane_window),
+    ):
+        if flag in completed:
+            continue
+        text = _clean_text(value)
+        if text is None:
+            return None
+        completed.extend((flag, text))
+    return tuple(completed)
+
+
+def _is_sidebar_program(program: str) -> bool:
+    return program == SIDEBAR_BINARY_NAME or Path(program).name == SIDEBAR_BINARY_NAME
+
+
 def sidebar_helper_fingerprint(
     *,
     env: Mapping[str, str] | None = None,
@@ -83,9 +150,12 @@ def sidebar_helper_fingerprint(
     resolution = resolve_sidebar_helper(env=env, which=which, script_root=root)
     if not resolution.available or resolution.path is None:
         return None
-    runtime_binary = _sidebar_runtime_binary(Path(resolution.path), script_root=root)
+    return _fingerprint_file(_sidebar_runtime_binary(Path(resolution.path), script_root=root))
+
+
+def _fingerprint_file(path: Path) -> str | None:
     try:
-        digest = hashlib.sha256(runtime_binary.read_bytes()).hexdigest()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
         return None
     return f'sha256:{digest}'
@@ -146,8 +216,10 @@ __all__ = [
     'SIDEBAR_ENV_PATH',
     'SIDEBAR_HELPER_ID_OPTION',
     'SidebarHelperResolution',
+    'complete_sidebar_launch_args',
     'missing_sidebar_respawn_args',
     'resolve_sidebar_helper',
     'sidebar_helper_fingerprint',
+    'sidebar_launch_plan',
     'sidebar_respawn_args',
 ]

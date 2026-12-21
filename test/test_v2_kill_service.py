@@ -1,25 +1,36 @@
 from __future__ import annotations
 
 from pathlib import Path
+import io
+import json
 import shutil
 import subprocess
 from types import SimpleNamespace
 
+from agents.config_loader import load_project_config
 from agents.models import AgentRuntime, AgentState, AgentSpec, PermissionMode, QueuePolicy, RestoreMode, RuntimeMode, WorkspaceMode
 from agents.store import AgentRuntimeStore
+from ccbd import worker_lifecycle
+from ccbd.keeper import ShutdownIntentStore
 from ccbd.lifecycle_report_store import CcbdShutdownReportStore
 from ccbd.models import LeaseHealth
+from ccbd.services.lifecycle import CcbdLifecycleStore, build_lifecycle
 from ccbd.services.start_policy import CcbdStartPolicy, CcbdStartPolicyStore
 from ccbd.socket_client import CcbdClientError
 from cli.context import CliContextBuilder
+from cli.phase2_runtime.handlers_ops import handle_kill
+from cli.render import render_kill
 from cli.services.kill_runtime.agent_cleanup import collect_candidate_tmux_sockets, prepare_local_shutdown
 from cli.services.kill_runtime.remote import await_remote_shutdown
+from cli.services.kill_runtime.worker_gate import unsettled_workers
+from cli.services.daemon_runtime.keeper import record_shutdown_intent
 import cli.services.daemon as daemon_service
 import cli.services.kill as kill_service
 from cli.services.daemon import CcbdServiceError
 from cli.models import ParsedKillCommand
 from cli.services.daemon import KillSummary, shutdown_daemon
 from cli.services.kill import kill_project
+from provider_core.pathing import session_filename_for_agent
 from cli.services.tmux_project_cleanup import ProjectTmuxCleanupSummary
 from project.resolver import bootstrap_project
 from workspace.materializer import WorkspaceMaterializer
@@ -373,13 +384,37 @@ def test_kill_project_snapshots_control_plane_pids_before_remote_stop(tmp_path: 
     assert captured_expected_pids == [(111,)]
 
 
-def test_remote_stop_records_shutdown_intent_before_stop_all(tmp_path: Path, monkeypatch) -> None:
-    project_root = tmp_path / 'repo-kill-intent-before-stop-all'
+def _intent_project(tmp_path: Path, name: str):
+    project_root = tmp_path / name
     (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
     (project_root / '.ccb' / 'ccb.config').write_text('demo:codex\n', encoding='utf-8')
     bootstrap_project(project_root)
     command = ParsedKillCommand(project=None, force=False)
-    context = CliContextBuilder().build(command, cwd=project_root, bootstrap_if_missing=False)
+    return CliContextBuilder().build(command, cwd=project_root, bootstrap_if_missing=False), command
+
+
+def _patch_local_teardown(monkeypatch, events: list[str]) -> None:
+    monkeypatch.setattr('cli.services.kill._collect_project_authority_pid_candidates', lambda _project_root: {})
+    monkeypatch.setattr(
+        'cli.services.kill._await_remote_shutdown',
+        lambda context, *, force, expected_pids: KillSummary(
+            project_id=context.project.project_id,
+            state='unmounted',
+            socket_path=str(context.paths.ccbd_socket_path),
+            forced=force,
+        ),
+    )
+    monkeypatch.setattr('cli.services.kill.set_tmux_ui_active', lambda active: None)
+    monkeypatch.setattr('cli.services.kill.ProjectNamespaceController', _namespace_controller(destroyed=True))
+    monkeypatch.setattr('cli.services.kill.cleanup_project_tmux_orphans_by_socket', lambda **kwargs: ())
+    monkeypatch.setattr(
+        'cli.services.kill.record_shutdown_intent',
+        lambda context, reason, **options: events.append(f"intent:{reason}:{options.get('stop_intent')}"),
+    )
+
+
+def test_graceful_remote_stop_records_shutdown_intent_only_after_the_daemon_accepted(tmp_path: Path, monkeypatch) -> None:
+    context, command = _intent_project(tmp_path, 'repo-kill-intent-after-stop-all')
     events: list[str] = []
 
     class _FakeClient:
@@ -400,24 +435,48 @@ def test_remote_stop_records_shutdown_intent_before_stop_all(tmp_path: Path, mon
         return SimpleNamespace(client=_FakeClient())
 
     monkeypatch.setattr('cli.services.kill.connect_mounted_daemon', _connect)
-    monkeypatch.setattr('cli.services.kill.record_shutdown_intent', lambda context, reason: events.append(f'intent:{reason}'))
-    monkeypatch.setattr('cli.services.kill._collect_project_authority_pid_candidates', lambda _project_root: {})
-    monkeypatch.setattr('cli.services.kill._await_remote_shutdown', lambda context, *, force, expected_pids: KillSummary(
-        project_id=context.project.project_id,
-        state='unmounted',
-        socket_path=str(context.paths.ccbd_socket_path),
-        forced=force,
-    ))
-    monkeypatch.setattr('cli.services.kill.set_tmux_ui_active', lambda active: None)
-    monkeypatch.setattr('cli.services.kill.ProjectNamespaceController', _namespace_controller(destroyed=True))
-    monkeypatch.setattr('cli.services.kill.cleanup_project_tmux_orphans_by_socket', lambda **kwargs: ())
+    _patch_local_teardown(monkeypatch, events)
 
-    kill_project(context, command)
+    summary = kill_project(context, command)
 
-    assert events == ['connect', 'intent:kill', 'remote_stop']
+    assert events == ['connect', 'remote_stop', 'intent:kill:stop_all']
+    assert summary.state == 'unmounted'
 
 
-def test_remote_stop_transport_loss_after_intent_falls_back_to_local_shutdown(
+def test_forced_remote_stop_records_shutdown_intent_before_stop_all(tmp_path: Path, monkeypatch) -> None:
+    project_root = tmp_path / 'repo-kill-forced-intent-before-stop-all'
+    (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
+    (project_root / '.ccb' / 'ccb.config').write_text('demo:codex\n', encoding='utf-8')
+    bootstrap_project(project_root)
+    command = ParsedKillCommand(project=None, force=True)
+    context = CliContextBuilder().build(command, cwd=project_root, bootstrap_if_missing=False)
+    events: list[str] = []
+
+    class _FakeClient:
+        def stop_all(self, *, force: bool):
+            assert force is True
+            events.append('remote_stop')
+            return {
+                'project_id': context.project.project_id,
+                'state': 'unmounted',
+                'socket_path': str(context.paths.ccbd_socket_path),
+                'forced': True,
+                'cleanup_summaries': [],
+            }
+
+    monkeypatch.setattr(
+        'cli.services.kill.connect_mounted_daemon',
+        lambda context, allow_restart_stale: events.append('connect') or SimpleNamespace(client=_FakeClient()),
+    )
+    _patch_local_teardown(monkeypatch, events)
+
+    summary = kill_project(context, command)
+
+    assert events == ['connect', 'intent:kill:None', 'remote_stop']
+    assert summary.state == 'unmounted' and summary.forced is True
+
+
+def test_remote_stop_transport_loss_before_any_intent_falls_back_to_local_shutdown(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -463,7 +522,7 @@ def test_remote_stop_transport_loss_after_intent_falls_back_to_local_shutdown(
     summary = kill_project(context, command)
 
     assert summary.state == 'unmounted'
-    assert events == ['connect', 'intent:kill', 'remote_stop', 'local_shutdown']
+    assert events == ['connect', 'remote_stop', 'local_shutdown']
 
 
 def test_kill_project_writes_shutdown_report_after_remote_stop_all(tmp_path: Path, monkeypatch) -> None:
@@ -797,6 +856,685 @@ def test_kill_project_terminates_runtime_pid_files(tmp_path: Path, monkeypatch) 
     assert runtime.runtime_ref is None
     assert runtime.desired_state == 'stopped'
     assert runtime.reconcile_state == 'stopped'
+
+
+def test_kill_project_graceful_refusal_runs_no_local_teardown(tmp_path: Path, monkeypatch) -> None:
+    project_root = tmp_path / 'repo-kill-worker-not-settled'
+    (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
+    (project_root / '.ccb' / 'ccb.config').write_text('demo:codex\n', encoding='utf-8')
+    bootstrap_project(project_root)
+    command = ParsedKillCommand(project=None, force=False)
+    context = CliContextBuilder().build(command, cwd=project_root, bootstrap_if_missing=False)
+
+    runtime_dir = context.paths.agent_provider_runtime_dir('demo', 'codex')
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    helper_path = context.paths.agent_helper_path('demo')
+    helper_path.write_text('{}\n', encoding='utf-8')
+    codex_pid = runtime_dir / 'codex.pid'
+    codex_pid.write_text('222\n', encoding='utf-8')
+    AgentRuntimeStore(context.paths).save(
+        AgentRuntime(
+            agent_name='demo',
+            state=AgentState.IDLE,
+            pid=333,
+            started_at='2026-04-01T00:00:00Z',
+            last_seen_at='2026-04-01T00:00:00Z',
+            runtime_ref='tmux:%1',
+            session_ref=str(project_root / '.ccb' / '.codex-demo-session'),
+            workspace_path=str(context.paths.workspace_path('demo')),
+            project_id=context.project.project_id,
+            backend_type='pane-backed',
+            queue_depth=0,
+            socket_path=str(context.paths.ccbd_socket_path),
+            health='healthy',
+        )
+    )
+    events: list[str] = []
+
+    class _RefusingClient:
+        def stop_all(self, *, force: bool):
+            assert force is False
+            events.append('remote_stop')
+            return {
+                'project_id': context.project.project_id,
+                'state': 'worker_not_settled',
+                'socket_path': str(context.paths.ccbd_socket_path),
+                'forced': False,
+                'unsettled_workers': [{'agent_name': 'demo', 'reason': 'background_work'}],
+                'cleanup_summaries': [],
+            }
+
+    monkeypatch.setattr(
+        'cli.services.kill.connect_mounted_daemon',
+        lambda context, allow_restart_stale: SimpleNamespace(client=_RefusingClient()),
+    )
+    monkeypatch.setattr(
+        'cli.services.kill.record_shutdown_intent',
+        lambda context, reason: events.append(f'intent:{reason}'),
+    )
+    monkeypatch.setattr('cli.services.kill._collect_project_authority_pid_candidates', lambda _project_root: {})
+    monkeypatch.setattr(
+        'cli.services.kill._await_remote_shutdown',
+        lambda context, *, force, expected_pids: events.append('await_remote_shutdown'),
+    )
+    monkeypatch.setattr('cli.services.kill.set_tmux_ui_active', lambda active: None)
+    monkeypatch.setattr(
+        'cli.services.kill.ProjectNamespaceController',
+        lambda paths, project_id: SimpleNamespace(destroy=lambda **kwargs: events.append('destroy_namespace')),
+    )
+    monkeypatch.setattr(
+        'cli.services.kill.cleanup_project_tmux_orphans_by_socket',
+        lambda **kwargs: events.append('cleanup_tmux_orphans') or (),
+    )
+    monkeypatch.setattr('cli.services.kill.is_pid_alive', lambda pid: pid in {222, 333})
+    monkeypatch.setattr('cli.services.kill._pid_matches_project', lambda pid, project_root, hint_paths: True)
+    monkeypatch.setattr(
+        'cli.services.kill.terminate_pid_tree',
+        lambda pid, timeout_s, is_pid_alive_fn: events.append(f'terminate_pid:{pid}') or True,
+    )
+
+    summary = kill_project(context, command)
+
+    assert events == ['remote_stop']
+    assert ShutdownIntentStore(context.paths).load() is None  # the daemon refused: nothing was published
+    assert summary.state == 'worker_not_settled'
+    assert summary.runtime_warnings == ('worker_not_settled:demo:background_work',)
+    runtime = AgentRuntimeStore(context.paths).load('demo')
+    assert runtime is not None and runtime.state is AgentState.IDLE
+    assert runtime.pid == 333 and runtime.runtime_ref == 'tmux:%1'
+    assert helper_path.exists() and codex_pid.exists()
+    assert CcbdShutdownReportStore(context.paths).load() is None
+
+
+def _lifecycle(context, *, desired_state: str, project_id: str | None = None, phase: str | None = None,
+               shutdown_intent: str | None = None, generation: int = 1):
+    lifecycle = build_lifecycle(
+        project_id=project_id or context.project.project_id,
+        occurred_at='2026-12-17T00:00:00Z',
+        desired_state=desired_state,
+        phase=phase or ('unmounted' if desired_state == 'stopped' else 'mounted'),
+        generation=generation,
+        shutdown_intent=shutdown_intent,
+    )
+    CcbdLifecycleStore(context.paths).save(lifecycle)
+    return lifecycle
+
+
+def test_shutdown_intent_is_written_only_for_the_stop_the_lifecycle_carries(tmp_path: Path) -> None:
+    context, _command = _intent_project(tmp_path, 'repo-kill-intent-after-start')
+    running = _lifecycle(context, desired_state='running')  # a start asked to run the project again after the stop
+
+    assert record_shutdown_intent(context, reason='kill', stop_intent='stop_all', generation=1) is False
+
+    assert ShutdownIntentStore(context.paths).load() is None
+    assert CcbdLifecycleStore(context.paths).load() == running
+
+    _lifecycle(context, desired_state='stopped', phase='stopping', shutdown_intent='stop_all')  # the daemon accepted
+    assert record_shutdown_intent(context, reason='kill', stop_intent='stop_all', generation=1) is True
+    intent = ShutdownIntentStore(context.paths).load()
+    assert (intent.project_id, intent.reason) == (context.project.project_id, 'kill')
+    assert CcbdLifecycleStore(context.paths).load().shutdown_intent == 'kill'
+
+    ShutdownIntentStore(context.paths).clear()
+    for lifecycle_kwargs in (
+        dict(desired_state='stopped', phase='failed'),  # a startup failure stopped the project: no stop was accepted
+        dict(desired_state='stopped', phase='stopping', shutdown_intent='stop_all', generation=2),  # a replacement mount
+        dict(desired_state='stopped', phase='stopping', shutdown_intent='stop_all', project_id='another-project'),
+        dict(desired_state='running', phase='stopping', shutdown_intent='stop_all'),  # a start came since
+    ):
+        _lifecycle(context, **lifecycle_kwargs)
+        assert record_shutdown_intent(context, reason='kill', stop_intent='stop_all', generation=1) is False, lifecycle_kwargs
+        assert ShutdownIntentStore(context.paths).load() is None, lifecycle_kwargs
+
+    _lifecycle(context, desired_state='running')  # a forced stop, or a daemon that cannot be asked, owes no proof
+    assert record_shutdown_intent(context, reason='kill') is True
+    assert CcbdLifecycleStore(context.paths).load().desired_state == 'stopped'
+
+
+def _lost_reply_project(tmp_path: Path, monkeypatch, name: str):
+    context, command = _intent_project(tmp_path, name)
+    events: list[str] = []
+
+    class _LostReplyClient:
+        def stop_all(self, *, force: bool):
+            assert force is False
+            events.append('remote_stop')
+            raise CcbdClientError('timed out waiting for ccbd')
+
+    monkeypatch.setattr(
+        'cli.services.kill.connect_mounted_daemon',
+        lambda context, allow_restart_stale: SimpleNamespace(
+            client=_LostReplyClient(), inspection=SimpleNamespace(lease=SimpleNamespace(generation=1)),
+        ),
+    )
+    monkeypatch.setattr('cli.services.kill._collect_project_authority_pid_candidates', lambda _project_root: {})
+    monkeypatch.setattr(
+        'cli.services.kill._unsettled_workers',
+        lambda context: events.append('local_gate') or {'demo': 'runtime_unknown'},
+    )
+    monkeypatch.setattr(
+        'cli.services.kill.shutdown_daemon',
+        lambda context, force: events.append('shutdown_daemon')
+        or KillSummary(project_id=context.project.project_id, state='unmounted',
+                       socket_path=str(context.paths.ccbd_socket_path), forced=force),
+    )
+    monkeypatch.setattr(
+        'cli.services.kill._await_remote_shutdown',
+        lambda context, *, force, expected_pids: events.append('await_remote_shutdown')
+        or KillSummary(project_id=context.project.project_id, state='unmounted',
+                       socket_path=str(context.paths.ccbd_socket_path), forced=force),
+    )
+    monkeypatch.setattr('cli.services.kill.set_tmux_ui_active', lambda active: None)
+    monkeypatch.setattr('cli.services.kill.ProjectNamespaceController', _namespace_controller(destroyed=True))
+    monkeypatch.setattr('cli.services.kill.cleanup_project_tmux_orphans_by_socket', lambda **kwargs: ())
+    return context, command, events
+
+
+def test_a_lost_graceful_reply_proven_accepted_awaits_the_daemon_instead_of_tearing_down_locally(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    context, command, events = _lost_reply_project(tmp_path, monkeypatch, 'repo-kill-lost-reply-accepted')
+    _lifecycle(context, desired_state='stopped', phase='stopping', shutdown_intent='stop_all')  # published when it accepted
+
+    summary = kill_project(context, command)
+
+    assert summary.state == 'unmounted' and not summary.refused
+    assert events == ['remote_stop', 'await_remote_shutdown']  # no local gate, no local shutdown
+    assert ShutdownIntentStore(context.paths).load().reason == 'kill'
+
+
+def test_a_lost_graceful_reply_without_proof_of_acceptance_is_still_gated_locally(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    context, command, events = _lost_reply_project(tmp_path, monkeypatch, 'repo-kill-lost-reply-unproven')
+    _lifecycle(context, desired_state='running')  # a new start, or a daemon still deciding: nothing proves a stop
+
+    summary = kill_project(context, command)
+
+    assert summary.refused and summary.runtime_warnings == ('worker_not_settled:demo:runtime_unknown',)
+    assert events == ['remote_stop', 'local_gate']
+    assert ShutdownIntentStore(context.paths).load() is None
+
+
+def test_a_startup_failure_that_stopped_the_project_is_not_taken_for_a_lost_reply_s_acceptance(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    context, command, events = _lost_reply_project(tmp_path, monkeypatch, 'repo-kill-lost-reply-startup-failure')
+    _lifecycle(context, desired_state='stopped', phase='failed')  # a keeper recovery failed after the connect
+    destroyed: list[dict] = []
+    monkeypatch.setattr(
+        'cli.services.kill.ProjectNamespaceController',
+        lambda paths, project_id: SimpleNamespace(destroy=lambda **kwargs: destroyed.append(kwargs)),
+    )
+
+    summary = kill_project(context, command)
+
+    # No stop was accepted, so the busy worker is still the local gate's to protect.
+    assert summary.refused and summary.runtime_warnings == ('worker_not_settled:demo:runtime_unknown',)
+    assert events == ['remote_stop', 'local_gate'] and destroyed == []
+    assert ShutdownIntentStore(context.paths).load() is None
+
+
+def test_another_mount_s_stop_is_not_taken_for_a_lost_reply_s_acceptance(tmp_path: Path, monkeypatch) -> None:
+    context, command, events = _lost_reply_project(tmp_path, monkeypatch, 'repo-kill-lost-reply-replaced')
+    _lifecycle(context, desired_state='stopped', phase='stopping', shutdown_intent='stop_all', generation=2)  # mount 1 was connected
+
+    summary = kill_project(context, command)
+
+    assert summary.refused and events == ['remote_stop', 'local_gate']
+    assert ShutdownIntentStore(context.paths).load() is None
+
+
+def test_kill_project_completes_once_the_worker_that_refused_the_graceful_stop_settles(tmp_path: Path, monkeypatch) -> None:
+    context, command = _intent_project(tmp_path, 'repo-kill-retry-after-refusal')
+    answers = iter([
+        dict(
+            project_id=context.project.project_id,
+            state='worker_not_settled',
+            socket_path=str(context.paths.ccbd_socket_path),
+            forced=False,
+            unsettled_workers=[{'agent_name': 'demo', 'reason': 'task_in_flight'}],
+            cleanup_summaries=[],
+        ),
+        dict(
+            project_id=context.project.project_id,
+            state='unmounted',
+            socket_path=str(context.paths.ccbd_socket_path),
+            forced=False,
+            cleanup_summaries=[],
+        ),
+    ])
+
+    class _Daemon:
+        def stop_all(self, *, force: bool):
+            assert force is False
+            return next(answers)
+
+    monkeypatch.setattr(
+        'cli.services.kill.connect_mounted_daemon',
+        lambda context, allow_restart_stale: SimpleNamespace(client=_Daemon()),
+    )
+    monkeypatch.setattr('cli.services.kill._collect_project_authority_pid_candidates', lambda _project_root: {})
+    monkeypatch.setattr(
+        'cli.services.kill.inspect_daemon',
+        lambda context: (
+            None,
+            None,
+            SimpleNamespace(
+                socket_connectable=False,
+                health=LeaseHealth.UNMOUNTED,
+                lease=SimpleNamespace(mount_state=SimpleNamespace(value='unmounted')),
+            ),
+        ),
+    )
+    monkeypatch.setattr('cli.services.kill.set_tmux_ui_active', lambda active: None)
+    monkeypatch.setattr('cli.services.kill.ProjectNamespaceController', _namespace_controller(destroyed=True))
+    monkeypatch.setattr('cli.services.kill.cleanup_project_tmux_orphans_by_socket', lambda **kwargs: ())
+
+    refused = kill_project(context, command)
+
+    assert refused.refused and refused.runtime_warnings == ('worker_not_settled:demo:task_in_flight',)
+    assert ShutdownIntentStore(context.paths).load() is None  # the keeper never heard of a stop
+    assert CcbdShutdownReportStore(context.paths).load() is None
+
+    _lifecycle(context, desired_state='stopped', shutdown_intent='stop_all')  # what the daemon wrote when it accepted
+    stopped = kill_project(context, command)  # the late job was answered and acknowledged since
+
+    assert stopped.state == 'unmounted' and not stopped.refused
+    assert ShutdownIntentStore(context.paths).load().reason == 'kill'
+    assert CcbdShutdownReportStore(context.paths).load().trigger == 'kill'
+
+
+def test_kill_project_without_daemon_refuses_an_unsettled_worker_before_any_teardown(tmp_path: Path, monkeypatch) -> None:
+    project_root = tmp_path / 'repo-kill-daemonless-worker'
+    (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
+    (project_root / '.ccb' / 'ccb.config').write_text('demo:codex\n', encoding='utf-8')
+    bootstrap_project(project_root)
+    command = ParsedKillCommand(project=None, force=False)
+    context = CliContextBuilder().build(command, cwd=project_root, bootstrap_if_missing=False)
+    events: list[str] = []
+
+    monkeypatch.setattr(
+        'cli.services.kill.connect_mounted_daemon',
+        lambda context, allow_restart_stale: (_ for _ in ()).throw(CcbdServiceError('down')),
+    )
+    monkeypatch.setattr('cli.services.kill._collect_project_authority_pid_candidates', lambda _project_root: {})
+    monkeypatch.setattr('cli.services.kill._unsettled_workers', lambda context: {'demo': 'lease_conflict'})
+    monkeypatch.setattr(
+        'cli.services.kill.shutdown_daemon',
+        lambda context, force: events.append('shutdown_daemon')
+        or KillSummary(
+            project_id=context.project.project_id,
+            state='unmounted',
+            socket_path=str(context.paths.ccbd_socket_path),
+            forced=force,
+        ),
+    )
+    monkeypatch.setattr(
+        'cli.services.kill.ProjectNamespaceController',
+        lambda paths, project_id: SimpleNamespace(destroy=lambda **kwargs: events.append('destroy_namespace')),
+    )
+    monkeypatch.setattr(
+        'cli.services.kill.cleanup_project_tmux_orphans_by_socket',
+        lambda **kwargs: events.append('cleanup_tmux_orphans') or (),
+    )
+    monkeypatch.setattr('cli.services.kill.set_tmux_ui_active', lambda active: None)
+
+    summary = kill_project(context, command)
+
+    assert events == []
+    assert summary.state == 'worker_not_settled' and summary.forced is False
+    assert summary.runtime_warnings == ('worker_not_settled:demo:lease_conflict',)
+
+
+def test_kill_project_force_tears_down_without_asking_the_worker_gate(tmp_path: Path, monkeypatch) -> None:
+    project_root = tmp_path / 'repo-kill-force-worker'
+    (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
+    (project_root / '.ccb' / 'ccb.config').write_text('demo:codex\n', encoding='utf-8')
+    bootstrap_project(project_root)
+    command = ParsedKillCommand(project=None, force=True)
+    context = CliContextBuilder().build(command, cwd=project_root, bootstrap_if_missing=False)
+    events: list[str] = []
+
+    monkeypatch.setattr(
+        'cli.services.kill.connect_mounted_daemon',
+        lambda context, allow_restart_stale: (_ for _ in ()).throw(CcbdServiceError('down')),
+    )
+    monkeypatch.setattr('cli.services.kill._collect_project_authority_pid_candidates', lambda _project_root: {})
+    monkeypatch.setattr(
+        'cli.services.kill._unsettled_workers',
+        lambda context: events.append('worker_gate') or {'demo': 'lease_conflict'},
+    )
+    monkeypatch.setattr(
+        'cli.services.kill.shutdown_daemon',
+        lambda context, force: events.append(f'shutdown_daemon:{force}')
+        or KillSummary(
+            project_id=context.project.project_id,
+            state='unmounted',
+            socket_path=str(context.paths.ccbd_socket_path),
+            forced=force,
+        ),
+    )
+    monkeypatch.setattr(
+        'cli.services.kill.ProjectNamespaceController',
+        lambda paths, project_id: SimpleNamespace(destroy=lambda **kwargs: events.append('destroy_namespace')),
+    )
+    monkeypatch.setattr('cli.services.kill.cleanup_project_tmux_orphans_by_socket', lambda **kwargs: ())
+    monkeypatch.setattr('cli.services.kill.set_tmux_ui_active', lambda active: None)
+
+    summary = kill_project(context, command)
+
+    assert events == ['destroy_namespace', 'shutdown_daemon:True']
+    assert summary.state == 'unmounted' and summary.forced is True
+
+
+def test_remote_stop_malformed_answer_is_not_taken_for_a_completed_stop(tmp_path: Path, monkeypatch) -> None:
+    project_root = tmp_path / 'repo-kill-malformed-answer'
+    (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
+    (project_root / '.ccb' / 'ccb.config').write_text('demo:codex\n', encoding='utf-8')
+    bootstrap_project(project_root)
+    command = ParsedKillCommand(project=None, force=False)
+    context = CliContextBuilder().build(command, cwd=project_root, bootstrap_if_missing=False)
+    events: list[str] = []
+
+    class _MalformedClient:
+        def stop_all(self, *, force: bool):
+            events.append('remote_stop')
+            return {}
+
+    monkeypatch.setattr(
+        'cli.services.kill.connect_mounted_daemon',
+        lambda context, allow_restart_stale: SimpleNamespace(client=_MalformedClient()),
+    )
+    monkeypatch.setattr(
+        'cli.services.kill.record_shutdown_intent',
+        lambda context, reason: events.append(f'intent:{reason}'),
+    )
+    monkeypatch.setattr('cli.services.kill._collect_project_authority_pid_candidates', lambda _project_root: {})
+    monkeypatch.setattr(
+        'cli.services.kill._unsettled_workers',
+        lambda context: events.append('worker_gate') or {},
+    )
+    monkeypatch.setattr(
+        'cli.services.kill._await_remote_shutdown',
+        lambda context, *, force, expected_pids: events.append('await_remote_shutdown'),
+    )
+    monkeypatch.setattr(
+        'cli.services.kill.shutdown_daemon',
+        lambda context, force: events.append('shutdown_daemon')
+        or KillSummary(
+            project_id=context.project.project_id,
+            state='unmounted',
+            socket_path=str(context.paths.ccbd_socket_path),
+            forced=force,
+        ),
+    )
+    monkeypatch.setattr('cli.services.kill.ProjectNamespaceController', _namespace_controller(destroyed=True))
+    monkeypatch.setattr('cli.services.kill.cleanup_project_tmux_orphans_by_socket', lambda **kwargs: ())
+    monkeypatch.setattr('cli.services.kill.set_tmux_ui_active', lambda active: None)
+
+    summary = kill_project(context, command)
+
+    assert events == ['remote_stop', 'worker_gate', 'shutdown_daemon']
+    assert summary.state == 'unmounted'
+
+
+def test_unsettled_workers_refuses_a_worker_pane_this_process_cannot_settle(tmp_path: Path, monkeypatch) -> None:
+    project_root = tmp_path / 'repo-kill-worker-gate'
+    (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
+    (project_root / '.ccb' / 'ccb.config').write_text('demo:codex\n', encoding='utf-8')
+    bootstrap_project(project_root)
+    command = ParsedKillCommand(project=None, force=False)
+    context = CliContextBuilder().build(command, cwd=project_root, bootstrap_if_missing=False)
+    # The gate reads exactly this: a parsed config naming the worker's agent, and its launch sidecar.
+    assert tuple(load_project_config(context.project.project_root).config.agents) == ('demo',)
+    sidecar = context.paths.ccb_dir / session_filename_for_agent('codex', 'demo')
+    sidecar.write_text(
+        json.dumps({'agent_name': 'demo', 'provider': 'codex', 'ccb_project_id': context.project.project_id, 'ccb_worker_signature': 'sig', 'pane_id': '%1', 'tmux_socket_path': '/tmp/ccb-worker.sock', 'ccb_session_id': 'launch-1'}),
+        encoding='utf-8',
+    )
+    queried: list[list[str]] = []
+
+    def _tmux(command, **kwargs):
+        queried.append(list(command))
+        return SimpleNamespace(returncode=0, stderr='', stdout='%1|0|demo|launch-1\n')
+
+    # The policy hands this agent's pane to a worker; only tmux's pane query is answered here.
+    monkeypatch.setattr(
+        worker_lifecycle.managed,
+        '_policy',
+        lambda: SimpleNamespace(supported=lambda provider: True, mode=lambda spec: 'auto'),
+    )
+    monkeypatch.setattr(worker_lifecycle.subprocess, 'run', _tmux)
+
+    assert unsettled_workers(context) == {'demo': 'runtime_unknown'}
+    argv = queried[-1]
+    assert argv[argv.index('-S') + 1] == '/tmp/ccb-worker.sock'
+    assert argv[3:5] == ['list-panes', '-a']
+
+    # Without the launch record nothing names a worker's pane, so there is nothing to refuse.
+    sidecar.unlink()
+    assert unsettled_workers(context) == {}
+
+
+def test_unsettled_workers_refuses_a_removed_worker_while_its_pane_survives(tmp_path: Path, monkeypatch) -> None:
+    project_root = tmp_path / 'repo-kill-removed-worker'
+    (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
+    (project_root / '.ccb' / 'ccb.config').write_text('demo:codex\n', encoding='utf-8')
+    bootstrap_project(project_root)
+    command = ParsedKillCommand(project=None, force=False)
+    context = CliContextBuilder().build(command, cwd=project_root, bootstrap_if_missing=False)
+    # ``gone`` left the config, but its worker launch record still names a live pane.
+    (context.paths.ccb_dir / session_filename_for_agent('codex', 'gone')).write_text(
+        json.dumps(
+            {
+                'agent_name': 'gone',
+                'provider': 'codex',
+                'ccb_project_id': context.project.project_id,
+                'ccb_worker_signature': 'sig',
+                'pane_id': '%2',
+                'tmux_socket_path': '/tmp/ccb-worker.sock',
+                'ccb_session_id': 'launch-2',
+            }
+        ),
+        encoding='utf-8',
+    )
+    answer = SimpleNamespace(returncode=0, stderr='', stdout='%2|0|gone|launch-2\n')
+    monkeypatch.setattr(worker_lifecycle.subprocess, 'run', lambda command, **kwargs: answer)
+
+    assert unsettled_workers(context) == {'gone': 'runtime_unknown'}
+
+    answer.stdout = '%2|1|gone|launch-2\n'  # tmux lists the pane dead
+    assert unsettled_workers(context) == {}
+
+
+def test_unsettled_workers_fails_closed_on_an_unreadable_config_with_worker_evidence(tmp_path: Path) -> None:
+    project_root = tmp_path / 'repo-kill-unreadable-config'
+    (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
+    (project_root / '.ccb' / 'ccb.config').write_text('demo:codex\n', encoding='utf-8')
+    bootstrap_project(project_root)
+    command = ParsedKillCommand(project=None, force=False)
+    context = CliContextBuilder().build(command, cwd=project_root, bootstrap_if_missing=False)
+    (project_root / '.ccb' / 'ccb.config').write_text('[agents\n', encoding='utf-8')
+    sidecar = context.paths.ccb_dir / session_filename_for_agent('codex', 'demo')
+    sidecar.write_text(
+        json.dumps(
+            {
+                'agent_name': 'demo',
+                'provider': 'codex',
+                'ccb_project_id': context.project.project_id,
+                'ccb_worker_signature': 'sig',
+                'pane_id': '%1',
+                'ccb_session_id': 'launch-1',
+            }
+        ),
+        encoding='utf-8',
+    )
+
+    assert unsettled_workers(context) == {'demo': 'config_invalid'}
+
+    sidecar.unlink()
+    assert unsettled_workers(context) == {}
+
+
+def test_unsettled_workers_refuses_a_persisted_worker_binding_whose_sidecar_is_gone(tmp_path: Path, monkeypatch) -> None:
+    project_root = tmp_path / 'repo-kill-sidecar-less-worker'
+    (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
+    (project_root / '.ccb' / 'ccb.config').write_text('demo:codex\n', encoding='utf-8')
+    bootstrap_project(project_root)
+    command = ParsedKillCommand(project=None, force=False)
+    context = CliContextBuilder().build(command, cwd=project_root, bootstrap_if_missing=False)
+    # ``gone`` left the config and lost its sidecar; the daemon record of its binding still names the pane.
+    hibernation = context.paths.agent_dir('gone') / 'hibernation.json'
+    hibernation.parent.mkdir(parents=True, exist_ok=True)
+    hibernation.write_text(
+        json.dumps({'binding': {'pane': '%3', 'socket': '/tmp/ccb-worker.sock'}}),
+        encoding='utf-8',
+    )
+    queried: list[list[str]] = []
+    answer = SimpleNamespace(returncode=0, stderr='', stdout='%3|0|gone|launch-3\n')
+
+    def _tmux(command, **kwargs):
+        queried.append(list(command))
+        return answer
+
+    monkeypatch.setattr(worker_lifecycle.subprocess, 'run', _tmux)
+
+    assert unsettled_workers(context) == {'gone': 'runtime_unknown'}  # tmux lists the pane live
+    assert queried[-1][queried[-1].index('-S') + 1] == '/tmp/ccb-worker.sock'
+    assert queried[-1][3:5] == ['list-panes', '-a']
+
+    answer.stdout = 'not a pane listing\n'  # tmux answered something unexpected
+    assert unsettled_workers(context) == {'gone': 'runtime_unknown'}
+    answer.stdout = '%3|1|gone|launch-3\n'  # tmux lists the pane dead
+    assert unsettled_workers(context) == {}
+
+
+def _gate_project(tmp_path: Path, name: str, config: str):
+    project_root = tmp_path / name
+    (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
+    (project_root / '.ccb' / 'ccb.config').write_text(config, encoding='utf-8')
+    bootstrap_project(project_root)
+    command = ParsedKillCommand(project=None, force=False)
+    return CliContextBuilder().build(command, cwd=project_root, bootstrap_if_missing=False)
+
+
+def _gate_tmux(monkeypatch, pane: str, agent: str = 'gone') -> tuple[list[list[str]], SimpleNamespace]:
+    queried: list[list[str]] = []
+    answer = SimpleNamespace(returncode=0, stderr='', stdout=f'{pane}|0|{agent}|launch\n')
+    monkeypatch.setattr(worker_lifecycle.subprocess, 'run', lambda command, **kwargs: queried.append(list(command)) or answer)
+    return queried, answer
+
+
+def test_unsettled_workers_refuses_a_removed_legacy_auto_omp_worker(tmp_path: Path, monkeypatch) -> None:
+    context = _gate_project(tmp_path, 'repo-kill-legacy-omp-worker', 'demo:codex\n')
+    # A legacy auto OMP worker is declared by its signature alone; its mode is not ``ondemand``.
+    (context.paths.ccb_dir / session_filename_for_agent('omp', 'gone')).write_text(
+        json.dumps(
+            {
+                'agent_name': 'gone',
+                'provider': 'omp',
+                'ccb_project_id': context.project.project_id,
+                'omp_worker_signature': 'sig',
+                'omp_worker_mode': 'auto',
+                'pane_id': '%4',
+                'tmux_socket_path': '/tmp/ccb-worker.sock',
+                'ccb_session_id': 'launch',
+            }
+        ),
+        encoding='utf-8',
+    )
+    queried, answer = _gate_tmux(monkeypatch, '%4')
+
+    assert unsettled_workers(context) == {'gone': 'runtime_unknown'}
+    assert queried[-1][queried[-1].index('-S') + 1] == '/tmp/ccb-worker.sock'
+
+    answer.stdout = '%4|1|gone|launch\n'  # tmux lists the pane dead
+    assert unsettled_workers(context) == {}
+
+
+def test_unsettled_workers_refuses_a_guard_only_worker_no_record_names_a_provider_for(tmp_path: Path) -> None:
+    context = _gate_project(tmp_path, 'repo-kill-guard-only-worker', 'demo:codex\n')
+    # No sidecar and no runtime record: a guard kept under a provider nothing names is the only evidence.
+    guard = context.paths.agent_provider_state_dir('gone', 'claude') / 'residency-guard.json'
+    guard.parent.mkdir(parents=True, exist_ok=True)
+    guard.write_text('{}', encoding='utf-8')
+
+    assert unsettled_workers(context) == {'gone': 'runtime_unknown'}
+
+
+def test_unsettled_workers_gates_the_pane_of_the_sidecars_provider_not_the_configs(tmp_path: Path, monkeypatch) -> None:
+    context = _gate_project(tmp_path, 'repo-kill-sidecar-provider-wins', 'demo:claude\n')
+    # The config moved ``demo`` to claude; the worker launch record still names its codex pane.
+    (context.paths.ccb_dir / session_filename_for_agent('codex', 'demo')).write_text(
+        json.dumps(
+            {
+                'agent_name': 'demo',
+                'provider': 'codex',
+                'ccb_project_id': context.project.project_id,
+                'ccb_worker_signature': 'sig',
+                'pane_id': '%5',
+                'tmux_socket_path': '/tmp/ccb-worker.sock',
+                'ccb_session_id': 'launch',
+            }
+        ),
+        encoding='utf-8',
+    )
+    queried, _answer = _gate_tmux(monkeypatch, '%5', 'demo')
+
+    assert unsettled_workers(context) == {'demo': 'runtime_unknown'}
+    argv = queried[-1]
+    assert argv[argv.index('-S') + 1] == '/tmp/ccb-worker.sock'
+    assert argv[3:5] == ['list-panes', '-a']
+
+
+def test_unsettled_workers_keeps_the_refusal_on_conflicting_pane_evidence(tmp_path: Path, monkeypatch) -> None:
+    context = _gate_project(tmp_path, 'repo-kill-conflicting-pane-evidence', 'demo:codex\n')
+    (context.paths.ccb_dir / session_filename_for_agent('codex', 'gone')).write_text(
+        json.dumps(
+            {
+                'agent_name': 'gone',
+                'provider': 'codex',
+                'ccb_project_id': context.project.project_id,
+                'ccb_worker_signature': 'sig',
+                'pane_id': '%6',
+                'tmux_socket_path': '/tmp/ccb-worker.sock',
+                'ccb_session_id': 'launch',
+            }
+        ),
+        encoding='utf-8',
+    )
+    hibernation = context.paths.agent_dir('gone') / 'hibernation.json'
+    hibernation.parent.mkdir(parents=True, exist_ok=True)
+    hibernation.write_text(
+        json.dumps({'binding': {'pane': '%7', 'socket': '/tmp/ccb-worker.sock'}}),
+        encoding='utf-8',
+    )
+    _queried, answer = _gate_tmux(monkeypatch, '%6')
+    answer.stdout = '%6|1|gone|launch\n'  # the sidecar's pane is listed dead
+    monkeypatch.setattr(worker_lifecycle, '_pane_gone', lambda socket, pane: True, raising=False)
+
+    # Both panes read as gone, yet the records disagree about which pane was the worker.
+    assert unsettled_workers(context) == {'gone': 'runtime_unknown'}
+
+
+def test_handle_kill_exits_nonzero_only_when_the_stop_was_refused() -> None:
+    def _run(state: str) -> tuple[int, str]:
+        summary = KillSummary(project_id='proj-1', state=state, socket_path='/tmp/ccb.sock', forced=False)
+        out = io.StringIO()
+        services = SimpleNamespace(
+            kill_project=lambda context, command: summary,
+            write_lines=lambda out, lines: out.write('\n'.join(lines) + '\n'),
+            render_kill=render_kill,
+        )
+        code = handle_kill(SimpleNamespace(), SimpleNamespace(), out, services)
+        return code, out.getvalue()
+
+    code, text = _run('unmounted')
+    assert code == 0 and 'kill_status: ok' in text
+    code, text = _run('worker_not_settled')
+    assert code == 1
+    assert 'kill_status: refused' in text and 'state: worker_not_settled' in text
 
 
 def test_kill_project_force_terminates_authority_pids_via_project_cmdline_without_procfs(tmp_path: Path, monkeypatch) -> None:

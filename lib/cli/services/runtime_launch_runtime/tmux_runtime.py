@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 from time import monotonic_ns
-
 from terminal_runtime.tmux_identity import apply_ccb_pane_identity
 from project_command_trust import require_runtime_provider_command_approval
+from provider_backends.residency import launcher as residency_launcher
 
 from .tmux_backend import _is_herdr_launch, create_tmux_backend, prepared_state, run_cwd
 from .pane_runtime import launch_runtime_pane, pane_runtime_id
@@ -89,6 +89,9 @@ def launch_runtime(
             runtime_dir = context.paths.agent_dir(spec.name) / 'provider-runtime' / spec.provider
             runtime_dir.mkdir(parents=True, exist_ok=True)
             launch_session_id = launch_session_id_fn(spec.name)
+            # Every provider launch passes here, so the opt-in residency worker
+            # wraps the launcher once, before any provider command is built.
+            launcher = residency_launcher.wrap_runtime_launcher(launcher, context=context, spec=spec)
             prepared = prepared_state(launcher, runtime_dir)
             runtime_cwd = run_cwd(
                 launcher,

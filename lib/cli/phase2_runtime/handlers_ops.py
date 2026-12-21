@@ -16,10 +16,14 @@ def handle_agent(context, command, out, services) -> int:
 def handle_kill(context, command, out, services) -> int:
     summary = services.kill_project(context, command)
     services.write_lines(out, services.render_kill(summary))
-    return 0
+    return 1 if summary.refused else 0
 
 
 def handle_cleanup(context, command, out, services) -> int:
+    if getattr(command, 'dry_run', False):
+        raise ValueError('cleanup preview requires read-only dispatch')
+    if getattr(command, 'selected_categories', ()) or getattr(command, 'confirm_digest', None) is not None:
+        raise ValueError('selective cleanup requires early dispatch')
     summary = services.cleanup_project_storage(context, command)
     services.write_lines(out, services.render_cleanup(summary))
     return 0
@@ -186,12 +190,45 @@ def handle_ps(context, command, out, services) -> int:
 
 
 def handle_doctor(context, command, out, services) -> int:
+    if getattr(command, 'projects', ()) or getattr(command, 'include_global', False):
+        raise ValueError('scoped reports require read-only dispatch')
     if command.bundle:
         summary = services.export_diagnostic_bundle(context, command)
         services.write_lines(out, services.render_doctor_bundle(summary))
         return 0
+    if getattr(command, 'resources', False):
+        json_output = getattr(command, 'json_output', False)
+        cwd = getattr(context, 'cwd', None)
+        if cwd is None:
+            project_ctx = getattr(context, 'project', None)
+            cwd = getattr(project_ctx, 'project_root', None)
+        payload = services.doctor_resources(
+            cwd=cwd,
+            project=getattr(command, 'project', None),
+        )
+        if json_output:
+            out.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+            out.write('\n')
+            return 0
+        services.write_lines(out, services.render_doctor_resources(payload))
+        return 0
     if getattr(command, 'storage', False):
         json_output = getattr(command, 'json_output', False)
+        if getattr(command, 'allocated', False):
+            cwd = getattr(context, 'cwd', None)
+            if cwd is None:
+                project_ctx = getattr(context, 'project', None)
+                cwd = getattr(project_ctx, 'project_root', None)
+            payload = services.doctor_storage_allocated(
+                cwd=cwd,
+                project=getattr(command, 'project', None),
+            )
+            if json_output:
+                out.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+                out.write('\n')
+                return 0
+            services.write_lines(out, services.render_doctor_storage_allocated(payload))
+            return 0
         payload = services.doctor_storage_summary(context, compact=not json_output)
         if json_output:
             out.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))

@@ -397,7 +397,9 @@ def test_project_restart_panes_handler_defers_herdr_without_scheduled_success(mo
 def test_ccbd_start_flow_writes_runtime_authority_via_rpc(tmp_path: Path, monkeypatch) -> None:
     project_root = tmp_path / 'repo-ccbd-start'
     (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
-    (project_root / '.ccb' / 'ccb.config').write_text('cmd; demo:codex\n', encoding='utf-8')
+    # `always`: the runtime below is hand-built with no worker record, and the graceful shutdown
+    # gate refuses a stop while an implicit `auto` worker cannot be proven settled.
+    (project_root / '.ccb' / 'ccb.config').write_text('cmd; demo:codex\n\n[residency]\ndefault_mode = "always"\n', encoding='utf-8')
     bootstrap_project(project_root)
     app = CcbdApp(project_root)
     monkeypatch.setattr(
@@ -2653,3 +2655,158 @@ def test_ccbd_mounted_lifecycle_write_failure_unmounts_new_lease(
     assert app.socket_server._worker_thread is None
     assert app.socket_server._runtime_bootstrap_active is False
     assert not app.paths.ccbd_socket_path.exists()
+
+
+@pytest.mark.parametrize(
+    ('case', 'provider', 'pane_pid_text', 'pane_command', 'processes', 'socket_override', 'expected_pid'),
+    [
+        ('omp_success', 'omp', '42010', 'bun', {42010: (100, 10, 'bun')}, None, 42010),
+        ('pi_success', 'pi', '42020', 'node', {42020: (100, 10, 'node')}, None, 42020),
+        (
+            'omp_wrapped_child_success',
+            'omp',
+            '42025',
+            'bun',
+            {42025: (100, 10, 'sh'), 42026: (42025, 12, 'bun')},
+            None,
+            42026,
+        ),
+        # Tmux foreground claims bun, but actual pane_pid is shell without matching child -> reject!
+        ('foreground_bun_kernel_shell_mismatch', 'omp', '42030', 'bun', {42030: (100, 10, 'bash')}, None, None),
+        ('shell_mismatch', 'omp', '42031', 'bash', {42031: (100, 10, 'bash')}, None, None),
+        ('wrong_provider_mismatch', 'pi', '42032', 'claude', {42032: (100, 10, 'claude')}, None, None),
+        ('stale_socket_mismatch', 'omp', '42033', 'bun', {42033: (100, 10, 'bun')}, '/tmp/stale-foreign.sock', None),
+        ('missing_pane_pid', 'pi', '', 'node', {}, None, None),
+        ('other_provider_claude_unchanged', 'claude', '42034', 'claude', {42034: (100, 10, 'claude')}, None, None),
+    ],
+)
+def test_ccbd_start_flow_tmux_launch_pane_pid_evidence(
+    tmp_path: Path,
+    monkeypatch,
+    case: str,
+    provider: str,
+    pane_pid_text: str,
+    pane_command: str,
+    processes: dict[int, tuple[int, int, str]],
+    socket_override: str | None,
+    expected_pid: int | None,
+) -> None:
+    from resource_usage.process_source import ProcessInfo
+    from time import time as wall_time
+
+    class FakeProcessSource:
+        platform = 'linux'
+        started_at = wall_time()
+
+        def info(self, pid: int) -> ProcessInfo:
+            if pid not in processes:
+                raise ProcessLookupError(pid)
+            ppid, start, name = processes[pid]
+            return ProcessInfo(pid=pid, ppid=ppid, start=start, started_at=self.started_at, name=name)
+
+        def children(self, pid: int) -> list[int]:
+            return [child for child, (ppid, _, _) in processes.items() if ppid == pid]
+
+    project_root = tmp_path / f'repo-pane-pid-{case}'
+    (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
+    (project_root / '.ccb' / 'ccb.config').write_text(f'demo:{provider}\n', encoding='utf-8')
+    bootstrap_project(project_root)
+    app = CcbdApp(project_root)
+    namespace_socket = str(app.paths.ccbd_tmux_socket_path)
+    namespace_session = app.paths.ccbd_tmux_session_name
+    launch_session_id = f'ccb-demo-{case}'
+
+    monkeypatch.setattr(
+        app.project_namespace,
+        'ensure',
+        lambda: SimpleNamespace(
+            tmux_socket_path=namespace_socket,
+            tmux_session_name=namespace_session,
+            namespace_epoch=4,
+            workspace_window_name='main',
+            workspace_window_id='@0',
+            workspace_epoch=1,
+        ),
+    )
+    monkeypatch.setattr('ccbd.start_runtime.agent_runtime._default_process_source', lambda: FakeProcessSource())
+
+    class FakeTmuxBackend:
+        def __init__(self, *, socket_path: str | None = None):
+            self._socket_path = socket_override if socket_override is not None else socket_path
+
+        def _tmux_run(self, args, *, capture=False, check=False, input_bytes=None, timeout=None):
+            del capture, check, input_bytes, timeout
+            if args[:2] == ['list-panes', '-t']:
+                return SimpleNamespace(returncode=0, stdout='%0\n')
+            if args[:4] == ['display-message', '-p', '-t', '%91']:
+                if provider not in {'omp', 'pi'}:
+                    pytest.fail('non-OMP/Pi provider must not query tmux launch PID evidence')
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=(
+                        f'%91\t{namespace_session}\t@0\tmain\t0\tagent\tdemo\tmain\t\t\t'
+                        f'{app.project_id}\tccbd\t4\tdemo\tdemo\tl\tb\ta\t{launch_session_id}\t'
+                        f'120\t80\t{pane_pid_text}\t{pane_command}\n'
+                    ),
+                )
+            raise AssertionError(f'unexpected tmux args: {args}')
+
+        def set_pane_title(self, pane_id: str, title: str) -> None:
+            del pane_id, title
+
+        def set_pane_user_option(self, pane_id: str, name: str, value: str) -> None:
+            del pane_id, name, value
+
+    monkeypatch.setattr('ccbd.start_flow.TmuxBackend', FakeTmuxBackend)
+    monkeypatch.setattr('ccbd.start_flow.set_tmux_ui_active', lambda active: None)
+    monkeypatch.setattr(
+        'ccbd.start_flow.prepare_tmux_start_layout',
+        lambda context, config, targets, **kwargs: SimpleNamespace(cmd_pane_id=None, agent_panes={'demo': '%91'}),
+    )
+    monkeypatch.setattr('ccbd.start_flow.cleanup_project_tmux_orphans_by_socket', lambda **kwargs: ())
+    monkeypatch.setattr(
+        'ccbd.start_flow.TmuxCleanupHistoryStore',
+        lambda paths: SimpleNamespace(append=lambda event: None),
+    )
+    monkeypatch.setattr('ccbd.start_flow.resolve_agent_binding', lambda **kwargs: None)
+    monkeypatch.setattr(
+        'ccbd.start_flow.ensure_agent_runtime',
+        lambda *args, **kwargs: RuntimeLaunchResult(
+            launched=True,
+            binding=AgentBinding(
+                runtime_ref='tmux:%91',
+                session_ref=f'session-{case}',
+                provider=provider,
+                runtime_root=str(app.paths.agent_provider_runtime_dir('demo', provider)),
+                runtime_pid=None,
+                session_file=str(project_root / '.ccb' / f'.{provider}-demo-session'),
+                session_id=f'session-{case}',
+                ccb_session_id=launch_session_id,
+                tmux_socket_name=None,
+                tmux_socket_path=namespace_socket,
+                terminal='tmux',
+                pane_id='%91',
+                active_pane_id='%91',
+                pane_title_marker='CCB-demo',
+                pane_state='alive',
+            ),
+        ),
+    )
+
+    summary = app.runtime_supervisor.start(
+        agent_names=('demo',),
+        restore=False,
+        auto_permission=False,
+        cleanup_tmux_orphans=False,
+        interactive_tmux_layout=True,
+    )
+
+    runtime = app.registry.get('demo')
+    persisted = json.loads(app.paths.agent_runtime_path('demo').read_text(encoding='utf-8'))
+    assert summary.started == ('demo',)
+    assert summary.agent_results[0].runtime_pid == expected_pid
+    assert runtime is not None
+    assert runtime.runtime_pid == expected_pid
+    assert runtime.pid == expected_pid
+    assert persisted['runtime_pid'] == expected_pid
+    assert persisted['pid'] == expected_pid

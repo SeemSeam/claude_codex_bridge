@@ -14,6 +14,10 @@ class StopAllSummary:
     forced: bool
     stopped_agents: tuple[str, ...] = ()
     cleanup_summaries: tuple[ProjectTmuxCleanupSummary, ...] = ()
+    # Workers (the residency supervisor or the dedicated OMP pane) are settled
+    # cooperatively before a graceful stop destroys their pane, or left untouched.
+    settled_workers: tuple[dict[str, object], ...] = ()
+    unsettled_workers: tuple[dict[str, str], ...] = ()
 
     def to_record(self) -> dict[str, object]:
         return {
@@ -22,6 +26,8 @@ class StopAllSummary:
             'socket_path': self.socket_path,
             'forced': self.forced,
             'stopped_agents': list(self.stopped_agents),
+            'settled_workers': [dict(item) for item in self.settled_workers],
+            'unsettled_workers': [dict(item) for item in self.unsettled_workers],
             'cleanup_summaries': [
                 {
                     'socket_name': item.socket_name,

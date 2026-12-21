@@ -363,6 +363,7 @@ def _validate_record(record: dict, expected_type: str) -> None:
 def _message_envelope_from_record(record: dict) -> MessageEnvelope:
     return MessageEnvelope(
         project_id=record['project_id'],
+        client_request_id=record.get('client_request_id'),
         to_agent=record['to_agent'],
         from_actor=record['from_actor'],
         body=record['body'],

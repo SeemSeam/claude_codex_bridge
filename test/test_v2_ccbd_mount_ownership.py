@@ -1459,14 +1459,13 @@ def test_ccbd_heartbeat_uses_persisted_start_policy_for_recovery_mount(tmp_path:
         interactive_tmux_layout: bool = True,
     ):
         seen.append((agent_names, restore, auto_permission, cleanup_tmux_orphans, interactive_tmux_layout))
-        app.registry.upsert_authority(
-            replace(
-                _runtime('codex', project_id=ctx.project_id, layout=app.paths, pid=1234),
-                pid=None,
-                runtime_ref='tmux:%19',
-                session_ref='codex-mounted-session',
-            )
+        current = app.registry.get('codex')
+        _, applied = app.runtime_service.attach_mount_attempt_authority(
+            agent_name='codex', attempt_id=current.mount_attempt_id,
+            workspace_path=current.workspace_path, backend_type='tmux', provider='codex',
+            runtime_ref='tmux:%19', session_ref='codex-mounted-session', health='healthy',
         )
+        assert applied
         return None
 
     monkeypatch.setattr(app.runtime_supervisor, 'start', _start)
@@ -1491,6 +1490,7 @@ def test_ccbd_heartbeat_uses_persisted_start_policy_for_recovery_mount(tmp_path:
     app.heartbeat()
 
     assert seen == [(('codex',), True, True, False, False)]
+    assert app.registry.get('codex').runtime_ref == 'tmux:%19'
     running = app.dispatcher.get(job_id)
     assert running is not None
     assert running.status.value == 'running'

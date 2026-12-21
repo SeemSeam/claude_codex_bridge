@@ -16,6 +16,7 @@ def move_agent_panes(
     current,
     result,
     timeout_s: float | None,
+    move_pane_journal=None,
 ) -> None:
     old_windows = window_map(old_topology)
     new_windows = window_map(new_topology)
@@ -53,7 +54,14 @@ def move_agent_panes(
             anchor = _target_anchor(agent_name, target_window, old_target, moved_by_target, existing_agent_panes, result.moved_agents)
             direction = _move_direction(agent_name, old_target, new_target)
             placeholder_pane = None
+        if move_pane_journal is not None:
+            # Journal every milestone before the backend call it describes so
+            # a refused or partially executed move can be inverted.
+            move_pane_journal.prepare_move(agent_name, source_window, target_window, source_pane)
+            move_pane_journal.mark_move_attempted(agent_name)
         move_pane(backend, source_pane=source_pane, anchor_pane=anchor, direction=direction, timeout_s=timeout_s)
+        if move_pane_journal is not None:
+            move_pane_journal.mark_destination_observed(agent_name)
         if placeholder_pane:
             _kill_placeholder_pane(backend, placeholder_pane, result=result, timeout_s=timeout_s)
         order_index = _agent_order_index(new_target, agent_name)
@@ -70,10 +78,14 @@ def move_agent_panes(
             namespace_epoch=current.namespace_epoch,
             managed_by='ccbd',
         )
+        if move_pane_journal is not None:
+            move_pane_journal.mark_identity_applied(agent_name)
         result.moved_agents[agent_name] = source_pane
         result.moved_agent_windows[agent_name] = target_window
         moved_by_target.setdefault(target_window, []).append(agent_name)
         touched_windows.update({source_window, target_window})
+        if move_pane_journal is not None:
+            move_pane_journal.mark_destination_verified(agent_name)
     for window_name in sorted(touched_windows):
         if window_name not in new_windows:
             continue

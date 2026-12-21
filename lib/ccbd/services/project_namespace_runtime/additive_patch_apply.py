@@ -73,6 +73,7 @@ def apply_additive_patch(
     old_topology,
     new_topology,
     timeout_s: float | None = None,
+    move_pane_journal=None,
 ) -> NamespacePatchApplyResult:
     return apply_reload_patch(
         controller,
@@ -80,6 +81,7 @@ def apply_additive_patch(
         old_topology=old_topology,
         new_topology=new_topology,
         timeout_s=timeout_s,
+        move_pane_journal=move_pane_journal,
     )
 
 
@@ -90,6 +92,7 @@ def apply_reload_patch(
     old_topology,
     new_topology,
     timeout_s: float | None = None,
+    move_pane_journal=None,
 ) -> NamespacePatchApplyResult:
     current, blocked = ready_namespace_or_blocked(controller)
     if blocked is not None:
@@ -118,6 +121,16 @@ def apply_reload_patch(
     tracked_agents = tuple(dict.fromkeys((*preserved_agents, *removed_agents)))
     tracked_before = snapshot_preserved_agent_panes(controller, context, topology_plan=old_topology, agents=tracked_agents)
     preserved_before = _select_agents(tracked_before, preserved_agents)
+    if move_pane_journal is not None:
+        # Pre-mutation authentication: scope, move-set cross-check, physical
+        # window capture. Raises before the first backend mutation.
+        move_pane_journal.bind(
+            controller=controller,
+            backend=backend,
+            current=current,
+            patch_plan=patch_plan,
+            timeout_s=timeout_s,
+        )
     state = WindowPatchResult()
     mutation_error = _apply_mutations(
         controller,
@@ -128,7 +141,13 @@ def apply_reload_patch(
         preserved_before=tracked_before,
         state=state,
         timeout_s=timeout_s,
+        move_pane_journal=move_pane_journal,
     )
+    if move_pane_journal is not None:
+        try:
+            move_pane_journal.snapshot_created_windows()
+        except Exception:
+            pass
     preserved_after = snapshot_preserved_agent_panes(controller, context, topology_plan=new_topology, agents=preserved_agents)
     if mutation_error is not None:
         return _failure_result('namespace_patch_failed', mutation_error, state, preserved_before, preserved_after)
@@ -148,6 +167,7 @@ def _apply_mutations(
     preserved_before: dict[str, str],
     state: WindowPatchResult,
     timeout_s: float | None,
+    move_pane_journal=None,
 ) -> Exception | None:
     try:
         moved_agents = tuple(sorted(agent for _source, _target, agent in moved_agent_targets(old_topology, new_topology)))
@@ -160,6 +180,7 @@ def _apply_mutations(
             result=state,
             excluded_agents=moved_agents,
             timeout_s=timeout_s,
+            move_pane_journal=move_pane_journal,
         )
         move_agent_panes(
             controller,
@@ -170,6 +191,7 @@ def _apply_mutations(
             current=current,
             result=state,
             timeout_s=timeout_s,
+            move_pane_journal=move_pane_journal,
         )
         state.agent_panes.update(
             append_agent_panes(
@@ -196,6 +218,7 @@ def _apply_mutations(
             result=state,
             timeout_s=timeout_s,
             excluded_agents=moved_agents,
+            move_pane_journal=move_pane_journal,
         )
         remove_tool_windows(
             backend,

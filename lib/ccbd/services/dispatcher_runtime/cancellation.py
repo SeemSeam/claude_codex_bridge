@@ -2,43 +2,48 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from agents.models import AgentState
 from completion.models import CompletionConfidence, CompletionDecision, CompletionStatus
 
 from ccbd.api_models import CancelReceipt, JobStatus, TargetKind
 
 from .cancel_flags import cleanup_cancel_flags, clear_cancel_flag, write_cancel_flag
 from .completion import build_terminal_state
+from .admission import recover_admission
 from .finalization_runtime.artifacts import spill_terminal_reply_if_needed
+from .finalization_runtime.outbox import pending_terminal, prepare_terminal
 from .finalization_runtime.message_bureau import record_message_bureau_cancellation
 from .reply_delivery import resolve_reply_delivery_terminal
 
 
 def cancel_job(dispatcher, job_id: str, *, record_reply: bool = True) -> CancelReceipt:
-    current = dispatcher.get(job_id)
-    if current is None:
-        raise dispatcher._dispatch_error(f'unknown job: {job_id}')
-    if current.status is JobStatus.CANCELLED:
-        return _cancel_receipt(current)
-    if current.status in {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.INCOMPLETE}:
-        raise dispatcher._dispatch_error(f'job is already terminal: {current.status.value}')
+    # A running provider can be interrupted while child registration holds the
+    # chain lock. Do not change the parent's durable state until that commit.
+    observed = dispatcher.get(job_id)
+    interrupted = observed is not None and observed.status is JobStatus.RUNNING
+    cancel_evidence = None
+    if interrupted:
+        cancel_evidence = _interrupt(dispatcher, job_id, record_reply=record_reply)
+    with dispatcher._chain_transition_lock:
+        recover_admission(dispatcher)
+        current = dispatcher.get(job_id)
+        if current is None:
+            raise dispatcher._dispatch_error(f'unknown job: {job_id}')
+        if current.status is JobStatus.CANCELLED:
+            return _cancel_receipt(current)
+        if current.status in {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.INCOMPLETE}:
+            raise dispatcher._dispatch_error(f'job is already terminal: {current.status.value}')
 
-    cancelled_at = dispatcher._clock()
-    marked = replace(current, cancel_requested_at=cancelled_at, updated_at=cancelled_at)
-    dispatcher._append_job(marked)
-    dispatcher._append_event(marked, 'job_cancel_requested', {'status': current.status.value}, timestamp=cancelled_at)
+        cancelled_at = dispatcher._clock()
+        marked = replace(current, cancel_requested_at=cancelled_at, updated_at=cancelled_at)
+        dispatcher._append_job(marked)
+        dispatcher._append_event(marked, 'job_cancel_requested', {'status': current.status.value}, timestamp=cancelled_at)
     if current.target_kind is TargetKind.AGENT and current.agent_name:
         # Retain the cooperative compatibility signal documented once in the
         # managed memory bundle. Runtime interruption below remains primary.
         write_cancel_flag(dispatcher._layout, current.agent_name, job_id)
         cleanup_cancel_flags(dispatcher._layout, current.agent_name)
-    cancel_evidence = (
-        _capture_cancel_evidence(dispatcher, job_id)
-        if record_reply
-        else None
-    )
-    if dispatcher._execution_service is not None:
-        dispatcher._execution_service.cancel(job_id)
+    if not interrupted and current.status is JobStatus.RUNNING:
+        cancel_evidence = _interrupt(dispatcher, job_id, record_reply=record_reply)
 
     snapshot = dispatcher._snapshot_writer.load(job_id)
     snapshot_reply = str(
@@ -54,6 +59,13 @@ def cancel_job(dispatcher, job_id: str, *, record_reply: bool = True) -> CancelR
         record_reply=record_reply,
         cancel_evidence=cancel_evidence,
     )
+
+
+def _interrupt(dispatcher, job_id, *, record_reply):
+    evidence = _capture_cancel_evidence(dispatcher, job_id) if record_reply else None
+    if dispatcher._execution_service is not None:
+        dispatcher._execution_service.cancel(job_id)
+    return evidence
 
 
 def cancel_with_decision(
@@ -97,7 +109,7 @@ def cancel_with_decision(
         finished_at=cancelled_at,
         diagnostics=diagnostics,
     )
-    with dispatcher._chain_transition_lock:
+    with dispatcher._chain_transition_lock, pending_terminal(dispatcher):
         latest = dispatcher.get(current.job_id)
         if latest is None:
             raise dispatcher._dispatch_error(f'unknown job: {current.job_id}')
@@ -114,6 +126,14 @@ def cancel_with_decision(
             decision,
             finished_at=cancelled_at,
         )
+        terminal = replace(
+            current,
+            status=JobStatus.CANCELLED,
+            terminal_decision=decision.to_record(),
+            updated_at=cancelled_at,
+            cancel_requested_at=cancelled_at,
+        )
+        prepare_terminal(dispatcher, terminal, cancellation=True, record_reply=record_reply)
         if dispatcher._completion_tracker is not None:
             dispatcher._completion_tracker.finish(current.job_id)
         dispatcher._snapshot_writer.write_completion(
@@ -125,13 +145,6 @@ def cancel_with_decision(
             updated_at=cancelled_at,
         )
         dispatcher._append_event(current, 'completion_terminal', decision.to_record(), timestamp=cancelled_at)
-        terminal = replace(
-            current,
-            status=JobStatus.CANCELLED,
-            terminal_decision=decision.to_record(),
-            updated_at=cancelled_at,
-            cancel_requested_at=cancelled_at,
-        )
         dispatcher._append_job(terminal)
         dispatcher._append_event(
             terminal,
@@ -149,9 +162,9 @@ def cancel_with_decision(
                 finished_at=cancelled_at,
                 record_reply=record_reply,
             )
+        resolve_reply_delivery_terminal(dispatcher, terminal, finished_at=cancelled_at)
     if current.target_kind is TargetKind.AGENT:
-        dispatcher._sync_runtime(current.agent_name, state=AgentState.IDLE)
-    resolve_reply_delivery_terminal(dispatcher, terminal, finished_at=cancelled_at)
+        dispatcher._sync_runtime(current.agent_name)
     return _cancel_receipt(terminal)
 
 

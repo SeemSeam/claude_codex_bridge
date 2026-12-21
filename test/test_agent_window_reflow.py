@@ -209,3 +209,41 @@ def test_reflow_agent_window_fixed_honors_percent_with_right_sidebar() -> None:
         '120x29,0,0{95x29,0,0{38x29,0,0,0,56x29,39,0,1},24x29,96,0,2}'
     )
     assert not any(call[:1] == ('swap-pane',) for call in backend.tmux_calls)
+
+
+def test_reflow_agent_window_fixed_keeps_right_sidebar_on_the_right() -> None:
+    backend = _FakeBackend(
+        pane_rows=(
+            '%2\t0\t0\t0\t38\t29\tagent\thelper1\tmain\t',
+            '%3\t1\t39\t0\t56\t29\tagent\thelper2\tmain\t',
+            '%1\t2\t96\t0\t24\t29\tsidebar\tsidebar:main\t\tmain',
+        )
+    )
+    topology = _Topology(
+        windows=(
+            _Window(
+                'main',
+                ('helper1', 'helper2'),
+                user_layout='helper1:claude, helper2:gemini',
+                sidebar=SimpleNamespace(position='right'),
+            ),
+        )
+    )
+
+    applied, error = reflow_agent_window_fixed(
+        backend,
+        session_name='ccb-test',
+        window_target='ccb-test:main',
+        topology_plan=topology,
+        window_name='main',
+        timeout_s=0.0,
+    )
+
+    assert applied is True
+    assert error is None
+    select_calls = [call for call in backend.tmux_calls if call[:2] == ('select-layout', '-t')]
+    assert len(select_calls) == 1
+    assert select_calls[0][3].endswith(
+        '120x29,0,0{95x29,0,0{47x29,0,0,0,47x29,48,0,1},24x29,96,0,2}'
+    )
+    assert not any(call[:1] == ('swap-pane',) for call in backend.tmux_calls)

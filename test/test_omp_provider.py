@@ -287,7 +287,7 @@ def test_omp_auth_projection_snapshots_wal_and_drops_non_auth_state(
             CREATE TABLE cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER);
             CREATE TABLE model_usage (model_key TEXT PRIMARY KEY, last_used_at INTEGER);
             INSERT INTO auth_schema_version VALUES (1, 4);
-            INSERT INTO schema_version VALUES (6);
+            INSERT INTO schema_version VALUES (8);
             INSERT INTO auth_credentials
                 (provider, credential_type, data, created_at, updated_at)
                 VALUES ('custom', 'api_key', '{"key":"source-auth"}', 1, 1);
@@ -325,6 +325,9 @@ def test_omp_auth_projection_snapshots_wal_and_drops_non_auth_state(
             assert target_connection.execute(
                 "SELECT provider, credential_type, data FROM auth_credentials"
             ).fetchone() == ("custom", "api_key", '{"key":"source-auth"}')
+            assert target_connection.execute(
+                "SELECT version FROM auth_schema_version WHERE id = 1"
+            ).fetchone() == (4,)
             target_tables = {
                 str(row[0])
                 for row in target_connection.execute(
@@ -334,6 +337,7 @@ def test_omp_auth_projection_snapshots_wal_and_drops_non_auth_state(
             for table in (
                 "auth_credential_blocks",
                 "auth_credential_refresh_leases",
+                "schema_version",
                 "settings",
                 "cache",
                 "model_usage",

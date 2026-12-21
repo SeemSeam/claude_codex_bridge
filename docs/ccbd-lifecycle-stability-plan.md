@@ -511,6 +511,12 @@ PID 不等于直接 `Popen.pid`，因此启动事务身份与 generation fence �
 6. backend 仅清理属于自己 generation 的资源
 7. keeper 观察到资源收口后，落到 `unmounted`
 
+项目里有 worker（residency supervisor 或 OMP 专用 pane）时，普通 `ccb kill` 在 daemon 可连的情况下把前两步放到 gate 之后：
+
+- daemon 先在 dispatcher chain lock 下只读探测每个 worker，再让每个 worker 协作休眠。任一 worker 仍在处理、身份无法证明，或 dispatcher 账本里仍有该 worker 的任务在执行或投递，则整体拒绝：不写 `stopping`、不终止 job、不关闭 residency、不释放 lease，也不销毁任何 agent 的 pane；daemon 继续服务，迟到的答复仍可投递和 ack
+- CLI 只有在 daemon 接受停机之后才写 shutdown intent，且仅在 lifecycle 仍为 `stopped` 时写入；若此后已有新的 start 把 lifecycle 改回 `running`，该 intent 不写，新 mount 的 keeper 不受影响
+- `ccb kill -f` 与 daemon 不可连时的本地 fallback 保持原顺序（先写 intent）
+
 ### 7.2 普通 kill 的强语义
 
 显式 `ccb kill` 是用户管理动作。

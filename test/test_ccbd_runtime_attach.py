@@ -416,3 +416,19 @@ def test_attach_mount_attempt_authority_rejects_superseded_attempt() -> None:
     assert applied is False
     assert updated is existing
     assert registry.last_upsert is None
+
+
+@pytest.mark.parametrize('fresh, evidence, expected', [(False, None, 22), (True, None, None), (True, 93, 93), (True, 22, 22)])
+def test_mount_same_pane_relaunch_does_not_inherit_previous_pid(fresh, evidence, expected):
+    existing = _runtime(provider='omp', pid=22, mount_attempt_id='attempt')
+    registry = _Registry(existing=existing, provider='omp')
+    service = RuntimeService(SimpleNamespace(), registry, 'proj-1', clock=lambda: '2026-04-06T00:00:00Z')
+    runtime, applied = service.attach_mount_attempt_authority(
+        agent_name='agent1', attempt_id='attempt', workspace_path='/tmp/ws',
+        backend_type='pane-backed', runtime_ref='tmux:%1', session_ref='session-1',
+        runtime_pid=evidence, fresh_launch=fresh,
+    )
+    assert applied and runtime is registry.last_upsert
+    assert runtime.pid == runtime.runtime_pid == expected
+    if fresh:
+        assert runtime.started_at != existing.started_at

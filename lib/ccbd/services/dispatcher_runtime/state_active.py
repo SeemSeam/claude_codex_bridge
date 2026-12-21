@@ -10,6 +10,7 @@ class DispatcherStateActiveMixin:
         slot = self._normalize_slot(target_kind, target_name)
         self._ensure_queue(slot)
         self._active_jobs[slot] = job_id
+        self.activity_generation += 1
 
     def clear_active_for(
         self,

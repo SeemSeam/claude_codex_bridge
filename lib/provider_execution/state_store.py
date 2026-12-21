@@ -7,6 +7,8 @@ from storage.paths import PathLayout
 
 from .state_models import PersistedExecutionState
 
+CLEANUP_DIR = 'cleanup'  # beside the execution states: cleanup a provider still owes for one of them
+
 
 class ExecutionStateStore:
     def __init__(self, layout: PathLayout, store: JsonStore | None = None) -> None:
@@ -29,6 +31,34 @@ class ExecutionStateStore:
             path.unlink()
         except FileNotFoundError:
             return
+
+    def save_cleanup(self, record: dict) -> None:
+        """Keep a cleanup intent after the execution state it belongs to is gone."""
+        self._store.save(self._cleanup_path(record['job_id']), record)
+
+    def list_cleanup(self) -> list[dict]:
+        directory = self._cleanup_directory()
+        if not directory.is_dir():
+            return []
+        records: list[dict] = []
+        for path in sorted(directory.glob('*.json')):
+            try:
+                records.append(self._store.load(path))
+            except Exception:
+                continue
+        return records
+
+    def remove_cleanup(self, job_id: str) -> None:
+        try:
+            self._cleanup_path(job_id).unlink()
+        except FileNotFoundError:
+            return
+
+    def _cleanup_directory(self) -> Path:
+        return self._layout.ccbd_executions_dir / CLEANUP_DIR
+
+    def _cleanup_path(self, job_id: str) -> Path:
+        return self._cleanup_directory() / f'{job_id}.json'
 
     def list_all(self) -> list[PersistedExecutionState]:
         directory = self._layout.ccbd_executions_dir

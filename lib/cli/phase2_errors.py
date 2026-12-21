@@ -27,6 +27,7 @@ def print_phase2_error(
         f'error: {exc}',
     ]
     lines.extend(f'error_cause: {cause}' for cause in _exception_causes(exc))
+    lines.extend(f'note: {note}' for note in getattr(exc, 'notes', ()))
     print(
         '\n'.join(lines),
         file=err,

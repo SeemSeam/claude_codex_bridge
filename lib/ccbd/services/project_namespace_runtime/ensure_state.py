@@ -16,6 +16,7 @@ from .records import (
     build_created_event,
     namespace_from_state,
 )
+from ..project_namespace_pane import inspect_project_namespace_pane
 from ..project_namespace_state import next_namespace_epoch
 
 
@@ -97,14 +98,15 @@ def persist_refreshed_namespace(controller, context, *, timeout_s: float | None 
             target_window=session_window_target(context.desired_session_name, workspace_window_name),
             timeout_s=timeout_s,
         )
-        apply_namespace_identity(
-            controller,
-            backend=context.backend,
-            pane_id=root_pane,
-            namespace_epoch=current.namespace_epoch,
-            tmux_socket_path=context.desired_socket_path,
-            tmux_session_name=context.desired_session_name,
-        )
+        if not _root_pane_is_topology_slot(context.backend, root_pane, project_id=controller._project_id):
+            apply_namespace_identity(
+                controller,
+                backend=context.backend,
+                pane_id=root_pane,
+                namespace_epoch=current.namespace_epoch,
+                tmux_socket_path=context.desired_socket_path,
+                tmux_session_name=context.desired_session_name,
+            )
     namespace_fields = namespace_state_fields(
         context.backend,
         session_name=context.desired_session_name,
@@ -134,6 +136,24 @@ def persist_refreshed_namespace(controller, context, *, timeout_s: float | None 
     )
     controller._state_store.save(state)
     return namespace_from_state(state)
+
+
+def _root_pane_is_topology_slot(backend, pane_id, *, project_id: str) -> bool:
+    """A topology-managed root pane (sidebar or agent slot) keeps its identity.
+
+    A topology-less ensure only owns the legacy root pane, which is the cmd
+    pane. It must never relabel a live authoritative topology slot as cmd.
+    """
+    record = inspect_project_namespace_pane(backend, pane_id)
+    if record is None:
+        return False
+    role = str(record.role or '').strip()
+    return (
+        bool(role)
+        and role != 'cmd'
+        and str(record.project_id or '').strip() == project_id
+        and str(record.managed_by or '').strip() == 'ccbd'
+    )
 
 
 def build_created_namespace(controller, context, *, timeout_s: float | None = None) -> ProjectNamespace:

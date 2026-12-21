@@ -11,6 +11,7 @@ from ..finalization_retry import (
     with_timeout_inspection_reply,
     with_retry_failure_reply,
 )
+from ..admission import admission_pending
 from .message_bureau_retry_events import (
     append_nonretryable_failure_event,
     append_retry_exhausted_event,
@@ -33,6 +34,8 @@ def schedule_automatic_retry(
     try:
         retry_payload = dispatcher.retry(current.job_id)
     except Exception as exc:
+        if admission_pending(dispatcher):
+            raise
         reply_decision = with_retry_failure_reply(
             decision,
             terminal,

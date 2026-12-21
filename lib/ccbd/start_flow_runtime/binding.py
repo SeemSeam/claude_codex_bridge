@@ -63,9 +63,14 @@ def relabel_project_namespace_pane(
     project_id: str,
     style_index: int,
     tmux_socket_path: str | None,
-    namespace_epoch: int | None,
     window_name: str | None = None,
+    namespace_epoch: int | None = None,
+    assigned_pane_id: str | None = None,
 ) -> str | None:
+    # With a preallocated pane only that exact pane may carry the agent identity;
+    # a legacy binding pane is never relabeled into the topology.
+    if assigned_pane_id and deps.binding_pane_id_fn(binding) != str(assigned_pane_id).strip():
+        return None
     return deps.relabel_project_namespace_pane_impl(
         binding=binding,
         agent_name=agent_name,

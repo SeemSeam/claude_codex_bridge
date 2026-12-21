@@ -8,7 +8,7 @@ from .runtime_records import (
     extra_agent_dir_names,
     snapshot_for_runtime,
 )
-from .service import stop_all_project
+from .service import gate_workers, refused_stop, stop_all_project
 from .tmux_cleanup import cleanup_stop_tmux_orphans
 
 __all__ = [
@@ -19,6 +19,8 @@ __all__ = [
     'cleanup_stop_tmux_orphans',
     'collect_pid_candidates',
     'extra_agent_dir_names',
+    'gate_workers',
+    'refused_stop',
     'snapshot_for_runtime',
     'stop_all_project',
     'terminate_runtime_pids',

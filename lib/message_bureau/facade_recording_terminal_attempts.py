@@ -53,13 +53,9 @@ def record_attempt_terminal(service, job: JobRecord, decision: CompletionDecisio
     if attempt is None:
         return
 
-    service._attempt_store.append(
-        replace(
-            attempt,
-            updated_at=finished_at,
-            attempt_state=attempt_state_for_status(job.status),
-        )
-    )
+    state = attempt_state_for_status(job.status)
+    if attempt.attempt_state != state or attempt.updated_at != finished_at:
+        service._attempt_store.append(replace(attempt, updated_at=finished_at, attempt_state=state))
 
     inbound = service._inbound_store.get_latest_for_attempt(job.agent_name, attempt.attempt_id)
     if inbound is not None and inbound.status not in _TERMINAL_INBOUND_STATUSES:

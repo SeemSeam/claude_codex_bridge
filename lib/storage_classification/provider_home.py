@@ -95,6 +95,7 @@ def classify_provider_home(
     *,
     size: int,
     root_kind: str,
+    probe_links: bool = True,
 ) -> StorageEntry:
     provider = str(provider or '').strip().lower() or None
     if not remainder:
@@ -127,7 +128,16 @@ def classify_provider_home(
     if provider == 'codex':
         return _classify_codex_home(path, relative_path, remainder, size=size, provider=provider, agent=agent, root_kind=root_kind)
     if provider == 'claude':
-        return _classify_claude_home(path, relative_path, remainder, size=size, provider=provider, agent=agent, root_kind=root_kind)
+        return _classify_claude_home(
+            path,
+            relative_path,
+            remainder,
+            size=size,
+            provider=provider,
+            agent=agent,
+            root_kind=root_kind,
+            probe_links=probe_links,
+        )
     if provider == 'gemini':
         return _classify_gemini_home(path, relative_path, remainder, size=size, provider=provider, agent=agent, root_kind=root_kind)
     if provider == 'opencode':
@@ -209,6 +219,7 @@ def _classify_claude_home(
     provider: str,
     agent: str,
     root_kind: str,
+    probe_links: bool = True,
 ) -> StorageEntry:
     name = remainder[-1]
     if name == '.claude.json':
@@ -225,7 +236,7 @@ def _classify_claude_home(
     if remainder[:2] == ('Library', 'Keychains'):
         return _entry(path, relative_path, StorageClass.SECRET, size, provider=provider, agent=agent, reason='macos_keychain_link', root_kind=root_kind)
     if remainder[:3] == ('.local', 'share', 'claude') and len(remainder) >= 4 and remainder[3] == 'versions':
-        is_active_version = _claude_version_active(path, remainder)
+        is_active_version = _claude_version_active(path, remainder) if probe_links else None
         return _entry(
             path,
             relative_path,

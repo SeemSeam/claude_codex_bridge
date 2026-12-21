@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ccbd.services.project_inspection import ProjectDaemonInspection
+from ccbd.worker_lifecycle import WORKER_NOT_SETTLED
 from ..tmux_project_cleanup import ProjectTmuxCleanupSummary
 
 
@@ -68,6 +69,11 @@ class KillSummary:
     worktree_warnings: tuple[object, ...] = ()
     runtime_actions: tuple[str, ...] = ()
     runtime_warnings: tuple[str, ...] = ()
+
+    @property
+    def refused(self) -> bool:
+        """A worker was kept running on purpose, so nothing of the project was torn down."""
+        return self.state == WORKER_NOT_SETTLED
 
 
 __all__ = [

@@ -1165,8 +1165,9 @@ def _render_value(value: object) -> str:
 
 
 def render_kill(summary) -> tuple[str, ...]:
+    refused = getattr(summary, 'refused', False)
     lines = [
-        'kill_status: ok',
+        f'kill_status: {"refused" if refused else "ok"}',
         f'project_id: {summary.project_id}',
         f'state: {summary.state}',
         f'socket_path: {summary.socket_path}',

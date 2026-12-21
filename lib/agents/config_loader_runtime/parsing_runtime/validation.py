@@ -7,13 +7,17 @@ from typing import Any
 
 from agents.config_loader_runtime.role_lookup import RoleLookupError, installed_role_default_agent_name, looks_like_role_id, normalize_role_id
 from agents.models import (
+    AgentSpec,
     AgentValidationError,
+    IMPLICIT_RESIDENCY,
     LayoutLeaf,
     LayoutNode,
     MaintenanceHeartbeatConfig,
+    ResidencyConfig,
     ProjectConfig,
     normalize_agent_name,
     parse_layout_spec,
+    resolve_agent_residency,
 )
 
 from ..common import (
@@ -43,6 +47,7 @@ _MAINTENANCE_HEARTBEAT_KEYS = {
 _RUNTIME_TOP_LEVEL_KEYS = {'mux'}
 _RUNTIME_MUX_KEYS = {'backend'}
 _ALLOWED_MUX_BACKENDS = {'herdr', 'rmux'}
+_RESIDENCY_KEYS = frozenset({'default_mode', 'idle_s', 'min_resident_s', 'probe_interval_s'})
 
 
 def validate_project_config(
@@ -50,9 +55,15 @@ def validate_project_config(
     *,
     source_path: Path | None = None,
     project_root: Path | None = None,
+    history_root: Path | None = None,
 ) -> ProjectConfig:
     resolved_project_root = (
         Path(project_root).expanduser().resolve() if project_root is not None else _project_root_from_source_path(source_path)
+    )
+    # The project whose saved sessions decide an ordinary Agent under the implicit residency
+    # default: the config's own project, or the one a user default runs in.
+    resolved_history_root = (
+        resolved_project_root if history_root is None else Path(history_root).expanduser().resolve()
     )
     version = document.get('version')
     if version == 3:
@@ -64,6 +75,8 @@ def validate_project_config(
                 source_path=source_path,
                 project_root=resolved_project_root,
                 maintenance_heartbeat=_parse_maintenance_heartbeat(document),
+                residency=parse_residency(document.get('residency')),
+                history_root=resolved_history_root,
             )
         except StructuredConfigValidationError:
             raise
@@ -96,6 +109,12 @@ def validate_project_config(
     sidebar = parse_sidebar(document.get('ui'))
     sidebar_view = parse_sidebar_view(document.get('ui'))
     maintenance_heartbeat = _parse_maintenance_heartbeat(document)
+    residency = parse_residency(document.get('residency'))
+    parsed_agents, residency_preserved = inherit_implicit_residency(
+        parsed_agents,
+        residency=residency,
+        history_root=resolved_history_root,
+    )
     loop_capacity = parse_loop_capacity(document.get('loop'), project_root=resolved_project_root)
     entry_window = _parse_entry_window(document)
     _validate_legacy_and_windows_fields(document, windows=windows, tool_windows=tool_windows)
@@ -111,6 +130,8 @@ def validate_project_config(
         sidebar_view=sidebar_view,
         maintenance_heartbeat=maintenance_heartbeat,
         loop_capacity=loop_capacity,
+        residency=residency,
+        residency_preserved=residency_preserved,
         runtime_mux_backend=runtime_mux_backend,
         source_path=source_path,
     )
@@ -258,6 +279,47 @@ def _parse_maintenance_heartbeat(document: dict[str, Any]) -> MaintenanceHeartbe
         raise ConfigValidationError(str(exc)) from exc
 
 
+def parse_residency(value: object) -> ResidencyConfig | None:
+    """Parse the top-level ``[residency]`` table; ``None`` when the project has none."""
+    if value is None:
+        return None
+    residency = expect_mapping(value, field_name='residency')
+    unknown = sorted(set(residency) - _RESIDENCY_KEYS)
+    if unknown:
+        raise ConfigValidationError(f'residency contains unknown fields: {", ".join(unknown)}')
+    try:
+        return ResidencyConfig(**residency, explicit_keys=tuple(residency))
+    except AgentValidationError as exc:
+        raise ConfigValidationError(str(exc)) from exc
+
+
+def inherit_implicit_residency(
+    agents: dict[str, AgentSpec],
+    *,
+    residency: ResidencyConfig | None,
+    history_root: Path | None,
+) -> tuple[dict[str, AgentSpec], tuple[str, ...]]:
+    """Resolve the implicit default of a project whose config names no ``default_mode``.
+
+    Such a project inherits ``auto``, except an Agent that already holds an ordinary session:
+    that one keeps it and is named in the returned ``residency_preserved``. A table that names
+    its mode needs no history: ``ProjectConfig`` hands it to every Agent itself.
+    """
+    if residency is not None and residency.default_mode_explicit:
+        return agents, ()
+    from ..residency_history import preserve_ordinary_agents
+
+    preserved = tuple(preserve_ordinary_agents(history_root, agents))
+    kept = frozenset(preserved)
+    return (
+        {
+            name: spec if name in kept else resolve_agent_residency(spec, residency=residency or IMPLICIT_RESIDENCY)
+            for name, spec in agents.items()
+        },
+        preserved,
+    )
+
+
 def _optional_bool(table: dict[str, Any], key: str, *, default: bool) -> bool:
     if key not in table:
         return bool(default)
@@ -321,6 +383,8 @@ def _build_project_config(
     sidebar_view,
     maintenance_heartbeat: MaintenanceHeartbeatConfig,
     loop_capacity,
+    residency: ResidencyConfig | None,
+    residency_preserved: tuple[str, ...],
     runtime_mux_backend: str | None,
     source_path: Path | None,
 ) -> ProjectConfig:
@@ -338,6 +402,8 @@ def _build_project_config(
             sidebar_view=sidebar_view,
             maintenance_heartbeat=maintenance_heartbeat,
             loop_capacity=loop_capacity,
+            residency=residency,
+            residency_preserved=residency_preserved,
             runtime_mux_backend=runtime_mux_backend,
             source_path=str(source_path) if source_path else None,
             windows_explicit=windows is not None,

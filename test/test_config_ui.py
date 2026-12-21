@@ -53,11 +53,7 @@ def test_config_ui_asset_is_packaged_source_content() -> None:
     assert 'function saveThemePreference(value)' in page
     assert 'apiJson("/api/theme"' in page
     assert 'document.documentElement.dataset.ccbTheme = rendered' in page
-    assert 'id="historyScanBtn"' in page
-    assert 'id="historyCleanupBtn"' in page
-    assert 'function scanAgentHistory()' in page
-    assert 'function cleanupAgentHistory()' in page
-    assert '/api/storage/history' in page
+    assert 'id="memoryBlock"' in page
     assert '{ id: "pi", model_shortcut: true, model_source: "pi_models_json", custom_model: false' in page
     assert 'piModelSourceSupported: "模型来源：Pi 本地模型配置。"' in page
     assert 'piModelSourceEmpty: "未找到已配置的 Pi 模型；已有选择会被保留。"' in page
@@ -743,7 +739,12 @@ def test_config_ui_uses_builtin_demo_config_when_project_config_is_missing(
         config = _get_json(handle.url, '/api/config')
         assert config['exists'] is False
         assert config['digest'] is None
-        assert config['text'].endswith('main = "demo:claude"\n')
+        assert 'main = "demo:claude"' in config['text']
+        # The draft is the built-in default as written: nothing is pinned and no residency table is added,
+        # so the implicit auto default applies without migrating a retained session of the demo.
+        assert 'residency' not in config['editor']['document']
+        assert config['editor']['residency']['project'] is None
+        assert 'CCB_RESIDENCY' not in config['text']
         assert config['editor']['windows'][0]['tree'] == {
             'kind': 'leaf',
             'name': 'demo',
@@ -978,7 +979,8 @@ url = "https://old.example.test"
         }
 
     handle = prepare_config_ui(
-        _context(project_root),
+        # Worker-mode agents may only be replaced where the layout proves no retained session.
+        SimpleNamespace(project=SimpleNamespace(project_root=project_root), paths=PathLayout(project_root)),
         ParsedConfigUiCommand(project=None),
         asset_path=page,
         token='test-token',
@@ -1201,7 +1203,7 @@ role = "agentroles.coder"
         return {'status': 'published', 'plan_class': 'remove_agent'}
 
     handle = prepare_config_ui(
-        _context(project_root),
+        SimpleNamespace(project=SimpleNamespace(project_root=project_root), paths=PathLayout(project_root)),
         ParsedConfigUiCommand(project=None),
         asset_path=page,
         token='test-token',
@@ -1234,37 +1236,82 @@ role = "agentroles.coder"
     assert not thread.is_alive()
 
 
-def test_config_ui_scans_and_cleans_agent_history_through_token_guarded_api(tmp_path: Path) -> None:
+def test_config_ui_scans_previews_and_cleans_agent_history_through_token_guarded_api(tmp_path: Path) -> None:
     project_root = tmp_path / 'repo-history'
     (project_root / '.ccb').mkdir(parents=True)
-    scan_calls: list[tuple[int, str | None]] = []
-    cleanup_calls: list[tuple[int, str | None]] = []
-    scan_payload = {
-        'schema_version': 1,
-        'status': 'ok',
-        'retention_days': 7,
-        'agent': 'worker1',
-        'candidate_count': 2,
-        'candidate_bytes': 123,
-        'agents': [],
-    }
+    calls: list[tuple[object, ...]] = []
 
-    def _scan(retention_days: int, agent: str | None) -> dict[str, object]:
-        scan_calls.append((retention_days, agent))
-        return dict(scan_payload)
+    class _StubHistoryManager:
+        def scan(self) -> dict[str, object]:
+            calls.append(('scan',))
+            return {
+                'coverage': 'complete',
+                'generated_at': '2026-12-14T00:00:00Z',
+                'errors_by_reason': {},
+                'agents': [
+                    {
+                        'agent': 'worker1',
+                        'providers': ['codex'],
+                        'status': 'unmounted',
+                        'history_bytes': 246,
+                        'history_count': 3,
+                        'windows': {
+                            '7': {
+                                'protected_count': 1,
+                                'protected_bytes': 123,
+                                'recent_count': 0,
+                                'recent_bytes': 0,
+                                'candidate_count': 2,
+                                'candidate_bytes': 123,
+                                'blocked_reason': None,
+                            },
+                            '30': {
+                                'protected_count': 1,
+                                'protected_bytes': 123,
+                                'recent_count': 1,
+                                'recent_bytes': 60,
+                                'candidate_count': 1,
+                                'candidate_bytes': 63,
+                                'blocked_reason': None,
+                            },
+                            '90': {
+                                'protected_count': 1,
+                                'protected_bytes': 123,
+                                'recent_count': 2,
+                                'recent_bytes': 123,
+                                'candidate_count': 0,
+                                'candidate_bytes': 0,
+                                'blocked_reason': None,
+                            },
+                        },
+                    }
+                ],
+            }
 
-    def _cleanup(retention_days: int, agent: str | None) -> dict[str, object]:
-        cleanup_calls.append((retention_days, agent))
-        return {
-            'schema_version': 1,
-            'status': 'ok',
-            'retention_days': retention_days,
-            'agent': agent or 'all',
-            'deleted_count': 2,
-            'deleted_bytes': 123,
-            'skipped_count': 0,
-            'scan': {**scan_payload, 'candidate_count': 0, 'candidate_bytes': 0},
-        }
+        def preview(self, agent: str, retention_days: int) -> dict[str, object]:
+            calls.append(('preview', agent, retention_days))
+            return {
+                'preview_id': 'prev-1',
+                'agent': agent,
+                'retention_days': retention_days,
+                'candidates': [
+                    {
+                        'id': 'cand-1',
+                        'provider': 'codex',
+                        'modified_at': '2026-01-01T00:00:00Z',
+                        'size_bytes': 63,
+                    }
+                ],
+                'has_more': False,
+            }
+
+        def cleanup(self, preview_id: str, ids: list[str]) -> dict[str, object]:
+            calls.append(('cleanup', preview_id, list(ids)))
+            return {
+                'deleted_count': len(ids),
+                'deleted_bytes': 63,
+                'skipped_count': 0,
+            }
 
     handle = prepare_config_ui(
         _context(project_root),
@@ -1272,38 +1319,56 @@ def test_config_ui_scans_and_cleans_agent_history_through_token_guarded_api(tmp_
         token='history-token',
         idle_timeout_s=1.0,
         reload_action=lambda _dry_run: {'status': 'unused'},
-        history_scan_action=_scan,
-        history_cleanup_action=_cleanup,
+        history_manager=_StubHistoryManager(),
     )
     thread = threading.Thread(target=handle.serve_forever)
     thread.start()
 
     try:
-        scanned = _get_json(handle.url, '/api/storage/history?retention_days=7&agent=worker1')
-        assert scanned['candidate_count'] == 2
-        assert scan_calls == [(7, 'worker1')]
+        scanned = _get_json(handle.url, '/api/storage/history')
+        assert scanned['coverage'] == 'complete'
+        assert scanned['agents'][0]['windows']['7']['candidate_count'] == 2
+
+        preview = _post_json(
+            handle.url,
+            '/api/storage/history/preview',
+            {'agent': 'worker1', 'retention_days': 30},
+        )
+        assert preview['preview_id'] == 'prev-1'
+        assert [row['id'] for row in preview['candidates']] == ['cand-1']
 
         cleaned = _post_json(
             handle.url,
             '/api/storage/history/cleanup',
-            {'retention_days': 7, 'agent': 'worker1'},
+            {'preview_id': 'prev-1', 'ids': ['cand-1']},
         )
-        assert cleaned['deleted_count'] == 2
-        assert cleanup_calls == [(7, 'worker1')]
+        assert cleaned == {'deleted_count': 1, 'deleted_bytes': 63, 'skipped_count': 0}
+        assert calls == [
+            ('scan',),
+            ('preview', 'worker1', 30),
+            ('cleanup', 'prev-1', ['cand-1']),
+        ]
 
-        with pytest.raises(HTTPError) as invalid_get:
-            _get_json(handle.url, '/api/storage/history?retention_days=1&agent=worker1')
-        assert invalid_get.value.code == 422
-        with pytest.raises(HTTPError) as invalid_post:
+        with pytest.raises(HTTPError) as legacy_get:
+            _get_json(handle.url, '/api/storage/history?retention_days=7&agent=worker1')
+        assert legacy_get.value.code == 400
+        with pytest.raises(HTTPError) as legacy_post:
             _post_json(
                 handle.url,
                 '/api/storage/history/cleanup',
-                {'retention_days': 365, 'agent': 'worker1'},
+                {'retention_days': 7, 'agent': 'worker1'},
             )
-        assert invalid_post.value.code == 422
+        assert legacy_post.value.code == 400
+        with pytest.raises(HTTPError) as invalid_preview:
+            _post_json(
+                handle.url,
+                '/api/storage/history/preview',
+                {'agent': 'all', 'retention_days': 30},
+            )
+        assert invalid_preview.value.code == 422
     finally:
-        thread.join(timeout=2)
         handle.close()
+        thread.join(timeout=2)
     assert not thread.is_alive()
 
 

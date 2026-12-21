@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from mailbox_kernel import InboundEventStatus, LeaseState
+from provider_execution.dispatch_handoff import handoff_evidence_of
+
 from message_bureau.reply_payloads import delivery_job_id_from_payload
 
 from ..records import get_job
@@ -51,23 +53,34 @@ def repair_agent_reply_delivery_head(dispatcher, agent_name: str):
     if current.status.value != 'running':
         return None
 
-    persisted = _load_persisted_execution_state(dispatcher, current.job_id)
+    try:
+        persisted = _load_persisted_execution_state(dispatcher, current.job_id)
+    except (OSError, ValueError, TypeError, KeyError):
+        # An unreadable receipt is not evidence of a pre-send stall.
+        return None
     if persisted is not None and persisted.pending_decision is not None and persisted.pending_decision.terminal:
         return dispatcher.complete(current.job_id, persisted.pending_decision)
     if _execution_job_is_live(dispatcher, current.job_id):
         return None
 
+    diagnostics = {
+        'repair_kind': 'stale_running_delivery_job',
+        'head_inbound_event_id': head.inbound_event_id,
+        'reply_id': reply_id,
+    }
+    evidence = None if persisted is None else handoff_evidence_of(persisted)
+    if evidence is not None and not evidence.replay_safe:
+        # The reply prompt left CCB, or may have: requeueing the head would
+        # send it twice. The evidence on the terminal decision keeps the
+        # bounded pre-send requeue to deliveries proven unsent.
+        diagnostics.update(evidence.diagnostics())
     return dispatcher.complete(
         current.job_id,
         reply_delivery_failed_decision(
             current,
             finished_at=dispatcher._clock(),
             reason='reply_delivery_stale_running_repaired',
-            diagnostics={
-                'repair_kind': 'stale_running_delivery_job',
-                'head_inbound_event_id': head.inbound_event_id,
-                'reply_id': reply_id,
-            },
+            diagnostics=diagnostics,
         ),
     )
 
@@ -207,10 +220,7 @@ def _load_persisted_execution_state(dispatcher, job_id: str):
     state_store = getattr(execution, '_state_store', None)
     if state_store is None:
         return None
-    try:
-        return state_store.load(job_id)
-    except Exception:
-        return None
+    return state_store.load(job_id)
 
 
 def _execution_job_is_live(dispatcher, job_id: str) -> bool:
@@ -218,6 +228,8 @@ def _execution_job_is_live(dispatcher, job_id: str) -> bool:
     if execution is None:
         return False
     try:
+        if job_id in getattr(execution, '_starting', {}) or job_id in getattr(execution, '_polling', {}):
+            return True
         active = getattr(execution, '_active', None)
         if isinstance(active, dict) and job_id in active:
             return True

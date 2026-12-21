@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
+from .admission import Admission, admission_identity, previous_receipt, recover_admission
 from .workflow_policy import agentic_loop_enabled
 
 from ccbd.api_models import MessageEnvelope, SubmitReceipt
 from message_bureau import AttemptState, MessageStore
+from provider_execution.dispatch_handoff import is_ambiguous_handoff_decision
 
 from .lifecycle_start import tick_jobs
 from .frontdesk_direct_handoff import is_frontdesk_submission, submit_frontdesk_direct_handoff
 from .detailer_replan_handoff import is_task_detailer_submission, submit_detailer_replan_handoff
 from .submission import (
-    _append_submission_job,
     _build_job_record,
-    _enqueue_submitted_job,
     _ensure_agent_target_ready,
     _JobDraft,
     _latest_attempts_by_agent,
@@ -37,15 +39,22 @@ _RETRY_SOURCE_JOB_ID_OPTION = 'retry_source_job_id'
 
 
 def submit_jobs(dispatcher, request: MessageEnvelope) -> SubmitReceipt:
+    recover_admission(dispatcher)
+    identity = admission_identity(request)
+    # Transport metadata must not change business authority or handoff digests.
+    if request.client_request_id is not None:
+        request = replace(request, client_request_id=None)
     accepted_at = dispatcher._clock()
     def submit(message: MessageEnvelope = request) -> SubmitReceipt:
         receipt, _ = _submit_plan(
             dispatcher,
             _plan_agent_submission(dispatcher, message),
             accepted_at=accepted_at,
+            identity=identity,
         )
         return receipt
 
+    # Dedicated handoffs have their own outer transaction, including runner startup.
     if agentic_loop_enabled(dispatcher) and is_frontdesk_submission(request):
         return submit_frontdesk_direct_handoff(
             dispatcher,
@@ -60,10 +69,21 @@ def submit_jobs(dispatcher, request: MessageEnvelope) -> SubmitReceipt:
             accepted_at=accepted_at,
             submit=submit,
         )
+    if identity is not None:
+        dispatcher._validate_sender(request.from_actor)
+        prior = previous_receipt(dispatcher, identity)
+        if prior is not None:
+            return prior
     return submit()
 
 
 def resubmit_message(dispatcher, message_id: str) -> dict[str, object]:
+    with dispatcher._chain_transition_lock:
+        recover_admission(dispatcher)
+        return _resubmit_message(dispatcher, message_id)
+
+
+def _resubmit_message(dispatcher, message_id):
     accepted_at = dispatcher._clock()
     plan = _plan_message_resubmission(dispatcher, message_id)
     receipt, new_message_id = _submit_plan(dispatcher, plan, accepted_at=accepted_at)
@@ -77,6 +97,12 @@ def resubmit_message(dispatcher, message_id: str) -> dict[str, object]:
 
 
 def retry_attempt(dispatcher, target: str) -> dict[str, object]:
+    with dispatcher._chain_transition_lock:
+        recover_admission(dispatcher)
+        return _retry_attempt(dispatcher, target)
+
+
+def _retry_attempt(dispatcher, target):
     if dispatcher._message_bureau is None:
         raise dispatcher._dispatch_error('retry requires message bureau support')
     accepted_at = dispatcher._clock()
@@ -107,6 +133,8 @@ def retry_attempt(dispatcher, target: str) -> dict[str, object]:
     current = dispatcher._job_store.get_latest(original_attempt.agent_name, original_attempt.job_id)
     if current is None:
         raise dispatcher._dispatch_error(f'job not found for attempt: {original_attempt.attempt_id}')
+    if is_ambiguous_handoff_decision(current.terminal_decision):
+        raise dispatcher._dispatch_error('dispatch_handoff_unknown: reconcile provider outcome before retry')
 
     retry_request = _retry_request_for_job(current)
     retry_provider_options = _retry_provider_options_for_job(current)
@@ -127,27 +155,16 @@ def retry_attempt(dispatcher, target: str) -> dict[str, object]:
         submission_id=message.submission_id,
         accepted_at=accepted_at,
     )
-    receipt = _enqueue_submitted_job(dispatcher, job, status=status, accepted_at=accepted_at)
-    attempt_id = dispatcher._message_bureau.record_retry_attempt(
-        original_attempt.message_id,
-        job,
-        accepted_at=accepted_at,
-    )
-    _append_submission_job(
-        dispatcher,
-        message.submission_id,
-        job_id=job.job_id,
-        updated_at=accepted_at,
-    )
+    attempt_id = Admission((job,), retry_message_id=original_attempt.message_id).prepare(dispatcher)
     return {
         'accepted_at': accepted_at,
         'target': target,
         'message_id': original_attempt.message_id,
         'original_attempt_id': original_attempt.attempt_id,
         'attempt_id': attempt_id,
-        'job_id': receipt.job_id,
-        'agent_name': receipt.agent_name,
-        'status': receipt.status.value,
+        'job_id': job.job_id,
+        'agent_name': job.agent_name,
+        'status': status.value,
     }
 
 

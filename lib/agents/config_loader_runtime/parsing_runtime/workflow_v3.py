@@ -13,6 +13,7 @@ from agents.models import (
     LoopCapacityConfig,
     LoopRoleProfileSpec,
     MaintenanceHeartbeatConfig,
+    ResidencyConfig,
     PermissionMode,
     ProjectConfig,
     ProviderProfileSpec,
@@ -36,7 +37,7 @@ from .provider_profiles import parse_provider_profile
 from .topology import parse_sidebar, parse_sidebar_view, parse_tool_windows
 
 
-_TOP_LEVEL_KEYS = frozenset({'version', 'workflow', 'ui', 'tool_windows', 'maintenance', 'config_ui'})
+_TOP_LEVEL_KEYS = frozenset({'version', 'workflow', 'ui', 'tool_windows', 'maintenance', 'config_ui', 'residency'})
 _FORBIDDEN_STATIC_KEYS = frozenset({'windows', 'agents', 'default_agents', 'layout', 'cmd_enabled', 'loop'})
 _WORKFLOW_KEYS = frozenset(
     {'mode', 'profile', 'entry_role', 'defaults', 'provider_defaults', 'runtime', 'resident', 'dynamic'}
@@ -116,6 +117,8 @@ def validate_v3_project_config(
     source_path: Path | None,
     project_root: Path | None,
     maintenance_heartbeat: MaintenanceHeartbeatConfig,
+    residency: ResidencyConfig | None = None,
+    history_root: Path | None = None,
 ) -> ProjectConfig:
     _validate_top_level(document)
     workflow_raw = _mapping(document.get('workflow'), path='workflow')
@@ -182,6 +185,13 @@ def validate_v3_project_config(
         profile_aliases=aliases,
     )
     agents = {name: _resident_agent_spec(role) for name, role in resident.items()}
+    from .validation import inherit_implicit_residency
+
+    agents, residency_preserved = inherit_implicit_residency(
+        agents,
+        residency=residency,
+        history_root=history_root if history_root is not None else project_root,
+    )
     loop_capacity = _compatibility_loop_capacity(workflow)
     windows = (
         WindowSpec(
@@ -213,6 +223,8 @@ def validate_v3_project_config(
             sidebar=sidebar,
             sidebar_view=sidebar_view,
             maintenance_heartbeat=maintenance_heartbeat,
+            residency=residency,
+            residency_preserved=residency_preserved,
             loop_capacity=loop_capacity,
             workflow=workflow,
             source_path=str(source_path) if source_path else None,

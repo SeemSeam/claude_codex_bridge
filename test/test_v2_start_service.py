@@ -134,10 +134,13 @@ def test_foreground_start_refreshes_sidebar_with_current_cli_when_daemon_is_reus
         'cli.services.start.load_project_config',
         lambda root: SimpleNamespace(config=object()),
     )
-    monkeypatch.setattr(
-        'cli.services.start.build_namespace_topology_plan',
-        lambda config, namespace_state=None: topology_plan,
-    )
+
+    def build_plan(config, *, ccbd_socket_path=None, project_root=None):
+        seen['plan_ccbd_socket_path'] = ccbd_socket_path
+        seen['plan_project_root'] = project_root
+        return topology_plan
+
+    monkeypatch.setattr('cli.services.start.build_namespace_topology_plan', build_plan)
     monkeypatch.setattr(
         'cli.services.start.build_backend',
         lambda factory, *, socket_path, namespace_state=None: seen.setdefault(
@@ -168,6 +171,8 @@ def test_foreground_start_refreshes_sidebar_with_current_cli_when_daemon_is_reus
     assert result == {'status': 'refreshed', 'panes': ('%7',)}
     assert seen == {
         'backend_socket': namespace.tmux_socket_path,
+        'plan_ccbd_socket_path': str(PathLayout(project_root).ccbd_socket_path),
+        'plan_project_root': str(project_root),
         'controller': controller,
         'backend': backend,
         'topology_plan': topology_plan,

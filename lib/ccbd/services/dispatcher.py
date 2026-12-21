@@ -21,6 +21,8 @@ from .dispatcher_runtime import (
     tick_jobs,
 )
 from .dispatcher_runtime.active_followups import replay_accepted_followups, request_active_followup
+from .dispatcher_runtime.admission import commit_reply, recover_admission
+from .dispatcher_runtime.residency import ResidencyCoordinator
 from .dispatcher_runtime.facade import DispatcherFacadeMixin
 from .dispatcher_runtime.facade_state import DispatcherRuntimeState, DispatcherRuntimeStateMixin
 from ccbd.api_models import (
@@ -115,7 +117,15 @@ class JobDispatcher(DispatcherRuntimeStateMixin, DispatcherFacadeMixin):
             last_restore_generated_at=None,
         )
         self._agent_lifecycle_bridge = agent_lifecycle_bridge
+        self._terminal_stack = None  # Owned only by an active transition under the chain lock.
+        self._reply_projection_pending = False
         self._rebuild_state()
+        self._residency = ResidencyCoordinator(self)
+        bind_residency = getattr(execution_service, 'bind_residency', None)
+        if callable(bind_residency):
+            # Worker-routed execution adapters ask this coordinator which Agent's jobs a worker takes.
+            bind_residency(self._residency, layout.ccbd_lease_path)
+        self._message_bureau._commit_reply = lambda reply, event: commit_reply(self, reply, event)
         cleanup_stale_execution_states(self)
 
     def submit(self, request: MessageEnvelope) -> SubmitReceipt:
@@ -123,9 +133,12 @@ class JobDispatcher(DispatcherRuntimeStateMixin, DispatcherFacadeMixin):
             return submit_jobs(self, request)
 
     def tick(self) -> tuple[JobRecord, ...]:
+        with self._chain_transition_lock:
+            recover_admission(self)
         sweep_text_artifacts_if_due(self)
         repair_callback_edges(self)
         prepare_reply_deliveries(self)
+        self._residency.reconcile()
         return tick_jobs(self)
 
     def disable_auto_reply_delivery(self) -> None:
@@ -167,6 +180,8 @@ class JobDispatcher(DispatcherRuntimeStateMixin, DispatcherFacadeMixin):
         return poll_completion_updates(self)
 
     def restore_running_jobs(self) -> tuple[JobRecord, ...]:
+        with self._chain_transition_lock:
+            recover_admission(self)
         restored = restore_running_jobs(self)
         replay_accepted_followups(self)
         return restored

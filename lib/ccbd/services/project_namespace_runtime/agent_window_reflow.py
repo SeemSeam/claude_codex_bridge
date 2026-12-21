@@ -98,6 +98,9 @@ def reflow_agent_window_fixed(
             agent_panes=agent_panes,
             total_width=total_width,
             total_height=total_height,
+            sidebar_position=str(
+                getattr(getattr(topology_window, 'sidebar', None), 'position', 'left') or 'left'
+            ),
         )
     if layout_root is None:
         return False, None
@@ -363,17 +366,31 @@ def _build_fixed_layout(
     agent_panes: tuple[_ObservedPane, ...],
     total_width: int,
     total_height: int,
+    sidebar_position: str = 'left',
 ) -> tuple[object | None, list[str]]:
     sidebar_width = sidebar.pane_width if sidebar is not None else 0
-    user_left = sidebar_width + 1 if sidebar is not None else 0
-    user_width = total_width - user_left
+    sidebar_right = str(sidebar_position or 'left') == 'right'
+    user_left = 0 if sidebar_right else sidebar_width + (1 if sidebar is not None else 0)
+    user_width = total_width - user_left - (sidebar_width + (1 if sidebar is not None else 0) if sidebar_right else 0)
     if user_width <= 0:
         return None, []
     user = _agent_layout(agent_panes, width=user_width, height=total_height, left=user_left, top=0)
     if user is None:
         return None, []
+    desired_order = [pane.pane_id for pane in _desired_agent_visual_order(agent_panes)]
     if sidebar is None:
-        return user, [pane.pane_id for pane in _desired_agent_visual_order(agent_panes)]
+        return user, desired_order
+    if sidebar_right:
+        sidebar_leaf = _LayoutLeaf(sidebar.pane_id, sidebar_width, total_height, user_width + 1, 0)
+        root = _LayoutBranch(
+            width=total_width,
+            height=total_height,
+            left=0,
+            top=0,
+            delimiter='horizontal',
+            children=(user, sidebar_leaf),
+        )
+        return root, [*desired_order, sidebar.pane_id]
     sidebar_leaf = _LayoutLeaf(sidebar.pane_id, sidebar_width, total_height, 0, 0)
     root = _LayoutBranch(
         width=total_width,
@@ -383,7 +400,7 @@ def _build_fixed_layout(
         delimiter='horizontal',
         children=(sidebar_leaf, user),
     )
-    return root, [sidebar.pane_id, *[pane.pane_id for pane in _desired_agent_visual_order(agent_panes)]]
+    return root, [sidebar.pane_id, *desired_order]
 
 
 def _agent_layout(

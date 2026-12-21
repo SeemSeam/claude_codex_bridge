@@ -80,6 +80,7 @@ def test_lifecycle_start_refresh_uses_herdr_recovery_gate() -> None:
         health="healthy",
         terminal_backend="herdr",
         herdr_auto_restore_mode="disabled",
+        runtime_ref="herdr:pane-1",
     )
     dispatcher = SimpleNamespace(
         _execution_service=object(),

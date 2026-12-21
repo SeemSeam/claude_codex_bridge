@@ -1,0 +1,66 @@
+"""What the residency panel shows for one agent, and the codes a caller may see.
+
+Everything here reads cached slot state. Nothing probes a worker, reads a record or
+schedules a run: the panel's status is a view of what the coordinator already knows.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+ALWAYS = 'always'
+MANUAL_ACTIONS = frozenset({'sleep', 'wake'})
+# A refused wake leaves the worker where it was, so a caller sees it as ``blocked``.
+_RENAMED_STATES = {'wake_blocked': 'blocked'}
+# A reason a caller may see: one short lowercase code, never a path, a pid or a message.
+_CODE = re.compile(r'[a-z][a-z0-9_]{0,63}')
+
+
+def safe_code(text: object) -> str | None:
+    """``text`` when it is a code a caller may see, else None."""
+    if isinstance(text, str) and _CODE.fullmatch(text):
+        return text
+    return None
+
+
+def blocked_reason(exc: BaseException) -> str:
+    """Why a manual operation was refused: the refusal's own code, or the error's class name."""
+    from .workers import Blocked
+
+    if isinstance(exc, Blocked):
+        return safe_code(str(exc)) or type(exc).__name__
+    return type(exc).__name__
+
+
+def mode_of(spec) -> str:
+    """The effective residency mode of one agent; one that cannot be read is reported as ``always``."""
+    from provider_backends.residency import policy
+
+    try:
+        return policy.mode(spec)
+    except Exception:
+        return ALWAYS
+
+
+def agent_payload(name: str, spec, slot, worker) -> dict[str, Any]:
+    """One agent's row: its mode, the cached state of its worker (``always`` when it has none), its manual operations."""
+    summary = worker.summary if worker is not None else {'residency_state': ALWAYS}
+    # How the last manual operation was refused outlives later observations of the same slot.
+    reason = slot.last_reason if slot.last_result == 'blocked' else safe_code(summary.get('residency_reason'))
+    payload: dict[str, Any] = {
+        'name': name,
+        'provider': str(getattr(spec, 'provider', '') or ''),
+        'mode': mode_of(spec),
+        'state': _RENAMED_STATES.get(summary['residency_state'], summary['residency_state']),
+    }
+    if reason:
+        payload['reason'] = reason
+    if slot.manual:
+        payload['pending'] = slot.manual
+    if slot.last_action:
+        payload['last_action'] = slot.last_action
+        payload['last_result'] = slot.last_result
+    return payload
+
+
+__all__ = ['ALWAYS', 'MANUAL_ACTIONS', 'agent_payload', 'blocked_reason', 'mode_of', 'safe_code']

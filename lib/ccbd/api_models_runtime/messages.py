@@ -22,8 +22,12 @@ class MessageEnvelope:
     silence_on_success: bool = False
     route_options: dict[str, Any] = field(default_factory=dict)
     body_artifact: dict[str, Any] | None = None
+    client_request_id: str | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
+        key = self.client_request_id
+        if key is not None and (not isinstance(key, str) or not key.strip() or len(key) > 256):
+            raise ValueError('invalid client_request_id')
         if not self.project_id:
             raise ValueError("project_id cannot be empty")
         if not self.to_agent:
@@ -50,6 +54,7 @@ class MessageEnvelope:
 
     def to_record(self) -> dict[str, Any]:
         return {
+            **({'client_request_id': self.client_request_id} if self.client_request_id is not None else {}),
             "project_id": self.project_id,
             "to_agent": self.to_agent,
             "from_actor": self.from_actor,

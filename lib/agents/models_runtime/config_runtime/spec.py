@@ -69,6 +69,14 @@ class AgentSpec:
     role: str | None = None
     watch_paths: tuple[str, ...] = field(default_factory=tuple)
     dispatch_disabled: bool = False
+    # Keys of ``env`` resolved from the project ``[residency]`` default at load.
+    # They reach the runtime like any env value but are never written back to
+    # config text, and they take no part in equality: an Agent compares equal
+    # whether the key was just inherited or read back from its record.
+    inherited_env_keys: tuple[str, ...] = field(default_factory=tuple, compare=False)
+    # The project's implicit ``auto`` (no table, or one that names no mode) made this Agent a
+    # worker. Provenance for the runtime only: never in a record or a signature.
+    implicit_residency: bool = field(default=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'name', normalize_agent_name(self.name))
@@ -129,6 +137,14 @@ class AgentSpec:
         object.__setattr__(self, 'env', env)
         object.__setattr__(self, 'api', normalize_agent_api(self.api))
         object.__setattr__(self, 'provider_profile', provider_profile)
+        object.__setattr__(self, 'inherited_env_keys', tuple(str(item) for item in self.inherited_env_keys))
+        object.__setattr__(self, 'implicit_residency', bool(self.implicit_residency))
+
+    def explicit_env(self) -> dict[str, str]:
+        """``env`` without the keys inherited from the project: what the config text says."""
+        if not self.inherited_env_keys:
+            return dict(self.env)
+        return {key: value for key, value in self.env.items() if key not in self.inherited_env_keys}
 
     def _normalize_model(self) -> str | None:
         if self.model is None:

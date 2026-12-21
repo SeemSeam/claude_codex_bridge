@@ -23,9 +23,6 @@ from . import (
 )
 
 
-_comm_logger = get_comm_logger("claude.comm")
-
-
 def _claude_log_reader_cls():
     from .. import comm as claude_comm_module
 
@@ -94,7 +91,7 @@ class ClaudeCommunicator:
             self.backend.send_text(self.pane_id, content)
         except Exception as exc:
             log_comm_event(
-                _comm_logger,
+                get_comm_logger("claude.comm"),
                 provider="claude",
                 direction="send",
                 endpoint=str(self.pane_id),

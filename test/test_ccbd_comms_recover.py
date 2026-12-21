@@ -217,7 +217,11 @@ def test_comms_recover_cancels_stale_running_and_starts_waiting_job(tmp_path: Pa
     assert payload['block_reason'] == 'pane_dead'
     assert payload['cancelled_old']['job_id'] == stuck
     assert payload['retried_job']['agent_name'] == 'agent1'
-    assert [job['job_id'] for job in payload['next_started']] == [waiting_1]
+    assert not payload['next_started']
+    assert dispatcher.get(waiting_1).status is JobStatus.QUEUED
+    assert dispatcher.tick() == ()
+    registry.upsert(replace(registry.get('agent1'), state=AgentState.IDLE, health='healthy', pane_state='alive'))
+    assert [job.job_id for job in dispatcher.tick()] == [waiting_1]
     assert dispatcher.get(stuck).status is JobStatus.CANCELLED
     assert dispatcher.get(waiting_1).status is JobStatus.RUNNING
     assert dispatcher.get(waiting_2).status is JobStatus.QUEUED

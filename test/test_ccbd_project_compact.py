@@ -1,11 +1,25 @@
 from __future__ import annotations
 
+from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
 
+from agents.config_loader import validate_project_config
+from agents.config_loader_runtime.io_runtime.documents import parse_config_document_text
+
 from ccbd.handlers.project_compact import build_project_compact_context_handler
 from ccbd.handlers.project_context import COMPACT_COMMANDS
+
+
+linux_only = pytest.mark.skipif(sys.platform != 'linux', reason='workers exist on Linux tmux only')
+
+
+def _loaded_agents(text: str) -> dict[str, object]:
+    path = Path('ccb.config')
+    config = validate_project_config(parse_config_document_text(text, path=path), source_path=path)
+    return dict(config.agents)
 
 
 class _Registry:
@@ -209,3 +223,33 @@ def test_compact_capability_table_covers_all_builtin_provider_keys() -> None:
         'omp': '/compact',
         'dsh': '/compact',
     }
+
+
+@linux_only
+def test_compact_blocks_auto_worker_pane_but_still_compacts_ordinary_panes(monkeypatch) -> None:
+    """A worker's pane only shows its status and reads no keyboard input, so a command typed
+    into it would be lost while looking delivered. The project ``auto`` default must refuse such
+    an Agent before any key and leave ordinary panes as before."""
+    backend = _Backend()
+    monkeypatch.setattr('ccbd.handlers.project_compact.TmuxBackend', lambda *, socket_path: backend)
+    app = _app(
+        agents=_loaded_agents('worker:codex, plain:gemini\n\n[residency]\ndefault_mode = "auto"\n'),
+        runtimes={
+            'worker': SimpleNamespace(active_pane_id='%1'),
+            'plain': SimpleNamespace(active_pane_id='%2'),
+        },
+    )
+
+    result = build_project_compact_context_handler(app)({})
+
+    assert result['status'] == 'blocked'
+    assert result['results'] == [
+        {'agent': 'worker', 'status': 'blocked', 'reason': 'residency_worker_pane'},
+        {'agent': 'plain', 'status': 'compacted', 'provider': 'gemini', 'pane_id': '%2', 'command': '/compress'},
+    ]
+    assert backend.calls == [
+        ('copy-mode-quit', '%2'),
+        ('send-keys', '-t', '%2', 'C-u'),
+        ('send-keys', '-t', '%2', '-l', '/compress'),
+        ('send-keys', '-t', '%2', 'Enter'),
+    ]

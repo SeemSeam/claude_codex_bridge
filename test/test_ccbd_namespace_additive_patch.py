@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
+import hashlib
 
 import pytest
 
@@ -13,9 +14,11 @@ from ccbd.services.project_namespace import ProjectNamespaceController
 from ccbd.services.project_namespace_runtime import (
     assert_preserved_agent_panes,
     build_namespace_topology_plan,
+    move_pane_journal,
+    move_patch_agents as move_patch_agents_module,
     snapshot_preserved_agent_panes,
 )
-from ccbd.services.project_namespace_runtime.sidebar_helper import SIDEBAR_HELPER_ID_OPTION
+from ccbd.services.project_namespace_runtime.sidebar_helper import SIDEBAR_ENV_PATH, SIDEBAR_HELPER_ID_OPTION
 from ccbd.services.project_namespace_state import ProjectNamespaceState, ProjectNamespaceStateStore
 from storage.paths import PathLayout
 from terminal_runtime.mux_backend_contract import make_capabilities, make_pane_ref
@@ -45,6 +48,35 @@ review = "agent3:codex, agent4:claude"
 [ui.sidebar]
 mode = "every_window"
 width = "15%"
+bottom_height = 20
+"""
+
+
+RIGHT_SIDEBAR_BASE_CONFIG = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex, agent2:claude"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+position = "right"
+bottom_height = 20
+"""
+
+
+ADD_RIGHT_WINDOW_CONFIG = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex, agent2:claude"
+review = "agent3:codex, agent4:claude"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+position = "right"
 bottom_height = 20
 """
 
@@ -569,6 +601,82 @@ def test_apply_add_window_creates_only_new_window_sidebar_and_agent_panes(tmp_pa
     assert backend.pane_options['%5']['@ccb_slot'] == 'agent4'
     assert {backend.pane_options[pane]['@ccb_window'] for pane in ('%3', '%4', '%5')} == {'review'}
     assert ProjectNamespaceStateStore(layout).load().layout_signature is None
+
+
+def test_apply_add_window_right_sidebar_uses_shared_contextualized_launch(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv('CCB_TMUX_THEME_PROFILE', raising=False)
+    helper = tmp_path / 'additive-sidebar-helper-bin'
+    helper.write_bytes(b'additive-sidebar-helper')
+    helper.chmod(0o755)
+    monkeypatch.setenv(SIDEBAR_ENV_PATH, str(helper))
+    current = _load_config(tmp_path / 'current-right-sidebar', RIGHT_SIDEBAR_BASE_CONFIG)
+    new = _load_config(tmp_path / 'new-right-sidebar', ADD_RIGHT_WINDOW_CONFIG)
+    project_root = _project(tmp_path / 'repo-right-sidebar', RIGHT_SIDEBAR_BASE_CONFIG)
+    layout = PathLayout(project_root)
+    backend = _PatchFakeBackend(socket_path=str(layout.ccbd_tmux_socket_path))
+    backend.add_window(layout.ccbd_tmux_session_name, 'main')
+    backend.sessions[layout.ccbd_tmux_session_name][0]['panes'].append('%2')
+    backend.pane_counter = 2
+    _seed_agent_pane(backend, '%1', project_id='proj-1', window='main', agent='agent1')
+    _seed_agent_pane(backend, '%2', project_id='proj-1', window='main', agent='agent2')
+    _store_namespace(layout, project_id='proj-1')
+    controller = ProjectNamespaceController(
+        layout,
+        'proj-1',
+        clock=lambda: '2026-05-29T00:01:00Z',
+        backend_factory=lambda socket_path=None: backend,
+    )
+    _forbid_recreate_paths(monkeypatch)
+    plan = build_reload_dry_run_plan(
+        current,
+        new,
+        project_id='proj-1',
+        current_namespace=controller.load(),
+    )
+
+    # Daemon-side apply builds executable topologies with launch context
+    # (reload_apply_namespace.topology_for), unlike descriptive patch planning.
+    result = controller.apply_reload_patch(
+        patch_plan=plan['namespace_patch_plan'],
+        old_topology=build_namespace_topology_plan(
+            current,
+            ccbd_socket_path=str(layout.ccbd_socket_path),
+            project_root=str(project_root),
+        ),
+        new_topology=build_namespace_topology_plan(
+            new,
+            ccbd_socket_path=str(layout.ccbd_socket_path),
+            project_root=str(project_root),
+        ),
+        timeout_s=0.0,
+    )
+
+    assert result.status == 'applied'
+    assert result.created_windows == ('review',)
+    assert result.sidebar_panes == {'review': '%4'}
+    assert result.agent_panes == {'agent3': '%3', 'agent4': '%5'}
+    assert '%4' in result.created_panes
+    assert result.preserved_before == {'agent1': '%1', 'agent2': '%2'}
+    assert result.preserved_after == {'agent1': '%1', 'agent2': '%2'}
+    assert backend.split_calls == [('%3', 'right', 15), ('%3', 'bottom', 50)]
+    assert backend.respawn_calls[0][0] == '%4'
+    sidebar_command = backend.respawn_calls[0][1]
+    assert sidebar_command.startswith('CCB_SIDEBAR_THEME_PROFILE=default ')
+    assert str(helper) in sidebar_command
+    assert str(layout.ccbd_socket_path) in sidebar_command
+    assert str(project_root) in sidebar_command
+    assert '--pane-window review' in sidebar_command
+    options = backend.pane_options['%4']
+    assert options['@ccb_role'] == 'sidebar'
+    assert options['@ccb_slot'] == 'sidebar:review'
+    assert options['@ccb_window'] == 'review'
+    assert options['@ccb_sidebar_instance'] == 'review'
+    assert options['@ccb_managed_by'] == 'ccbd'
+    assert options[SIDEBAR_HELPER_ID_OPTION] == (
+        f'sha256:{hashlib.sha256(b"additive-sidebar-helper").hexdigest()}'
+    )
+    assert backend.pane_options['%3']['@ccb_slot'] == 'agent3'
+    assert all('kill' not in ' '.join(call) for call in backend.tmux_calls)
 
 
 def test_apply_herdr_append_agent_uses_v2_namespace_ref_without_tmux_runner(tmp_path: Path, monkeypatch) -> None:
@@ -1840,6 +1948,739 @@ bottom_height = 20
     assert backend.pane_options['%3']['@ccb_slot'] == 'agent2'
     assert backend.pane_options['%3']['@ccb_window'] == 'main'
     assert review_sidebar not in backend.pane_options
+
+
+JOURNAL_MOVE_BACK_CURRENT = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex"
+review = "agent2:claude"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+"""
+
+
+JOURNAL_MOVE_BACK_NEW = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex, agent2:claude"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+"""
+
+
+def _build_move_journal_fixture(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    name: str,
+    current_text: str,
+    new_text: str,
+    setup_windows,
+) -> tuple[PathLayout, _PatchFakeBackend, ProjectNamespaceController]:
+    current = _load_config(tmp_path / f'{name}-current', current_text)
+    new = _load_config(tmp_path / f'{name}-new', new_text)
+    layout = PathLayout(_project(tmp_path / f'repo-{name}', current_text))
+    backend = _PatchFakeBackend(socket_path=str(layout.ccbd_tmux_socket_path))
+    setup_windows(backend, layout)
+    _store_namespace(layout, project_id='proj-1')
+    controller = ProjectNamespaceController(layout, 'proj-1', backend_factory=lambda socket_path=None: backend)
+    _forbid_recreate_paths(monkeypatch, allow_kill_window=True)
+    return layout, backend, controller
+
+
+def _journal_patch(controller, current, new, *, journal):
+    plan = build_reload_dry_run_plan(current, new, project_id='proj-1', current_namespace=controller.load())
+    return controller.apply_reload_patch(
+        patch_plan=plan['namespace_patch_plan'],
+        old_topology=build_namespace_topology_plan(current),
+        new_topology=build_namespace_topology_plan(new),
+        timeout_s=0.0,
+        move_pane_journal=journal,
+    )
+
+
+def _inject_identity_failure(monkeypatch, *, target_pane_id: str) -> None:
+    real_identity = move_patch_agents_module.apply_pane_identity
+
+    def _failing_identity(backend, *, pane_id: str, **kwargs):
+        if pane_id == target_pane_id:
+            raise RuntimeError('injected identity failure')
+        return real_identity(backend, pane_id=pane_id, **kwargs)
+
+    monkeypatch.setattr(move_patch_agents_module, 'apply_pane_identity', _failing_identity)
+
+
+def test_apply_move_agent_back_with_journal_keeps_source_until_commit(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    def _setup(backend: _PatchFakeBackend, layout: PathLayout) -> None:
+        backend.add_window(layout.ccbd_tmux_session_name, 'main')
+        backend.add_window(layout.ccbd_tmux_session_name, 'review')
+        backend.sessions[layout.ccbd_tmux_session_name][1]['panes'].append('%3')
+        backend.pane_counter = 3
+        backend.sessions[layout.ccbd_tmux_session_name][0]['panes'].append('%4')
+        backend.pane_counter = 4
+        _seed_agent_pane(backend, '%1', project_id='proj-1', window='main', agent='agent1')
+        _seed_sidebar_pane(backend, '%4', project_id='proj-1', window='main')
+        _seed_sidebar_pane(backend, '%2', project_id='proj-1', window='review')
+        _seed_agent_pane(backend, '%3', project_id='proj-1', window='review', agent='agent2')
+
+    layout, backend, controller = _build_move_journal_fixture(
+        tmp_path,
+        monkeypatch,
+        name='journal-move-back',
+        current_text=JOURNAL_MOVE_BACK_CURRENT,
+        new_text=JOURNAL_MOVE_BACK_NEW,
+        setup_windows=_setup,
+    )
+    current = _load_config(tmp_path / 'journal-move-back-current', JOURNAL_MOVE_BACK_CURRENT)
+    new = _load_config(tmp_path / 'journal-move-back-new', JOURNAL_MOVE_BACK_NEW)
+    journal = move_pane_journal(
+        controller,
+        old_topology=build_namespace_topology_plan(current),
+        new_topology=build_namespace_topology_plan(new),
+    )
+
+    result = _journal_patch(controller, current, new, journal=journal)
+
+    assert result.status == 'applied'
+    assert result.moved_agents == {'agent2': '%3'}
+    assert result.moved_agent_windows == {'agent2': 'main'}
+    assert result.removed_windows == ()
+    session_records = backend.sessions[layout.ccbd_tmux_session_name]
+    assert [record['name'] for record in session_records] == ['main', 'review']
+    assert session_records[0]['panes'] == ['%1', '%3', '%4']
+    assert session_records[1]['panes'] == ['%2']
+    assert backend.pane_options['%3']['@ccb_window'] == 'main'
+    assert backend.pane_options['%3']['@ccb_slot'] == 'agent2'
+
+    summary = journal.commit()
+
+    assert summary['attempted'] is True
+    assert summary['complete'] is True
+    assert summary['conflicts'] == []
+    assert summary['errors'] == []
+    assert 'retired_source:review' in summary['actions']
+    assert 'killed_remaining_pane:review:%2' in summary['actions']
+    assert 'window:review:@2' in summary['removed_artifacts']
+    session_records = backend.sessions[layout.ccbd_tmux_session_name]
+    assert [record['name'] for record in session_records] == ['main', 'review']
+    assert session_records[1]['panes'] == []
+    assert '%2' not in backend.pane_options
+    assert backend.pane_options['%3']['@ccb_slot'] == 'agent2'
+    assert backend.pane_options['%3']['@ccb_window'] == 'main'
+    assert journal.commit() == summary
+
+
+def test_apply_move_agent_back_journal_abort_restores_pane_and_identity(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    def _setup(backend: _PatchFakeBackend, layout: PathLayout) -> None:
+        backend.add_window(layout.ccbd_tmux_session_name, 'main')
+        backend.add_window(layout.ccbd_tmux_session_name, 'review')
+        backend.sessions[layout.ccbd_tmux_session_name][1]['panes'].append('%3')
+        backend.pane_counter = 3
+        backend.sessions[layout.ccbd_tmux_session_name][0]['panes'].append('%4')
+        backend.pane_counter = 4
+        _seed_agent_pane(backend, '%1', project_id='proj-1', window='main', agent='agent1')
+        _seed_sidebar_pane(backend, '%4', project_id='proj-1', window='main')
+        _seed_sidebar_pane(backend, '%2', project_id='proj-1', window='review')
+        _seed_agent_pane(backend, '%3', project_id='proj-1', window='review', agent='agent2')
+
+    layout, backend, controller = _build_move_journal_fixture(
+        tmp_path,
+        monkeypatch,
+        name='journal-move-back-abort',
+        current_text=JOURNAL_MOVE_BACK_CURRENT,
+        new_text=JOURNAL_MOVE_BACK_NEW,
+        setup_windows=_setup,
+    )
+    current = _load_config(tmp_path / 'journal-move-back-abort-current', JOURNAL_MOVE_BACK_CURRENT)
+    new = _load_config(tmp_path / 'journal-move-back-abort-new', JOURNAL_MOVE_BACK_NEW)
+    _inject_identity_failure(monkeypatch, target_pane_id='%3')
+    journal = move_pane_journal(
+        controller,
+        old_topology=build_namespace_topology_plan(current),
+        new_topology=build_namespace_topology_plan(new),
+    )
+
+    result = _journal_patch(controller, current, new, journal=journal)
+
+    assert result.status == 'failed'
+    assert result.moved_agents == {}
+
+    summary = journal.rollback()
+
+    assert summary['attempted'] is True
+    assert summary['complete'] is True
+    assert summary['conflicts'] == []
+    assert summary['errors'] == []
+    assert summary['restored_agents'] == ['agent2']
+    assert 'move_back:agent2' in summary['actions']
+    assert summary.get('topology_recreate_reason') is None
+    session_records = backend.sessions[layout.ccbd_tmux_session_name]
+    assert [record['name'] for record in session_records] == ['main', 'review']
+    assert session_records[1]['panes'] == ['%2', '%3']
+    assert session_records[0]['panes'] == ['%1', '%4']
+    assert backend.pane_options['%3']['@ccb_window'] == 'review'
+    assert backend.pane_options['%3']['@ccb_slot'] == 'agent2'
+    assert backend.pane_options['%3']['@ccb_role'] == 'agent'
+    assert backend.pane_options['%3']['@ccb_namespace_epoch'] == '3'
+    assert ('move-pane', '-h', '-s', '%3', '-t', '%2') in backend.tmux_calls
+    assert not any(call[0] == 'kill-window' for call in backend.tmux_calls)
+    assert not any(call[:3] == ('kill-pane', '-t', '%2') for call in backend.tmux_calls)
+    assert journal.rollback() == summary
+
+
+def test_apply_move_batch_journal_rollback_reverses_in_reverse_order(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    current_text = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex"
+review = "agent2:claude, agent3:codex"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+"""
+    new_text = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex, agent2:claude, agent3:codex"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+"""
+
+    def _setup(backend: _PatchFakeBackend, layout: PathLayout) -> None:
+        backend.add_window(layout.ccbd_tmux_session_name, 'main')
+        backend.add_window(layout.ccbd_tmux_session_name, 'review')
+        backend.sessions[layout.ccbd_tmux_session_name][1]['panes'].extend(['%3', '%4'])
+        backend.pane_counter = 4
+        backend.sessions[layout.ccbd_tmux_session_name][0]['panes'].append('%5')
+        backend.pane_counter = 5
+        _seed_agent_pane(backend, '%1', project_id='proj-1', window='main', agent='agent1')
+        _seed_sidebar_pane(backend, '%5', project_id='proj-1', window='main')
+        _seed_sidebar_pane(backend, '%2', project_id='proj-1', window='review')
+        _seed_agent_pane(backend, '%3', project_id='proj-1', window='review', agent='agent2')
+        _seed_agent_pane(backend, '%4', project_id='proj-1', window='review', agent='agent3')
+
+    layout, backend, controller = _build_move_journal_fixture(
+        tmp_path,
+        monkeypatch,
+        name='journal-batch-abort',
+        current_text=current_text,
+        new_text=new_text,
+        setup_windows=_setup,
+    )
+    current = _load_config(tmp_path / 'journal-batch-abort-current', current_text)
+    new = _load_config(tmp_path / 'journal-batch-abort-new', new_text)
+    real_move = move_patch_agents_module.move_pane
+
+    def _failing_move(backend, *, source_pane, anchor_pane, direction, timeout_s=None):
+        if source_pane == '%4':
+            raise RuntimeError('injected move failure')
+        return real_move(backend, source_pane=source_pane, anchor_pane=anchor_pane, direction=direction, timeout_s=timeout_s)
+
+    monkeypatch.setattr(move_patch_agents_module, 'move_pane', _failing_move)
+    journal = move_pane_journal(
+        controller,
+        old_topology=build_namespace_topology_plan(current),
+        new_topology=build_namespace_topology_plan(new),
+    )
+
+    result = _journal_patch(controller, current, new, journal=journal)
+
+    assert result.status == 'failed'
+
+    summary = journal.rollback()
+
+    assert summary['complete'] is True
+    assert summary['conflicts'] == []
+    assert summary['restored_agents'] == ['agent3', 'agent2']
+    actions = summary['actions']
+    assert actions.index('already_home:agent3') < actions.index('move_back:agent2')
+    session_records = backend.sessions[layout.ccbd_tmux_session_name]
+    assert session_records[1]['panes'] == ['%2', '%3', '%4']
+    assert session_records[0]['panes'] == ['%1', '%5']
+    assert backend.pane_options['%3']['@ccb_window'] == 'review'
+    assert backend.pane_options['%4']['@ccb_window'] == 'review'
+    assert backend.pane_options['%3']['@ccb_slot'] == 'agent2'
+    assert backend.pane_options['%4']['@ccb_slot'] == 'agent3'
+
+
+def test_apply_move_to_new_window_journal_rollback_removes_created_destination(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    current_text = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex, agent2:claude"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+"""
+    new_text = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex"
+lounge = "agent2:claude"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+"""
+
+    def _setup(backend: _PatchFakeBackend, layout: PathLayout) -> None:
+        backend.add_window(layout.ccbd_tmux_session_name, 'main')
+        backend.sessions[layout.ccbd_tmux_session_name][0]['panes'].extend(['%2', '%3'])
+        backend.pane_counter = 3
+        _seed_agent_pane(backend, '%1', project_id='proj-1', window='main', agent='agent1')
+        _seed_sidebar_pane(backend, '%2', project_id='proj-1', window='main')
+        _seed_agent_pane(backend, '%3', project_id='proj-1', window='main', agent='agent2')
+
+    layout, backend, controller = _build_move_journal_fixture(
+        tmp_path,
+        monkeypatch,
+        name='journal-new-dest-abort',
+        current_text=current_text,
+        new_text=new_text,
+        setup_windows=_setup,
+    )
+    current = _load_config(tmp_path / 'journal-new-dest-abort-current', current_text)
+    new = _load_config(tmp_path / 'journal-new-dest-abort-new', new_text)
+    _inject_identity_failure(monkeypatch, target_pane_id='%3')
+    journal = move_pane_journal(
+        controller,
+        old_topology=build_namespace_topology_plan(current),
+        new_topology=build_namespace_topology_plan(new),
+    )
+
+    result = _journal_patch(controller, current, new, journal=journal)
+
+    assert result.status == 'failed'
+    assert result.created_windows == ('lounge',)
+
+    summary = journal.rollback()
+
+    assert summary['complete'] is True
+    assert summary['conflicts'] == []
+    assert summary['restored_agents'] == ['agent2']
+    assert 'window:lounge:@2' in summary['removed_artifacts']
+    assert [record['name'] for record in backend.sessions[layout.ccbd_tmux_session_name]] == ['main']
+    session_record = backend.sessions[layout.ccbd_tmux_session_name][0]
+    assert sorted(session_record['panes']) == ['%1', '%2', '%3']
+    assert backend.pane_options['%3']['@ccb_window'] == 'main'
+    assert backend.pane_options['%3']['@ccb_slot'] == 'agent2'
+
+
+def test_apply_move_to_new_window_journal_failed_inverse_preserves_worker_and_destination(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    current_text = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex, agent2:claude"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+"""
+    new_text = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex"
+lounge = "agent2:claude"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+"""
+
+    def _setup(backend: _PatchFakeBackend, layout: PathLayout) -> None:
+        backend.add_window(layout.ccbd_tmux_session_name, 'main')
+        backend.sessions[layout.ccbd_tmux_session_name][0]['panes'].extend(['%2', '%3'])
+        backend.pane_counter = 3
+        _seed_agent_pane(backend, '%1', project_id='proj-1', window='main', agent='agent1')
+        _seed_sidebar_pane(backend, '%2', project_id='proj-1', window='main')
+        _seed_agent_pane(backend, '%3', project_id='proj-1', window='main', agent='agent2')
+
+    layout, backend, controller = _build_move_journal_fixture(
+        tmp_path,
+        monkeypatch,
+        name='journal-new-dest-failed-inverse',
+        current_text=current_text,
+        new_text=new_text,
+        setup_windows=_setup,
+    )
+    current = _load_config(tmp_path / 'journal-new-dest-failed-inverse-current', current_text)
+    new = _load_config(tmp_path / 'journal-new-dest-failed-inverse-new', new_text)
+    journal = move_pane_journal(
+        controller,
+        old_topology=build_namespace_topology_plan(current),
+        new_topology=build_namespace_topology_plan(new),
+    )
+
+    result = _journal_patch(controller, current, new, journal=journal)
+    assert result.status == 'applied'
+
+    # The created destination's captured evidence now includes the moved pane
+    # itself (it physically sits there with full agent metadata): exactly the
+    # metadata-match trap. Sabotage the inverse by destroying the restore
+    # anchor so the mover must stay stranded in the destination.
+    session_records = backend.sessions[layout.ccbd_tmux_session_name]
+    session_records[0]['panes'].remove('%1')
+    backend.pane_options.pop('%1', None)
+
+    summary = journal.rollback()
+
+    assert summary['complete'] is False
+    assert 'restore_anchor_missing:agent2:main' in summary['conflicts']
+    assert summary['restored_agents'] == []
+    assert any(
+        conflict.startswith('created_window_retained_unexpected_pane:lounge:%3')
+        for conflict in summary['conflicts']
+    )
+    assert 'window:lounge:@2' not in summary['removed_artifacts']
+    assert [record['name'] for record in session_records] == ['main', 'lounge']
+    assert sorted(session_records[1]['panes']) == ['%3', '%4']
+    assert backend.pane_options['%3']['@ccb_window'] == 'lounge'
+    assert backend.pane_options['%3']['@ccb_slot'] == 'agent2'
+    assert backend.pane_options['%3']['@ccb_role'] == 'agent'
+    assert backend.pane_options['%3']['@ccb_namespace_epoch'] == '3'
+    assert backend.pane_options['%4']['@ccb_role'] == 'sidebar'
+    assert not any(call[:3] == ('kill-pane', '-t', '%3') for call in backend.tmux_calls)
+    assert not any(call[0] == 'kill-window' and 'lounge' in call[2] for call in backend.tmux_calls)
+
+
+def test_apply_move_journal_rollback_reports_missing_anchor_conflict(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    def _setup(backend: _PatchFakeBackend, layout: PathLayout) -> None:
+        backend.add_window(layout.ccbd_tmux_session_name, 'main')
+        backend.add_window(layout.ccbd_tmux_session_name, 'review')
+        backend.sessions[layout.ccbd_tmux_session_name][1]['panes'].append('%3')
+        backend.pane_counter = 3
+        backend.sessions[layout.ccbd_tmux_session_name][0]['panes'].append('%4')
+        backend.pane_counter = 4
+        _seed_agent_pane(backend, '%1', project_id='proj-1', window='main', agent='agent1')
+        _seed_sidebar_pane(backend, '%4', project_id='proj-1', window='main')
+        _seed_sidebar_pane(backend, '%2', project_id='proj-1', window='review')
+        _seed_agent_pane(backend, '%3', project_id='proj-1', window='review', agent='agent2')
+
+    layout, backend, controller = _build_move_journal_fixture(
+        tmp_path,
+        monkeypatch,
+        name='journal-missing-anchor',
+        current_text=JOURNAL_MOVE_BACK_CURRENT,
+        new_text=JOURNAL_MOVE_BACK_NEW,
+        setup_windows=_setup,
+    )
+    current = _load_config(tmp_path / 'journal-missing-anchor-current', JOURNAL_MOVE_BACK_CURRENT)
+    new = _load_config(tmp_path / 'journal-missing-anchor-new', JOURNAL_MOVE_BACK_NEW)
+    journal = move_pane_journal(
+        controller,
+        old_topology=build_namespace_topology_plan(current),
+        new_topology=build_namespace_topology_plan(new),
+    )
+
+    result = _journal_patch(controller, current, new, journal=journal)
+    assert result.status == 'applied'
+
+    session_records = backend.sessions[layout.ccbd_tmux_session_name]
+    session_records[1]['panes'].remove('%2')
+    backend.pane_options.pop('%2', None)
+
+    summary = journal.rollback()
+
+    assert summary['complete'] is False
+    assert 'restore_anchor_missing:agent2:review' in summary['conflicts']
+    assert summary['restored_agents'] == []
+    forward_moves = [call for call in backend.tmux_calls if call[0] == 'move-pane']
+    assert forward_moves == [('move-pane', '-v', '-s', '%3', '-t', '%1')]
+    assert session_records[1]['name'] == 'review'
+    assert session_records[0]['panes'] == ['%1', '%3', '%4']
+
+
+def test_apply_move_journal_commit_reports_unexpected_remaining_pane(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    def _setup(backend: _PatchFakeBackend, layout: PathLayout) -> None:
+        backend.add_window(layout.ccbd_tmux_session_name, 'main')
+        backend.add_window(layout.ccbd_tmux_session_name, 'review')
+        backend.sessions[layout.ccbd_tmux_session_name][1]['panes'].append('%3')
+        backend.pane_counter = 3
+        backend.sessions[layout.ccbd_tmux_session_name][0]['panes'].append('%4')
+        backend.pane_counter = 4
+        _seed_agent_pane(backend, '%1', project_id='proj-1', window='main', agent='agent1')
+        _seed_sidebar_pane(backend, '%4', project_id='proj-1', window='main')
+        _seed_sidebar_pane(backend, '%2', project_id='proj-1', window='review')
+        _seed_agent_pane(backend, '%3', project_id='proj-1', window='review', agent='agent2')
+
+    layout, backend, controller = _build_move_journal_fixture(
+        tmp_path,
+        monkeypatch,
+        name='journal-unexpected-pane',
+        current_text=JOURNAL_MOVE_BACK_CURRENT,
+        new_text=JOURNAL_MOVE_BACK_NEW,
+        setup_windows=_setup,
+    )
+    current = _load_config(tmp_path / 'journal-unexpected-pane-current', JOURNAL_MOVE_BACK_CURRENT)
+    new = _load_config(tmp_path / 'journal-unexpected-pane-new', JOURNAL_MOVE_BACK_NEW)
+    journal = move_pane_journal(
+        controller,
+        old_topology=build_namespace_topology_plan(current),
+        new_topology=build_namespace_topology_plan(new),
+    )
+
+    result = _journal_patch(controller, current, new, journal=journal)
+    assert result.status == 'applied'
+
+    session_records = backend.sessions[layout.ccbd_tmux_session_name]
+    session_records[1]['panes'].append('%9')
+    backend.pane_options['%9'] = {
+        '@ccb_project_id': 'other-proj',
+        '@ccb_role': 'tool',
+        '@ccb_slot': 'tool:x',
+        '@ccb_window': 'review',
+        '@ccb_managed_by': 'other',
+        '@ccb_namespace_epoch': '9',
+    }
+
+    summary = journal.commit()
+
+    assert summary['complete'] is False
+    assert 'unexpected_remaining_panes:review' in summary['conflicts']
+    assert session_records[1]['panes'] == ['%2', '%9']
+    assert backend.pane_options['%9']['@ccb_project_id'] == 'other-proj'
+    assert not any(call[:3] == ('kill-pane', '-t', '%9') for call in backend.tmux_calls)
+
+
+JOURNAL_TEMP_ANCHOR_CURRENT = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex"
+review = "agent2:claude"
+
+[ui.sidebar]
+mode = "off"
+width = "15%"
+bottom_height = 20
+"""
+
+
+JOURNAL_TEMP_ANCHOR_NEW = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex, agent2:claude"
+
+[ui.sidebar]
+mode = "off"
+width = "15%"
+bottom_height = 20
+"""
+
+
+def test_apply_move_from_sidebarless_window_creates_temporary_anchor_until_commit(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    def _setup(backend: _PatchFakeBackend, layout: PathLayout) -> None:
+        backend.add_window(layout.ccbd_tmux_session_name, 'main')
+        backend.add_window(layout.ccbd_tmux_session_name, 'review')
+        _seed_agent_pane(backend, '%1', project_id='proj-1', window='main', agent='agent1')
+        _seed_agent_pane(backend, '%2', project_id='proj-1', window='review', agent='agent2')
+
+    layout, backend, controller = _build_move_journal_fixture(
+        tmp_path,
+        monkeypatch,
+        name='journal-temp-anchor',
+        current_text=JOURNAL_TEMP_ANCHOR_CURRENT,
+        new_text=JOURNAL_TEMP_ANCHOR_NEW,
+        setup_windows=_setup,
+    )
+    current = _load_config(tmp_path / 'journal-temp-anchor-current', JOURNAL_TEMP_ANCHOR_CURRENT)
+    new = _load_config(tmp_path / 'journal-temp-anchor-new', JOURNAL_TEMP_ANCHOR_NEW)
+    journal = move_pane_journal(
+        controller,
+        old_topology=build_namespace_topology_plan(current),
+        new_topology=build_namespace_topology_plan(new),
+    )
+
+    result = _journal_patch(controller, current, new, journal=journal)
+
+    assert result.status == 'applied'
+    session_records = backend.sessions[layout.ccbd_tmux_session_name]
+    assert session_records[1]['panes'] == ['%3']
+    assert backend.pane_options['%3']['@ccb_role'] == 'anchor'
+    assert backend.pane_options['%3']['@ccb_slot'] == 'anchor:review'
+    assert backend.pane_options['%3']['@ccb_window'] == 'review'
+    assert session_records[0]['panes'] == ['%1', '%2']
+
+    summary = journal.commit()
+
+    assert summary['attempted'] is True
+    assert summary['complete'] is True
+    assert summary['conflicts'] == []
+    assert 'retired_source:review' in summary['actions']
+    assert 'pane:%3' in summary['removed_artifacts']
+    assert 'window:review:@2' in summary['removed_artifacts']
+    assert session_records[1]['panes'] == []
+    assert '%3' not in backend.pane_options
+
+
+def test_apply_move_from_sidebarless_window_journal_abort_removes_temporary_anchor(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    def _setup(backend: _PatchFakeBackend, layout: PathLayout) -> None:
+        backend.add_window(layout.ccbd_tmux_session_name, 'main')
+        backend.add_window(layout.ccbd_tmux_session_name, 'review')
+        _seed_agent_pane(backend, '%1', project_id='proj-1', window='main', agent='agent1')
+        _seed_agent_pane(backend, '%2', project_id='proj-1', window='review', agent='agent2')
+
+    layout, backend, controller = _build_move_journal_fixture(
+        tmp_path,
+        monkeypatch,
+        name='journal-temp-anchor-abort',
+        current_text=JOURNAL_TEMP_ANCHOR_CURRENT,
+        new_text=JOURNAL_TEMP_ANCHOR_NEW,
+        setup_windows=_setup,
+    )
+    current = _load_config(tmp_path / 'journal-temp-anchor-abort-current', JOURNAL_TEMP_ANCHOR_CURRENT)
+    new = _load_config(tmp_path / 'journal-temp-anchor-abort-new', JOURNAL_TEMP_ANCHOR_NEW)
+    _inject_identity_failure(monkeypatch, target_pane_id='%2')
+    journal = move_pane_journal(
+        controller,
+        old_topology=build_namespace_topology_plan(current),
+        new_topology=build_namespace_topology_plan(new),
+    )
+
+    result = _journal_patch(controller, current, new, journal=journal)
+    assert result.status == 'failed'
+
+    summary = journal.rollback()
+
+    assert summary['complete'] is True
+    assert summary['conflicts'] == []
+    assert summary['restored_agents'] == ['agent2']
+    assert 'pane:%3' in summary['removed_artifacts']
+    session_records = backend.sessions[layout.ccbd_tmux_session_name]
+    assert session_records[1]['panes'] == ['%2']
+    assert session_records[0]['panes'] == ['%1']
+    assert backend.pane_options['%2']['@ccb_window'] == 'review'
+    assert backend.pane_options['%2']['@ccb_slot'] == 'agent2'
+    assert '%3' not in backend.pane_options
+    assert summary.get('topology_recreate_reason') is None
+
+
+def test_apply_partial_move_journal_rollback_uses_retained_agent_anchor(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    current_text = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex"
+review = "agent2:claude, agent3:codex"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+"""
+    new_text = """version = 2
+entry_window = "main"
+
+[windows]
+main = "agent1:codex, agent3:codex"
+review = "agent2:claude"
+
+[ui.sidebar]
+mode = "every_window"
+width = "15%"
+bottom_height = 20
+"""
+
+    def _setup(backend: _PatchFakeBackend, layout: PathLayout) -> None:
+        backend.add_window(layout.ccbd_tmux_session_name, 'main')
+        backend.add_window(layout.ccbd_tmux_session_name, 'review')
+        backend.sessions[layout.ccbd_tmux_session_name][1]['panes'].extend(['%3', '%4'])
+        backend.pane_counter = 4
+        backend.sessions[layout.ccbd_tmux_session_name][0]['panes'].append('%5')
+        backend.pane_counter = 5
+        _seed_agent_pane(backend, '%1', project_id='proj-1', window='main', agent='agent1')
+        _seed_sidebar_pane(backend, '%5', project_id='proj-1', window='main')
+        _seed_sidebar_pane(backend, '%2', project_id='proj-1', window='review')
+        _seed_agent_pane(backend, '%3', project_id='proj-1', window='review', agent='agent2')
+        _seed_agent_pane(backend, '%4', project_id='proj-1', window='review', agent='agent3')
+
+    layout, backend, controller = _build_move_journal_fixture(
+        tmp_path,
+        monkeypatch,
+        name='journal-partial-move',
+        current_text=current_text,
+        new_text=new_text,
+        setup_windows=_setup,
+    )
+    current = _load_config(tmp_path / 'journal-partial-move-current', current_text)
+    new = _load_config(tmp_path / 'journal-partial-move-new', new_text)
+    _inject_identity_failure(monkeypatch, target_pane_id='%4')
+    journal = move_pane_journal(
+        controller,
+        old_topology=build_namespace_topology_plan(current),
+        new_topology=build_namespace_topology_plan(new),
+    )
+
+    result = _journal_patch(controller, current, new, journal=journal)
+    assert result.status == 'failed'
+
+    summary = journal.rollback()
+
+    assert summary['complete'] is True
+    assert summary['conflicts'] == []
+    assert summary['restored_agents'] == ['agent3']
+    session_records = backend.sessions[layout.ccbd_tmux_session_name]
+    assert session_records[1]['panes'] == ['%2', '%3', '%4']
+    assert session_records[0]['panes'] == ['%1', '%5']
+    assert backend.pane_options['%4']['@ccb_window'] == 'review'
+    assert backend.pane_options['%4']['@ccb_slot'] == 'agent3'
+    assert backend.pane_options['%3']['@ccb_window'] == 'review'
 
 
 def test_apply_add_tool_window_creates_tool_window_sidebar_and_tool_pane(

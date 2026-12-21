@@ -10,6 +10,7 @@ def build_submit_handler(dispatcher):
         started = monotonic()
         envelope = MessageEnvelope(
             project_id=payload['project_id'],
+            client_request_id=payload.get('client_request_id'),
             to_agent=payload['to_agent'],
             from_actor=payload['from_actor'],
             body=payload['body'],

@@ -14,6 +14,7 @@ import threading
 import time
 import webbrowser
 from dataclasses import dataclass, replace
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,7 +37,27 @@ from cli.services.config_restart_intent import (
     discard_config_restart_intent_for_digest,
     record_config_restart_intent,
 )
+from cli.services.config_ui_residency import (
+    ResidencyDaemonUnavailable,
+    request_project_residency,
+    residency_editor_payload,
+    residency_mode_switches,
+    residency_request_parameters,
+    residency_restart_changes,
+    residency_switch_blockers,
+    residency_switch_suspects,
+    residency_switch_detail,
+    sanitize_residency_payload,
+)
 from cli.services.config_ui_settings import resolve_config_ui_settings
+from cli.services.history_projects import (
+    CURRENT_PROJECT_KEY,
+    EPHEMERAL_TOKEN_SOURCE,
+    HISTORY_PROJECTS_ENV,
+    HISTORY_REGISTERED_VALUE,
+    HistoryProjectCatalog,
+    resolve_history_project_catalog,
+)
 from platforms.windows.herdr.surface import herdr_surface_projection_from_namespace_state
 from cli.services.theme import set_theme_preference, theme_preference_payload
 from platforms.windows.herdr.ccbd_surface_projection import herdr_surface_projection_passes_gate
@@ -46,6 +67,7 @@ from provider_core.source_home import current_provider_source_home
 from provider_model_shortcuts import supported_provider_model_shortcuts
 from provider_profiles import supported_provider_api_shortcuts, validate_provider_runtime_home_uniqueness
 from provider_thinking_shortcuts import provider_thinking_levels
+from provider_backends.residency import policy as residency_policy
 
 
 DEFAULT_IDLE_TIMEOUT_S = 30 * 60
@@ -56,6 +78,113 @@ _CAPABILITIES_CLI_MODELS_RETRY_S = 0.5
 _PROFILE_NAME_PATTERN = re.compile(r'^[A-Za-z][A-Za-z0-9_.-]{0,63}$')
 _CONFIG_UI_RELATIVE_PATH = Path('assets/config_ui/index.html')
 _ASTRA_REASONING_LEVELS = ('low', 'medium', 'high', 'xhigh', 'max')
+_ALLOWED_HISTORY_RETENTION_DAYS = frozenset({7, 30, 90})
+_PREVIEW_DISCOVERY_REASONS = frozenset({
+    'identity_symlink', 'identity_unreadable', 'identity_corrupt', 'identity_relocated', 'identity_conflict',
+    'runtime_ref_symlink', 'runtime_ref_unreadable', 'runtime_ref_invalid', 'runtime_ref_conflict', 'runtime_ref_missing',
+    'runtime_root_symlink', 'runtime_root_invalid', 'runtime_root_overlap', 'runtime_root_missing',
+    'runtime_root_unsafe', 'runtime_root_unreadable', 'runtime_marker_missing', 'runtime_marker_symlink',
+    'runtime_marker_unreadable', 'runtime_marker_invalid', 'runtime_marker_conflict',
+})
+_CLEANUP_PREVIEW_ISO_TS_RE = re.compile(
+    r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$'
+)
+_CLEANUP_PREVIEW_COVERAGES = frozenset({'complete', 'partial', 'unsupported'})
+_CLEANUP_SELECTION_MAX_BODY_BYTES = 4096
+_CLEANUP_SELECTION_TOKEN_TTL_S = 120.0
+_CLEANUP_SELECTION_HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
+_CLEANUP_SELECTION_ALLOWED_CATEGORIES = frozenset({
+    'claude_tool_cache',
+    'gemini_tool_cache',
+    'claude_version_cache',
+    'pane_crash_log',
+})
+_TREE_PATHS = frozenset('/api/storage/tree/' + action for action in (
+    'overview', 'plan', 'scan', 'review', 'cancel', 'execute', 'pin', 'authorize', 'settings', 'snooze',
+))
+_MEMORY_PROJECTS_PATH = '/api/resources/memory-projects'
+_RESIDENCY_PATH = '/api/residency'
+_STRICT_POST_PATHS = _TREE_PATHS | {
+    _MEMORY_PROJECTS_PATH, _RESIDENCY_PATH, '/api/resources/cleanup-review', '/api/resources/cleanup-execute',
+}
+_ALLOWED_STORAGE_VALUE_ERROR_CODES = frozenset({
+    'invalid_cwd',
+    'invalid_project_path',
+    'invalid_project_scope',
+    'project_anchor_not_found',
+    'project_anchor_invalid',
+    'project_anchor_symlink',
+    'workspace_binding_symlink',
+    'workspace_binding_invalid',
+    'invalid_retention_days',
+    'invalid_agent',
+    'unknown_agent',
+    'invalid_preview_id',
+    'invalid_candidate_ids',
+    'invalid_history_mode',
+    'invalid_keep_last',
+    'invalid_history_provider',
+    'history_confirmation_mismatch',
+    'history_incomplete_selection',
+    'invalid_selection',
+})
+_ALLOWED_STORAGE_RUNTIME_ERROR_CODES = frozenset({
+    'project_identity_missing',
+    'project_identity_conflict',
+    'project_identity_relocated',
+    'project_identity_untrusted',
+    'project_runtime_untrusted',
+    'project_binding_mismatch',
+    'project_untrusted',
+    'daemon_running',
+    'daemon_inspection_failed',
+    'pending_jobs_exist',
+    'agent_active',
+    'stop_intent_missing',
+    'daemon_socket_present',
+    'pending_queue_items',
+    'active_executions_exist',
+    'pending_delivery',
+    'ledger_corrupt',
+    'metadata_project_mismatch',
+    'metadata_symlink',
+    'permission_denied',
+    'incomplete_evidence',
+    'agent_state_corrupt',
+    'hibernation_reference_active',
+    'native_session_unverifiable',
+    'platform_unsupported',
+    'hardlink_not_allowed',
+    'missing_session_binding',
+    'corrupt_session_binding',
+    'codex_lineage_unverifiable',
+    'codex_archive_unverifiable',
+    'symlink_detected',
+    'scan_incomplete',
+    'preview_not_found',
+    'preview_expired',
+    'candidate_not_in_preview',
+    'preview_preflight_changed',
+    'candidate_modified_or_missing',
+    'history_clear_limit',
+    'stale',
+})
+
+_HISTORY_POST_PATHS = frozenset({
+    '/api/storage/history/scan',
+    '/api/storage/history/preview',
+    '/api/storage/history/cleanup',
+})
+_HISTORY_POLICY_FIELDS = ('mode', 'retention_days', 'keep_last', 'provider')
+_HISTORY_EXTENDED_PREVIEW_FIELDS = frozenset({'project', 'mode', 'keep_last', 'provider'})
+_HISTORY_POLICY_ERROR_CODES = frozenset({
+    'invalid_history_mode',
+    'invalid_retention_days',
+    'invalid_keep_last',
+    'invalid_history_provider',
+})
+_HISTORY_PROJECT_KEY_RE = re.compile(r'current|p[1-9][0-9]{0,5}')
+_HISTORY_BUSY_MESSAGE = 'history operation is already in progress'
 
 
 @dataclass
@@ -96,8 +225,13 @@ def prepare_config_ui(
     token: str | None = None,
     idle_timeout_s: float = DEFAULT_IDLE_TIMEOUT_S,
     reload_action: Callable[[bool], dict[str, object]] | None = None,
-    history_scan_action: Callable[[int, str | None], dict[str, object]] | None = None,
-    history_cleanup_action: Callable[[int, str | None], dict[str, object]] | None = None,
+    history_manager: object | None = None,
+    history_manager_factory: Callable[[Path], object] | None = None,
+    allocated_scan_action: Callable[[], dict[str, object]] | None = None,
+    memory_scan_action: Callable[[], dict[str, object]] | None = None,
+    cleanup_preview_action: Callable[[], dict[str, object]] | None = None,
+    residency_action: Callable[[str, str | None], dict[str, object]] | None = None,
+    cleanup_selection_token_ttl_s: float = _CLEANUP_SELECTION_TOKEN_TTL_S,
 ) -> ConfigUiHandle:
     page_path = Path(asset_path) if asset_path is not None else config_ui_asset_path()
     if not page_path.is_file():
@@ -158,21 +292,40 @@ def prepare_config_ui(
             context,
             ParsedReloadCommand(project=None, dry_run=bool(dry_run)),
         )
-    if history_scan_action is None or history_cleanup_action is None:
-        from .agent_history_cleanup import cleanup_agent_history, scan_agent_history
+    if history_manager is None:
+        from .agent_history_cleanup import HistoryManager
 
-        if history_scan_action is None:
-            history_scan_action = lambda retention_days, agent: scan_agent_history(
-                context,
-                retention_days=retention_days,
-                agent=agent,
+        history_manager = HistoryManager(project_root)
+    if history_manager_factory is None:
+        history_manager_factory = _default_history_manager_factory
+    if allocated_scan_action is None:
+        allocated_scan_action = lambda: _scan_allocated_storage(project_root)
+    if memory_scan_action is None:
+        memory_scan_action = lambda: _scan_project_memory(project_root)
+    bound_root = project_root.lstat()
+    history_catalog = resolve_history_project_catalog(
+        project_root=project_root,
+        bound_root=bound_root,
+        environ=os.environ,
+        token_injected=token is not None,
+        token_source=settings.token_source,
+    )
+    from .storage_tree import StorageTree
+
+    authorize_registered = None
+    if token is None and settings.token_source == EPHEMERAL_TOKEN_SOURCE and not os.environ.get(HISTORY_PROJECTS_ENV):
+        def authorize_registered():
+            return resolve_history_project_catalog(
+                project_root=project_root, bound_root=bound_root,
+                environ={HISTORY_PROJECTS_ENV: HISTORY_REGISTERED_VALUE},
+                token_injected=False, token_source=settings.token_source,
+                include_user_registry=True,
             )
-        if history_cleanup_action is None:
-            history_cleanup_action = lambda retention_days, agent: cleanup_agent_history(
-                context,
-                retention_days=retention_days,
-                agent=agent,
-            )
+
+    if cleanup_preview_action is None:
+        cleanup_preview_action = lambda: _preview_project_cleanup(project_root, bound_root)
+    if residency_action is None:
+        residency_action = lambda action, agent: request_project_residency(context, action, agent)
     handler = _handler_for(
         page=page,
         session_payload=session_payload,
@@ -181,8 +334,17 @@ def prepare_config_ui(
         project_root=project_root,
         path_layout=getattr(context, 'paths', None),
         reload_action=reload_action,
-        history_scan_action=history_scan_action,
-        history_cleanup_action=history_cleanup_action,
+        history_manager=history_manager,
+        history_catalog=history_catalog,
+        storage_tree=StorageTree(history_catalog, authorize=authorize_registered),
+        authorize_memory=authorize_registered,
+        history_manager_factory=history_manager_factory,
+        allocated_scan_action=allocated_scan_action,
+        memory_scan_action=memory_scan_action,
+        cleanup_preview_action=cleanup_preview_action,
+        residency_action=residency_action,
+        bound_root=bound_root,
+        cleanup_selection_token_ttl_s=cleanup_selection_token_ttl_s,
         token=access_token,
         last_activity=last_activity,
     )
@@ -495,6 +657,7 @@ def config_ui_provider_capabilities(
             source = 'deepseek_harness_official_catalog'
         elif provider == 'pi':
             source = 'pi_models_json'
+        residency_worker = provider == residency_policy.LEGACY_OMP_PROVIDER or residency_policy.supported(provider)
         providers.append(
             {
                 'id': provider,
@@ -504,6 +667,8 @@ def config_ui_provider_capabilities(
                 'models': suggestions.get(provider, []),
                 'custom_model': model_shortcut and provider != 'pi',
                 'static_thinking': bool(provider_thinking_levels(provider)),
+                'residency_worker': residency_worker,
+                'residency_reason': '' if residency_worker else residency_policy.blocker(provider),
             }
         )
     role_rows = _config_ui_role_catalog() if roles is None else tuple(roles)
@@ -511,6 +676,7 @@ def config_ui_provider_capabilities(
         'schema_version': 1,
         'providers': providers,
         'roles': list(role_rows),
+        'residency_platform_supported': sys.platform == 'linux',
     }
 
 
@@ -857,12 +1023,74 @@ def _handler_for(
     project_root: Path,
     path_layout,
     reload_action: Callable[[bool], dict[str, object]],
-    history_scan_action: Callable[[int, str | None], dict[str, object]],
-    history_cleanup_action: Callable[[int, str | None], dict[str, object]],
+    history_manager,
+    history_catalog: HistoryProjectCatalog,
+    storage_tree,
+    authorize_memory: Callable[[], HistoryProjectCatalog] | None,
+    history_manager_factory: Callable[[Path], object],
+    allocated_scan_action: Callable[[], dict[str, object]],
+    memory_scan_action: Callable[[], dict[str, object]],
+    cleanup_preview_action: Callable[[], dict[str, object]],
+    residency_action: Callable[[str, str | None], dict[str, object]],
+    bound_root: os.stat_result,
+    cleanup_selection_token_ttl_s: float = _CLEANUP_SELECTION_TOKEN_TTL_S,
     token: str,
     last_activity: list[float],
 ):
     mutation_lock = threading.Lock()
+    allocated_scan_lock = threading.Lock()
+    memory_scan_lock = threading.Lock()
+    cleanup_preview_lock = threading.Lock()
+    history_lock = threading.Lock()
+    cleanup_selection_lock = threading.Lock()
+    selection_tokens = _CleanupSelectionTokenStore(ttl_s=cleanup_selection_token_ttl_s)
+    extra_history_managers: dict[str, object] = {}
+
+    def history_manager_for(project_key: str) -> object:
+        """Bind a catalog key to its manager; ``current`` keeps the manager bound at launch."""
+        entry = history_catalog.resolve(project_key)
+        if entry.key == CURRENT_PROJECT_KEY:
+            return history_manager
+        manager = extra_history_managers.get(project_key)
+        if manager is None:
+            manager = history_manager_factory(entry.project_root)
+            extra_history_managers[project_key] = manager
+        return manager
+
+    def run_history_request(path: str, payload: dict[str, object]) -> tuple[HTTPStatus, dict[str, object]]:
+        if path == '/api/storage/history/scan':
+            project_key, policy = _history_scan_parameters(payload, project_keys=history_catalog.keys)
+            return _run_storage_operation(
+                (history_lock,),
+                lambda: history_manager_for(project_key).scan(**policy),
+                busy_message=_HISTORY_BUSY_MESSAGE,
+                invalid_fallback='invalid history scan request',
+                rejected_fallback='history scan rejected',
+                failure_message='history scan failed',
+            )
+        if path == '/api/storage/history/preview':
+            project_key, agent, retention_days, policy = _history_preview_parameters(
+                payload,
+                project_keys=history_catalog.keys,
+            )
+            return _run_storage_operation(
+                (history_lock,),
+                lambda: history_manager_for(project_key).preview(agent, retention_days, **policy),
+                busy_message=_HISTORY_BUSY_MESSAGE,
+                invalid_fallback='invalid history preview request',
+                rejected_fallback='history preview rejected',
+                failure_message='history preview failed',
+            )
+        project_key, preview_id, ids, confirm = _history_cleanup_parameters(payload, project_keys=history_catalog.keys)
+        return _run_storage_operation(
+            (history_lock, mutation_lock),
+            lambda: history_manager_for(project_key).cleanup(preview_id, ids, **confirm),
+            busy_message=_HISTORY_BUSY_MESSAGE,
+            invalid_fallback='invalid history cleanup request',
+            rejected_fallback='history cleanup rejected',
+            failure_message='history cleanup failed',
+        )
+
 
     class ConfigUiRequestHandler(BaseHTTPRequestHandler):
         server_version = 'CCBConfigUI/1'
@@ -893,6 +1121,8 @@ def _handler_for(
                         include_editor=True,
                     )
                     payload['profiles'] = _profiles_payload(project_root)
+                    payload['memory_scope'] = ('registered' if authorize_memory else
+                                               'configured' if len(history_catalog.keys) > 1 else 'current')
                 except (ConfigValidationError, TypeError, ValueError) as exc:
                     self._send_json(
                         HTTPStatus.UNPROCESSABLE_ENTITY,
@@ -901,22 +1131,81 @@ def _handler_for(
                 else:
                     self._send_json(HTTPStatus.OK, payload)
                 return
+            if parsed.path == '/api/storage/allocated':
+                try:
+                    _reject_extra_query_params(parsed.query)
+                except _ConfigUiHttpError as exc:
+                    self._send_json(exc.status, {'status': 'error', 'error': exc.message})
+                    return
+                status, payload = _run_storage_operation(
+                    (allocated_scan_lock,),
+                    allocated_scan_action,
+                    busy_message='allocated storage scan is already in progress',
+                    invalid_fallback='invalid storage scope',
+                    rejected_fallback='allocated storage scan rejected',
+                    failure_message='allocated storage scan failed',
+                )
+                self._send_json(status, payload)
+                return
+            if parsed.path == '/api/resources/memory':
+                try:
+                    _reject_extra_query_params(parsed.query)
+                except _ConfigUiHttpError as exc:
+                    self._send_json(exc.status, {'status': 'error', 'error': exc.message})
+                    return
+                status, payload = _run_storage_operation(
+                    (memory_scan_lock,),
+                    memory_scan_action,
+                    busy_message='memory scan is already in progress',
+                    invalid_fallback='invalid memory scope',
+                    rejected_fallback='memory scan rejected',
+                    failure_message='memory scan failed',
+                )
+                self._send_json(status, payload)
+                return
+            if parsed.path == '/api/resources/cleanup-preview':
+                try:
+                    _reject_extra_query_params(parsed.query)
+                except _ConfigUiHttpError as exc:
+                    self._send_json(exc.status, {'status': 'error', 'error': exc.message})
+                    return
+                selection_tokens.invalidate_all()
+                status, payload = _run_storage_operation(
+                    (cleanup_preview_lock,),
+                    lambda: _sanitize_cleanup_preview_payload(cleanup_preview_action()),
+                    busy_message='cleanup preview is already in progress',
+                    invalid_fallback='invalid cleanup preview scope',
+                    rejected_fallback='cleanup preview rejected',
+                    failure_message='cleanup preview failed',
+                )
+                self._send_json(status, payload)
+                return
             if parsed.path == '/api/storage/history':
                 try:
-                    retention_days, agent = _history_request_parameters(parse_qs(parsed.query))
-                    payload = history_scan_action(retention_days, agent)
-                except ValueError as exc:
-                    self._send_json(
-                        HTTPStatus.UNPROCESSABLE_ENTITY,
-                        {'status': 'error', 'error': str(exc)},
-                    )
-                except Exception as exc:  # noqa: BLE001 - HTTP boundary returns a structured failure
-                    self._send_json(
-                        HTTPStatus.INTERNAL_SERVER_ERROR,
-                        {'status': 'error', 'error': f'history scan failed: {exc}'},
-                    )
-                else:
-                    self._send_json(HTTPStatus.OK, payload)
+                    _reject_extra_query_params(parsed.query)
+                except _ConfigUiHttpError as exc:
+                    self._send_json(exc.status, {'status': 'error', 'error': exc.message})
+                    return
+                status, payload = _run_storage_operation(
+                    (history_lock,),
+                    history_manager.scan,
+                    busy_message='history operation is already in progress',
+                    invalid_fallback='invalid history scan request',
+                    rejected_fallback='history scan rejected',
+                    failure_message='history scan failed',
+                )
+                self._send_json(status, payload)
+                return
+            if parsed.path == '/api/storage/history/projects':
+                try:
+                    _reject_extra_query_params(parsed.query)
+                except _ConfigUiHttpError as exc:
+                    self._send_json(exc.status, {'status': 'error', 'error': exc.message})
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {'projects': history_catalog.entries(), 'excluded_count': history_catalog.excluded_count},
+                )
                 return
             if parsed.path == '/api/profile':
                 profile_name = parse_qs(parsed.query).get('name', [''])[0]
@@ -936,7 +1225,76 @@ def _handler_for(
                 return
             last_activity[0] = time.monotonic()
             try:
-                payload = self._read_json_body()
+                if parsed.path in _STRICT_POST_PATHS:
+                    _reject_extra_query_params(parsed.query)
+                    server_host, server_port = self.server.server_address[:2]
+                    _validate_same_origin_post(
+                        self.headers,
+                        server_host=str(server_host),
+                        server_port=int(server_port),
+                    )
+                    _require_json_content_type(self.headers)
+                    if (self.headers.get('Transfer-Encoding') is not None
+                            or len(self.headers.get_all('Content-Length', [])) != 1
+                            or len(self.headers.get_all('Content-Type', [])) != 1):
+                        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'invalid request headers')
+                    if parsed.path == _RESIDENCY_PATH:
+                        payload = self._read_json_body(max_bytes=_CLEANUP_SELECTION_MAX_BODY_BYTES, strict=True)
+                        status, result = _run_residency_request(
+                            payload,
+                            action=residency_action,
+                            project_root=project_root,
+                            bound_root=bound_root,
+                        )
+                        self._send_json(status, result)
+                        return
+                    if parsed.path == _MEMORY_PROJECTS_PATH:
+                        from .memory_projects import sample_projects
+
+                        payload = self._read_json_body(strict=True)
+                        status, result = _run_storage_operation(
+                            (memory_scan_lock,),
+                            lambda: sample_projects(history_catalog, authorize_memory, payload),
+                            busy_message='memory scan is already in progress', invalid_fallback='invalid memory scope',
+                            rejected_fallback='memory scan rejected', failure_message='memory scan failed',
+                        )
+                        self._send_json(status, result)
+                        return
+                    if parsed.path in _TREE_PATHS:
+                        payload = self._read_json_body(strict=True)
+                        action = parsed.path.rsplit('/', 1)[1]
+                        status, result = _run_storage_operation(
+                            (history_lock, cleanup_selection_lock, mutation_lock, cleanup_preview_lock, allocated_scan_lock),
+                            lambda: storage_tree.handle(action, payload),
+                            busy_message='busy', invalid_fallback='invalid_selection',
+                            rejected_fallback='stale', failure_message='failed',
+                        )
+                        self._send_json(status, result)
+                        return
+                    payload = self._read_json_body(max_bytes=_CLEANUP_SELECTION_MAX_BODY_BYTES, strict=True)
+                    if parsed.path == '/api/resources/cleanup-review':
+                        categories = _cleanup_selection_review_parameters(payload)
+                        status, result = _run_cleanup_selection_review(
+                            locks=(cleanup_selection_lock, mutation_lock, cleanup_preview_lock),
+                            project_root=project_root,
+                            bound_root=bound_root,
+                            categories=categories,
+                            token_store=selection_tokens,
+                        )
+                        self._send_json(status, result)
+                        return
+                    categories, review_token = _cleanup_selection_execute_parameters(payload)
+                    status, result = _run_cleanup_selection_execute(
+                        locks=(cleanup_selection_lock, mutation_lock, cleanup_preview_lock, allocated_scan_lock),
+                        project_root=project_root,
+                        bound_root=bound_root,
+                        categories=categories,
+                        review_token=review_token,
+                        token_store=selection_tokens,
+                    )
+                    self._send_json(status, result)
+                    return
+                payload = self._read_json_body(strict=parsed.path in _HISTORY_POST_PATHS)
                 if parsed.path == '/api/validate':
                     result = _validate_candidate(
                         payload,
@@ -965,6 +1323,7 @@ def _handler_for(
                     self._send_json(status, result)
                     return
                 if parsed.path == '/api/apply':
+                    selection_tokens.invalidate_all()
                     status, result = _apply_candidate(
                         payload,
                         config_path=config_path,
@@ -976,6 +1335,7 @@ def _handler_for(
                     self._send_json(status, result)
                     return
                 if parsed.path == '/api/reload':
+                    selection_tokens.invalidate_all()
                     status, result = _reload_saved_config(
                         payload,
                         config_path=config_path,
@@ -998,22 +1358,18 @@ def _handler_for(
                         result = _save_ui_theme(payload)
                     self._send_json(HTTPStatus.OK, result)
                     return
-                if parsed.path == '/api/storage/history/cleanup':
-                    try:
-                        retention_days, agent = _history_request_parameters(payload)
-                    except ValueError as exc:
-                        raise _ConfigUiHttpError(HTTPStatus.UNPROCESSABLE_ENTITY, str(exc)) from exc
-                    with mutation_lock:
-                        try:
-                            result = history_cleanup_action(retention_days, agent)
-                        except ValueError as exc:
-                            raise _ConfigUiHttpError(HTTPStatus.UNPROCESSABLE_ENTITY, str(exc)) from exc
-                    self._send_json(HTTPStatus.OK, result)
+                if parsed.path in _HISTORY_POST_PATHS:
+                    _reject_extra_query_params(parsed.query)
+                    status, result = run_history_request(parsed.path, payload)
+                    self._send_json(status, result)
                     return
                 self._send(HTTPStatus.NOT_FOUND, b'not found\n', 'text/plain; charset=utf-8')
             except _ConfigUiHttpError as exc:
                 self._send_json(exc.status, {'status': 'error', 'error': exc.message})
             except Exception as exc:
+                if parsed.path in _STRICT_POST_PATHS:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {'status': 'error', 'error': 'error'})
+                    return
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
                     {'status': 'error', 'error': f'config UI operation failed: {exc}'},
@@ -1023,10 +1379,15 @@ def _handler_for(
             return
 
         def _authorized(self, parsed) -> bool:
-            supplied_token = parse_qs(parsed.query).get('token', [''])[0]
-            return secrets.compare_digest(supplied_token, token)
+            supplied_tokens = parse_qs(parsed.query, keep_blank_values=True).get('token')
+            if not supplied_tokens or len(supplied_tokens) != 1:
+                return False
+            return secrets.compare_digest(
+                supplied_tokens[0].encode('utf-8'),
+                token.encode('utf-8'),
+            )
 
-        def _read_json_body(self) -> dict[str, object]:
+        def _read_json_body(self, *, max_bytes: int = MAX_REQUEST_BODY_BYTES, strict: bool = False) -> dict[str, object]:
             raw_length = self.headers.get('Content-Length')
             try:
                 length = int(raw_length or '')
@@ -1034,11 +1395,12 @@ def _handler_for(
                 raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'valid Content-Length is required') from exc
             if length < 0:
                 raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'valid Content-Length is required')
-            if length > MAX_REQUEST_BODY_BYTES:
+            if length > max_bytes:
                 raise _ConfigUiHttpError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, 'request body is too large')
             try:
-                payload = json.loads(self.rfile.read(length).decode('utf-8'))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                payload = json.loads(self.rfile.read(length).decode('utf-8'),
+                                     object_pairs_hook=_unique_json_object if strict else None)
+            except (ValueError, RecursionError) as exc:
                 raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'request body must be UTF-8 JSON') from exc
             if not isinstance(payload, dict):
                 raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'request body must be a JSON object')
@@ -1069,6 +1431,36 @@ class _ConfigUiHttpError(RuntimeError):
         super().__init__(message)
         self.status = status
         self.message = message
+
+
+def _run_residency_request(
+    payload: dict[str, object],
+    *,
+    action: Callable[[str, str | None], dict[str, object]],
+    project_root: Path,
+    bound_root: os.stat_result,
+) -> tuple[HTTPStatus, dict[str, object]]:
+    try:
+        operation, agent = residency_request_parameters(payload)
+    except ValueError as exc:
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'invalid_request') from exc
+    try:
+        bound = project_root.lstat()
+    except OSError:
+        bound = None
+    if bound is None or not os.path.samestat(bound_root, bound):
+        return HTTPStatus.OK, _residency_blocked('project_binding_mismatch')
+    try:
+        result = sanitize_residency_payload(action(operation, agent))
+    except ResidencyDaemonUnavailable as exc:
+        return HTTPStatus.OK, _residency_blocked(exc.code)
+    except ValueError as exc:
+        return HTTPStatus.OK, _residency_blocked('invalid_response')
+    return HTTPStatus.OK, result
+
+
+def _residency_blocked(reason: str) -> dict[str, object]:
+    return {'status': 'blocked', 'reason': reason, 'agents': []}
 
 
 def _save_ui_theme(payload: dict[str, object]) -> dict[str, object]:
@@ -1111,7 +1503,15 @@ def _config_payload(
         }
         if include_editor:
             assert project_root is not None
-            default_text = render_default_project_config_text()
+            # The built-in default as written: the implicit auto default needs no table and no
+            # agent is pinned by the draft.
+            default_text = render_config_document_text(
+                parse_config_document_text(
+                    render_default_project_config_text(),
+                    path=config_path,
+                    project_root=project_root,
+                )
+            )
             payload['text'] = default_text
             payload['editor'] = _editor_payload(
                 default_text,
@@ -1150,22 +1550,699 @@ def _candidate_text(payload: dict[str, object]) -> str:
     return text
 
 
-def _history_request_parameters(payload: dict[str, object]) -> tuple[int, str | None]:
-    raw_days = payload.get('retention_days', 30)
-    if isinstance(raw_days, list):
-        raw_days = raw_days[0] if raw_days else 30
-    try:
-        retention_days = int(raw_days)
-    except (TypeError, ValueError) as exc:
-        raise ValueError('retention_days must be one of: 7, 30, 90') from exc
-    if retention_days not in {7, 30, 90}:
-        raise ValueError('retention_days must be one of: 7, 30, 90')
+def _scan_allocated_storage(project_root: Path) -> dict[str, object]:
+    from resource_usage.discovery import resolve_project
+    from resource_usage.disk import scan_allocated
 
+    resolved = resolve_project(project_root, str(project_root))
+    return scan_allocated(resolved)
+
+
+def _scan_project_memory(project_root: Path) -> dict[str, object]:
+    from resource_usage.discovery import resolve_project
+    from resource_usage.memory import scan_memory
+
+    resolved = resolve_project(project_root, str(project_root))
+    return scan_memory(resolved)
+
+
+def _preview_project_cleanup(project_root: Path, bound_root: os.stat_result) -> dict[str, object]:
+    from resource_usage.cleanup_preview import preview_cleanup
+    from resource_usage.discovery import resolve_project
+
+    if not os.path.samestat(bound_root, project_root.lstat()):
+        raise RuntimeError('project_binding_mismatch')
+    resolved = resolve_project(project_root, str(project_root))
+    if resolved.project_root != project_root or not os.path.samestat(bound_root, project_root.lstat()):
+        raise RuntimeError('project_binding_mismatch')
+    return preview_cleanup(resolved)
+
+
+def _default_history_manager_factory(project_root: Path) -> object:
+    from .agent_history_cleanup import HistoryManager
+
+    return HistoryManager(project_root)
+
+
+@dataclass(frozen=True)
+class _CleanupSelectionTokenRecord:
+    token: str
+    digest: str
+    categories: tuple[str, ...]
+    project_root: Path
+    project_id: str
+    bound_root: os.stat_result
+    expires_at: float
+
+
+class _CleanupSelectionTokenStore:
+    """At most one pending confirmation per bound control page server."""
+
+    def __init__(self, *, ttl_s: float) -> None:
+        self._ttl_s = ttl_s
+        self._lock = threading.Lock()
+        self._record: _CleanupSelectionTokenRecord | None = None
+
+    def issue(
+        self,
+        *,
+        digest: str,
+        categories: tuple[str, ...],
+        project_root: Path,
+        project_id: str,
+        bound_root: os.stat_result,
+    ) -> str:
+        now = time.monotonic()
+        issued = secrets.token_hex(32)
+        record = _CleanupSelectionTokenRecord(
+            token=issued,
+            digest=digest,
+            categories=categories,
+            project_root=project_root,
+            project_id=project_id,
+            bound_root=bound_root,
+            expires_at=now + self._ttl_s,
+        )
+        with self._lock:
+            self._record = record
+        return issued
+
+    def consume(self, supplied_token: str) -> _CleanupSelectionTokenRecord | None:
+        with self._lock:
+            record = self._record
+            if record is None or not secrets.compare_digest(record.token, supplied_token):
+                return None
+            self._record = None
+            return record if time.monotonic() < record.expires_at else None
+
+    def invalidate_all(self) -> None:
+        with self._lock:
+            self._record = None
+
+
+def _unique_json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'duplicate JSON field')
+    return result
+
+
+def _validate_same_origin_post(
+    headers,
+    *,
+    server_host: str,
+    server_port: int,
+) -> None:
+    allowed_netlocs = {f'{server_host.lower()}:{server_port}'}
+    if server_host.lower() == '127.0.0.1':
+        allowed_netlocs.add(f'localhost:{server_port}')
+    elif server_host.lower() == 'localhost':
+        allowed_netlocs.add(f'127.0.0.1:{server_port}')
+
+    host_header = (headers.get('Host') or '').strip().lower()
+    if (host_header not in allowed_netlocs or len(headers.get_all('Host', [])) != 1
+            or len(headers.get_all('Origin', [])) != 1):
+        raise _ConfigUiHttpError(HTTPStatus.FORBIDDEN, 'invalid host header')
+
+    sec_fetch_site = (headers.get('Sec-Fetch-Site') or '').strip().lower()
+    if sec_fetch_site and sec_fetch_site not in {'same-origin', 'none'}:
+        raise _ConfigUiHttpError(HTTPStatus.FORBIDDEN, 'cross-site request rejected')
+
+    sec_fetch_mode = (headers.get('Sec-Fetch-Mode') or '').strip().lower()
+    if sec_fetch_mode and sec_fetch_mode not in {'same-origin', 'cors'}:
+        raise _ConfigUiHttpError(HTTPStatus.FORBIDDEN, 'cross-site request rejected')
+
+    if headers.get('Origin', '').strip().lower() != f'http://{host_header}':
+        raise _ConfigUiHttpError(HTTPStatus.FORBIDDEN, 'cross-origin request rejected')
+
+    referer = (headers.get('Referer') or '').strip()
+    if referer:
+        parsed_referer = urlparse(referer)
+        if (
+            parsed_referer.scheme.lower() != 'http'
+            or parsed_referer.netloc.lower() != host_header
+        ):
+            raise _ConfigUiHttpError(HTTPStatus.FORBIDDEN, 'cross-origin request rejected')
+
+
+def _require_json_content_type(headers) -> None:
+    raw = (headers.get('Content-Type') or '').strip()
+    if not raw:
+        raise _ConfigUiHttpError(
+            HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+            'Content-Type must be application/json',
+        )
+    media_type = raw.split(';', 1)[0].strip().lower()
+    if media_type != 'application/json':
+        raise _ConfigUiHttpError(
+            HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+            'Content-Type must be application/json',
+        )
+
+
+def _validate_cleanup_selection_categories(raw: object) -> list[str]:
+    if not isinstance(raw, list) or not raw:
+        raise _ConfigUiHttpError(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            'invalid_selection',
+        )
+    if len(raw) > len(_CLEANUP_SELECTION_ALLOWED_CATEGORIES):
+        raise _ConfigUiHttpError(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            'invalid_selection',
+        )
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or item not in _CLEANUP_SELECTION_ALLOWED_CATEGORIES:
+            raise _ConfigUiHttpError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                'invalid_selection',
+            )
+        if item in seen:
+            raise _ConfigUiHttpError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                'invalid_selection',
+            )
+        seen.add(item)
+    return sorted(seen)
+
+
+def _cleanup_selection_review_parameters(payload: dict[str, object]) -> list[str]:
+    if set(payload) != {'categories'}:
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'invalid_selection')
+    return _validate_cleanup_selection_categories(payload.get('categories'))
+
+
+def _cleanup_selection_execute_parameters(payload: dict[str, object]) -> tuple[list[str], str]:
+    if set(payload) != {'categories', 'token', 'confirm'}:
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'invalid_selection')
+    if payload.get('confirm') is not True:
+        raise _ConfigUiHttpError(HTTPStatus.UNPROCESSABLE_ENTITY, 'invalid_selection')
+    raw_token = payload.get('token')
+    if not isinstance(raw_token, str) or not _CLEANUP_SELECTION_HEX64_RE.fullmatch(raw_token):
+        raise _ConfigUiHttpError(HTTPStatus.UNPROCESSABLE_ENTITY, 'invalid_selection')
+    categories = _validate_cleanup_selection_categories(payload.get('categories'))
+    return categories, raw_token
+
+
+def _resolve_bound_selection_project(
+    project_root: Path,
+    bound_root: os.stat_result,
+    *,
+    expected_project_id: str | None = None,
+):
+    from resource_usage.discovery import resolve_project
+
+    try:
+        current_stat = project_root.lstat()
+    except OSError as exc:
+        raise RuntimeError('blocked') from exc
+    if not os.path.samestat(bound_root, current_stat):
+        raise RuntimeError('blocked')
+    resolved = resolve_project(project_root, str(project_root))
+    try:
+        after_stat = project_root.lstat()
+    except OSError as exc:
+        raise RuntimeError('blocked') from exc
+    if resolved.project_root != project_root or not os.path.samestat(bound_root, after_stat):
+        raise RuntimeError('blocked')
+    if not resolved.trusted or not isinstance(resolved.project_id, str):
+        raise RuntimeError('blocked')
+    if not _CLEANUP_SELECTION_HEX64_RE.fullmatch(resolved.project_id):
+        raise RuntimeError('blocked')
+    if expected_project_id is not None and not secrets.compare_digest(
+        resolved.project_id,
+        expected_project_id,
+    ):
+        raise RuntimeError('blocked')
+    return resolved, after_stat
+
+
+def _cleanup_selection_error_response(exc: BaseException) -> tuple[HTTPStatus, dict[str, object]]:
+    code = str(exc).strip()
+    if code == 'invalid_selection':
+        return HTTPStatus.UNPROCESSABLE_ENTITY, {'status': 'error', 'error': 'invalid_selection'}
+    if code in {'blocked', 'stale', 'busy', 'unsupported', 'partial'}:
+        return HTTPStatus.CONFLICT, {'status': 'error', 'error': code}
+    return HTTPStatus.INTERNAL_SERVER_ERROR, {'status': 'error', 'error': 'error'}
+
+
+def _acquire_locks_nonblocking(locks: tuple[threading.Lock, ...]) -> list[threading.Lock] | None:
+    acquired: list[threading.Lock] = []
+    for lock in locks:
+        if not lock.acquire(blocking=False):
+            for held in reversed(acquired):
+                held.release()
+            return None
+        acquired.append(lock)
+    return acquired
+
+
+def _run_cleanup_selection_review(
+    *,
+    locks: tuple[threading.Lock, ...],
+    project_root: Path,
+    bound_root: os.stat_result,
+    categories: list[str],
+    token_store: _CleanupSelectionTokenStore,
+) -> tuple[HTTPStatus, dict[str, object]]:
+    acquired = _acquire_locks_nonblocking(locks)
+    if acquired is None:
+        return HTTPStatus.CONFLICT, {'status': 'error', 'error': 'busy'}
+    try:
+        from resource_usage.cleanup_selection import SelectionError, review_selection
+
+        token_store.invalidate_all()
+        resolved, current_stat = _resolve_bound_selection_project(project_root, bound_root)
+        raw = review_selection(resolved, categories)
+        if not isinstance(raw, dict):
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {'status': 'error', 'error': 'error'}
+        raw_categories = raw.get('categories')
+        raw_digest = raw.get('digest')
+        candidate_count = _optional_nonneg_int(raw.get('candidate_count'))
+        logical_bytes = _optional_nonneg_int(raw.get('logical_bytes'))
+        reclaimable_bytes = _optional_nonneg_int(raw.get('estimated_reclaimable_bytes'))
+        if (
+            raw_categories != categories
+            or not isinstance(raw_digest, str)
+            or not _CLEANUP_SELECTION_HEX64_RE.fullmatch(raw_digest)
+            or candidate_count is None or candidate_count < len(categories)
+            or logical_bytes is None
+            or reclaimable_bytes is None
+        ):
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {'status': 'error', 'error': 'error'}
+        canonical_categories = tuple(categories)
+        issued_token = token_store.issue(
+            digest=raw_digest,
+            categories=canonical_categories,
+            project_root=project_root,
+            project_id=str(resolved.project_id),
+            bound_root=current_stat,
+        )
+        return HTTPStatus.OK, {
+            'categories': list(canonical_categories),
+            'candidate_count': candidate_count,
+            'logical_bytes': logical_bytes,
+            'estimated_reclaimable_bytes': reclaimable_bytes,
+            'token': issued_token,
+        }
+    except SelectionError as exc:
+        return _cleanup_selection_error_response(exc)
+    except (RuntimeError, ValueError):
+        return HTTPStatus.CONFLICT, {'status': 'error', 'error': 'blocked'}
+    except Exception:  # noqa: BLE001 - HTTP boundary returns sanitized failure without paths
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {'status': 'error', 'error': 'error'}
+    finally:
+        for held in reversed(acquired):
+            held.release()
+
+
+def _run_cleanup_selection_execute(
+    *,
+    locks: tuple[threading.Lock, ...],
+    project_root: Path,
+    bound_root: os.stat_result,
+    categories: list[str],
+    review_token: str,
+    token_store: _CleanupSelectionTokenStore,
+) -> tuple[HTTPStatus, dict[str, object]]:
+    acquired = _acquire_locks_nonblocking(locks)
+    if acquired is None:
+        return HTTPStatus.CONFLICT, {'status': 'error', 'error': 'busy'}
+    try:
+        from resource_usage.cleanup_selection import SelectionError, execute_selection
+
+        record = token_store.consume(review_token)
+        if record is None:
+            return HTTPStatus.CONFLICT, {'status': 'error', 'error': 'stale'}
+        if record.project_root != project_root or tuple(categories) != record.categories:
+            return HTTPStatus.CONFLICT, {'status': 'error', 'error': 'stale'}
+        resolved, _ = _resolve_bound_selection_project(
+            project_root,
+            bound_root,
+            expected_project_id=record.project_id,
+        )
+        if not os.path.samestat(record.bound_root, project_root.lstat()):
+            return HTTPStatus.CONFLICT, {'status': 'error', 'error': 'blocked'}
+        raw = execute_selection(resolved, list(record.categories), record.digest)
+        if not isinstance(raw, dict):
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {'status': 'error', 'error': 'error'}
+        raw_categories = raw.get('categories')
+        removed_count = _optional_nonneg_int(raw.get('removed_count'))
+        if (
+            raw_categories != categories
+            or removed_count is None
+        ):
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {'status': 'error', 'error': 'error'}
+        return HTTPStatus.OK, {
+            'categories': list(record.categories),
+            'removed_count': removed_count,
+        }
+    except SelectionError as exc:
+        return _cleanup_selection_error_response(exc)
+    except (RuntimeError, ValueError):
+        return HTTPStatus.CONFLICT, {'status': 'error', 'error': 'blocked'}
+    except Exception:  # noqa: BLE001 - HTTP boundary returns sanitized failure without paths
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {'status': 'error', 'error': 'error'}
+    finally:
+        for held in reversed(acquired):
+            held.release()
+
+
+def _sanitize_iso_timestamp(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    if not _CLEANUP_PREVIEW_ISO_TS_RE.match(value):
+        return None
+    try:
+        datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return value
+
+
+def _optional_nonneg_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _add_optional_nonneg_ints(left: int | None, right: int | None) -> int | None:
+    if left is None or right is None:
+        return None
+    return left + right
+
+
+def _sanitize_static_reason_counts(raw: object, allowed: frozenset[str]) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {}
+    counts: dict[str, int] = {}
+    for key, value in raw.items():
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            continue
+        safe_key = key if key in allowed else 'unknown_reason'
+        counts[safe_key] = counts.get(safe_key, 0) + value
+    return {key: counts[key] for key in sorted(counts)}
+
+
+def _sanitize_cleanup_preview_payload(payload: object) -> dict[str, object]:
+    from resource_usage.cleanup_guards import BLOCKER_REASON_CODES
+    from resource_usage.cleanup_preview import CLEANUP_CATEGORIES, PREVIEW_ERROR_CODES, SKIP_REASON_CODES
+
+    if not isinstance(payload, dict):
+        raise TypeError('cleanup preview did not return a JSON object')
+    raw_blocked = payload.get('blocked')
+    blocked = raw_blocked if isinstance(raw_blocked, bool) else True
+    raw_coverage = payload.get('coverage')
+    coverage = (
+        raw_coverage
+        if isinstance(raw_coverage, str) and raw_coverage in _CLEANUP_PREVIEW_COVERAGES
+        else 'partial'
+    )
+    if not isinstance(raw_blocked, bool) and coverage == 'complete':
+        coverage = 'partial'
+    errors_by_reason = _sanitize_static_reason_counts(
+        payload.get('errors_by_reason'), BLOCKER_REASON_CODES | PREVIEW_ERROR_CODES | _PREVIEW_DISCOVERY_REASONS,
+    )
+    skipped_by_reason = _sanitize_static_reason_counts(payload.get('skipped_by_reason'), SKIP_REASON_CODES)
+    candidate_count = _optional_nonneg_int(payload.get('candidate_count'))
+    logical_bytes = _optional_nonneg_int(payload.get('logical_bytes'))
+    hide_estimate = blocked or coverage != 'complete' or bool(errors_by_reason)
+    estimated_reclaimable_bytes = (
+        None
+        if hide_estimate
+        else _optional_nonneg_int(payload.get('estimated_reclaimable_bytes'))
+    )
+
+    by_category: dict[str, dict[str, int | None]] = {}
+    raw_categories = payload.get('by_category')
+    if isinstance(raw_categories, dict):
+        for raw_key, raw_bucket in raw_categories.items():
+            if not isinstance(raw_bucket, dict):
+                continue
+            safe_key = raw_key if raw_key in CLEANUP_CATEGORIES else 'other'
+            cand = _optional_nonneg_int(raw_bucket.get('candidate_count'))
+            logical = _optional_nonneg_int(raw_bucket.get('logical_bytes'))
+            reclaim = (
+                None
+                if hide_estimate
+                else _optional_nonneg_int(raw_bucket.get('estimated_reclaimable_bytes'))
+            )
+            if safe_key not in by_category:
+                by_category[safe_key] = {
+                    'candidate_count': cand,
+                    'logical_bytes': logical,
+                    'estimated_reclaimable_bytes': reclaim,
+                }
+            else:
+                prev = by_category[safe_key]
+                prev['candidate_count'] = _add_optional_nonneg_ints(prev['candidate_count'], cand)
+                prev['logical_bytes'] = _add_optional_nonneg_ints(prev['logical_bytes'], logical)
+                prev['estimated_reclaimable_bytes'] = (
+                    None
+                    if blocked
+                    else _add_optional_nonneg_ints(prev['estimated_reclaimable_bytes'], reclaim)
+                )
+
+    return {
+        'schema_version': 1,
+        'report': 'cleanup_preview',
+        'scope': 'project',
+        'observed_at': _sanitize_iso_timestamp(payload.get('observed_at')),
+        'coverage': coverage,
+        'errors_by_reason': errors_by_reason,
+        'blocked': blocked,
+        'candidate_count': candidate_count,
+        'logical_bytes': logical_bytes,
+        'estimated_reclaimable_bytes': estimated_reclaimable_bytes,
+        'by_category': {key: by_category[key] for key in sorted(by_category)},
+        'skipped_by_reason': skipped_by_reason,
+    }
+
+
+def _reject_extra_query_params(
+    query: str,
+    *,
+    allowed: frozenset[str] = frozenset({'token'}),
+) -> None:
+    params = parse_qs(query, keep_blank_values=True)
+    extra = [key for key in params if key not in allowed]
+    if extra:
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'unsupported query parameter')
+
+
+def _history_agent_parameter(payload: dict[str, object]) -> str:
     raw_agent = payload.get('agent')
-    if isinstance(raw_agent, list):
-        raw_agent = raw_agent[0] if raw_agent else None
-    agent = str(raw_agent or '').strip().lower()
-    return retention_days, None if agent in {'', 'all'} else agent
+    if not isinstance(raw_agent, str):
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'agent must be a non-empty string')
+    agent = raw_agent.strip()
+    if not agent or agent.lower() == 'all':
+        raise _ConfigUiHttpError(HTTPStatus.UNPROCESSABLE_ENTITY, 'a single agent must be selected')
+    if '/' in agent or '\\' in agent or '..' in agent or any(ord(ch) < 32 for ch in agent):
+        raise _ConfigUiHttpError(HTTPStatus.UNPROCESSABLE_ENTITY, 'invalid agent name')
+    return agent
+
+
+def _history_int_parameter(payload: dict[str, object], field: str) -> int | None:
+    if field not in payload:
+        return None
+    value = payload[field]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, f'{field} must be an integer')
+    return value
+
+
+def _history_project_parameter(payload: dict[str, object], *, project_keys: frozenset[str]) -> str:
+    raw = payload.get('project', CURRENT_PROJECT_KEY)
+    if not isinstance(raw, str) or not _HISTORY_PROJECT_KEY_RE.fullmatch(raw) or raw not in project_keys:
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'project must be a history project key')
+    return raw
+
+
+def _history_policy_parameter(payload: dict[str, object]) -> dict[str, object]:
+    """Policy fields may be omitted; each mode then supplies its own defaults."""
+    from .history_retention import HistoryPolicy
+
+    mode = payload.get('mode', 'age')
+    if not isinstance(mode, str):
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'mode must be a string')
+    provider = payload.get('provider', 'all')
+    if not isinstance(provider, str):
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'provider must be a string')
+    retention_days = _history_int_parameter(payload, 'retention_days')
+    if retention_days is None:
+        retention_days = 7 if mode == 'age' else 0
+    keep_last = _history_int_parameter(payload, 'keep_last')
+    if keep_last is None:
+        keep_last = 0 if mode == 'clear_all' else 1
+    try:
+        HistoryPolicy(mode, retention_days, keep_last, provider)
+    except ValueError as exc:
+        code = str(exc)
+        raise _ConfigUiHttpError(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            code if code in _HISTORY_POLICY_ERROR_CODES else 'invalid history policy',
+        ) from exc
+    return {'mode': mode, 'retention_days': retention_days, 'keep_last': keep_last, 'provider': provider}
+
+
+def _history_scan_parameters(
+    payload: dict[str, object],
+    *,
+    project_keys: frozenset[str],
+) -> tuple[str, dict[str, object]]:
+    extra = set(payload) - {'project', *_HISTORY_POLICY_FIELDS}
+    if extra:
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'unsupported request field')
+    return _history_project_parameter(payload, project_keys=project_keys), _history_policy_parameter(payload)
+
+
+def _history_preview_parameters(
+    payload: dict[str, object],
+    *,
+    project_keys: frozenset[str],
+) -> tuple[str, str, int, dict[str, object]]:
+    """``{agent, retention_days}`` alone keeps the 7/30/90 contract; any project or policy field selects the policy one."""
+    extra = set(payload) - {'agent', 'retention_days', 'project', *_HISTORY_POLICY_FIELDS}
+    if extra:
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'unsupported request field')
+    agent = _history_agent_parameter(payload)
+    if not (set(payload) & _HISTORY_EXTENDED_PREVIEW_FIELDS):
+        if 'retention_days' not in payload:
+            raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'retention_days must be an integer')
+        raw_days = payload['retention_days']
+        if isinstance(raw_days, bool) or not isinstance(raw_days, int):
+            raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'retention_days must be an integer')
+        if raw_days not in _ALLOWED_HISTORY_RETENTION_DAYS:
+            raise _ConfigUiHttpError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                'retention_days must be one of: 7, 30, 90',
+            )
+        return CURRENT_PROJECT_KEY, agent, raw_days, {}
+    policy = _history_policy_parameter(payload)
+    project_key = _history_project_parameter(payload, project_keys=project_keys)
+    return (
+        project_key,
+        agent,
+        int(policy['retention_days']),
+        {'mode': policy['mode'], 'keep_last': policy['keep_last'], 'provider': policy['provider']},
+    )
+
+
+def _history_cleanup_parameters(
+    payload: dict[str, object],
+    *,
+    project_keys: frozenset[str],
+) -> tuple[str, str, list[str], dict[str, object]]:
+    if 'preview_id' not in payload:
+        raise _ConfigUiHttpError(
+            HTTPStatus.BAD_REQUEST,
+            'preview_id is required; legacy cleanup requests without preview are not supported',
+        )
+    extra = set(payload) - {'preview_id', 'ids', 'project', 'confirm_clear_all'}
+    if extra:
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'unsupported request field')
+    raw_preview_id = payload['preview_id']
+    if (
+        not isinstance(raw_preview_id, str)
+        or not raw_preview_id.strip()
+        or len(raw_preview_id) > 256
+        or any(ord(ch) < 32 for ch in raw_preview_id)
+    ):
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'preview_id must be a non-empty string')
+    preview_id = raw_preview_id.strip()
+
+    raw_ids = payload.get('ids')
+    if not isinstance(raw_ids, list):
+        raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'ids must be a list of candidate ids')
+    if not raw_ids:
+        raise _ConfigUiHttpError(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            'at least one candidate id must be selected',
+        )
+    ids: list[str] = []
+    seen: set[str] = set()
+    for item in raw_ids:
+        if (
+            not isinstance(item, str)
+            or not item.strip()
+            or len(item) > 256
+            or any(ord(ch) < 32 for ch in item)
+        ):
+            raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'ids must contain non-empty strings')
+        if item in seen:
+            raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'ids must not contain duplicates')
+        seen.add(item)
+        ids.append(item)
+
+    confirm: dict[str, object] = {}
+    if 'confirm_clear_all' in payload:
+        if not isinstance(payload['confirm_clear_all'], bool):
+            raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'confirm_clear_all must be a boolean')
+        confirm = {'confirm_clear_all': payload['confirm_clear_all']}
+    return _history_project_parameter(payload, project_keys=project_keys), preview_id, ids, confirm
+
+
+def _storage_error_reason(
+    exc: BaseException,
+    *,
+    allowed_codes: frozenset[str],
+    fallback: str,
+) -> str:
+    code = str(exc).split(':', 1)[0].strip()
+    if code in allowed_codes:
+        return code
+    return fallback
+
+
+def _run_storage_operation(
+    locks: tuple[threading.Lock, ...],
+    operation: Callable[[], dict[str, object]],
+    *,
+    busy_message: str,
+    invalid_fallback: str,
+    rejected_fallback: str,
+    failure_message: str,
+) -> tuple[HTTPStatus, dict[str, object]]:
+    acquired: list[threading.Lock] = []
+    for lock in locks:
+        if not lock.acquire(blocking=False):
+            for held in reversed(acquired):
+                held.release()
+            return HTTPStatus.CONFLICT, {'status': 'error', 'error': busy_message}
+        acquired.append(lock)
+    try:
+        result = operation()
+        if not isinstance(result, dict):
+            raise TypeError('storage operation did not return a JSON object')
+    except ValueError as exc:
+        return HTTPStatus.UNPROCESSABLE_ENTITY, {
+            'status': 'error',
+            'error': _storage_error_reason(
+                exc,
+                allowed_codes=_ALLOWED_STORAGE_VALUE_ERROR_CODES,
+                fallback=invalid_fallback,
+            ),
+        }
+    except RuntimeError as exc:
+        return HTTPStatus.CONFLICT, {
+            'status': 'error',
+            'error': _storage_error_reason(
+                exc,
+                allowed_codes=_ALLOWED_STORAGE_RUNTIME_ERROR_CODES,
+                fallback=rejected_fallback,
+            ),
+        }
+    except Exception:  # noqa: BLE001 - HTTP boundary returns a sanitized failure
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {
+            'status': 'error',
+            'error': failure_message,
+        }
+    else:
+        return HTTPStatus.OK, result
+    finally:
+        for held in reversed(acquired):
+            held.release()
 
 
 def _profile_name(value: object) -> str:
@@ -1281,6 +2358,9 @@ def _restart_bound_agent_names(config) -> tuple[str, ...]:
     for agent_name, spec in sorted(config.agents.items()):
         api = getattr(spec, 'api', None)
         profile = getattr(spec, 'provider_profile', None)
+        # Keys inherited from the project residency default are not launch settings of the agent: a
+        # mode or timing move is restart-bound through residency_restart_changes instead.
+        env = spec.explicit_env() if getattr(spec, 'inherited_env_keys', ()) else dict(getattr(spec, 'env', {}) or {})
         if (
             str(getattr(api, 'key', '') or '').strip()
             or str(getattr(api, 'url', '') or '').strip()
@@ -1288,7 +2368,7 @@ def _restart_bound_agent_names(config) -> tuple[str, ...]:
             or getattr(spec, 'model', None) is not None
             or getattr(spec, 'thinking', None) is not None
             or bool(tuple(getattr(spec, 'startup_args', ()) or ()))
-            or bool(dict(getattr(spec, 'env', {}) or {}))
+            or bool(env)
             or (profile is not None and profile != ProviderProfileSpec())
         ):
             names.append(str(agent_name))
@@ -1398,6 +2478,10 @@ def _editor_payload(
         canonical_document['maintenance'] = raw_document['maintenance']
     if isinstance(raw_document.get('config_ui'), dict):
         canonical_document['config_ui'] = raw_document['config_ui']
+    # The table stays as written: a timing-only table keeps its implicit mode instead of gaining
+    # an explicit default_mode, and a project without one stays without.
+    if isinstance(raw_document.get('residency'), dict):
+        canonical_document['residency'] = raw_document['residency']
     raw_ui = raw_document.get('ui')
     if isinstance(raw_ui, dict) and isinstance(raw_ui.get('sidebar'), dict):
         canonical_ui = canonical_document.setdefault('ui', {})
@@ -1430,6 +2514,7 @@ def _editor_payload(
         'entry_window': str(canonical_document.get('entry_window') or 'main'),
         'windows': windows,
         'rich_available': shutil.which('ccb-workbench') is not None,
+        'residency': residency_editor_payload(config),
     }
 
 
@@ -1537,18 +2622,16 @@ def _apply_candidate(
         project_root=project_root,
         path_layout=path_layout,
     )
-    candidate_config = None
-    if mode == 'hot_reload':
-        candidate_config = _validate_document(
-            parse_config_document_text(
-                text,
-                path=config_path,
-                project_root=project_root,
-            ),
-            config_path=config_path,
+    candidate_config = _validate_document(
+        parse_config_document_text(
+            text,
+            path=config_path,
             project_root=project_root,
-            path_layout=path_layout,
-        )
+        ),
+        config_path=config_path,
+        project_root=project_root,
+        path_layout=path_layout,
+    )
 
     with mutation_lock:
         current = _config_payload(config_path)
@@ -1559,22 +2642,32 @@ def _apply_candidate(
                 'current_digest': current['digest'],
             }
         changed = str(current.get('text') or '') != text
+        current_config = _current_residency_config(config_path, current, project_root=project_root)
+        residency_changed: tuple[str, ...] = ()
         restart_change_agents: tuple[str, ...] = ()
-        if mode == 'hot_reload' and bool(current.get('exists')):
-            current_config = _validate_document(
-                parse_config_document_text(
-                    str(current.get('text') or ''),
-                    path=config_path,
-                    project_root=project_root,
-                ),
-                config_path=config_path,
-                project_root=project_root,
-                path_layout=path_layout,
+        if changed:
+            # Refused before anything is written: retained sessions are bound to the exact agent
+            # record that created them, so a moved record, mode or a dropped agent cannot restore them.
+            suspects, to_worker, deleted, others = residency_switch_suspects(current_config, candidate_config)
+            blockers, doubt = residency_switch_blockers(
+                suspects, path_layout=path_layout, to_worker=to_worker, deleted=deleted, others=others,
             )
-            restart_change_agents = _restart_bound_changed_agents(
-                current_config,
-                candidate_config,
-            )
+            if doubt is not None:
+                blockers = {name: doubt for name in (*suspects, *(deleted or ()))}
+            if blockers:
+                return HTTPStatus.CONFLICT, {
+                    'status': 'blocked',
+                    'error': 'residency_switch_unsafe',
+                    'agents': sorted(blockers),
+                    'reasons': blockers,
+                    'detail': residency_switch_detail(blockers),
+                }
+            residency_changed = residency_restart_changes(current_config, candidate_config)
+        if mode == 'hot_reload':
+            restart_change_agents = tuple(sorted(
+                set(_restart_bound_changed_agents(current_config, candidate_config))
+                | set(residency_changed)
+            ))
         backup_path = _backup_config(config_path) if changed else None
         if changed:
             atomic_write_text(config_path, text)
@@ -1594,13 +2687,16 @@ def _apply_candidate(
             'digest': saved['digest'],
             'backup_path': str(backup_path) if backup_path is not None else None,
             'validation': validation,
+            'residency_changed_agents': list(residency_changed),
         }
         if mode == 'save':
             intent = (
                 record_config_restart_intent(
                     project_root,
                     target_config_digest=str(saved['digest']),
-                    affected_agents=validation.get('restart_bound_agents') or (),
+                    affected_agents=tuple(sorted(
+                        set(validation.get('restart_bound_agents') or ()) | set(residency_changed)
+                    )),
                     reason='active_config_saved',
                     layout=path_layout,
                 )
@@ -1691,6 +2787,30 @@ def _apply_candidate(
             layout=path_layout,
         )
         return HTTPStatus.OK, result
+
+
+def _current_residency_config(config_path: Path, current: dict[str, object], *, project_root: Path):
+    """The config the project runs on today; ``None`` when it cannot be read and no switch may be assumed safe."""
+    if not bool(current.get('exists')):
+        from agents.config_loader import load_project_config
+
+        try:
+            return load_project_config(project_root).config
+        except Exception:  # noqa: BLE001 - an unreadable effective config leaves every worker a suspect
+            return None
+    try:
+        return _validate_document(
+            parse_config_document_text(
+                str(current.get('text') or ''),
+                path=config_path,
+                project_root=project_root,
+            ),
+            config_path=config_path,
+            project_root=project_root,
+            path_layout=None,
+        )
+    except (ConfigValidationError, TypeError, ValueError):
+        return None
 
 
 def _backup_config(config_path: Path) -> Path | None:

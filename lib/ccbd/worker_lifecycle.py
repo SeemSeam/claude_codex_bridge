@@ -1,0 +1,404 @@
+"""The gate every path that destroys an agent pane shares for a worker-owned agent.
+
+Two workers own a native session outside the dispatcher's accounting: the
+non-OMP residency supervisor (``managed``) and the dedicated OMP pane
+(``workers``). The registry reports IDLE as soon as no job is claimed while the
+native session may still be mid-turn, in a tool or in background work, so queue
+depth and ``AgentState`` prove nothing about such a pane. Only the worker's own
+answer does, and only a worker whose identity is proven (registry record,
+session sidecar, pane process, project lease) is asked at all.
+
+``settle`` is the transaction. It asks the worker, hibernates an idle resident
+cooperatively (the exact checkpoint is sealed first and the native child closes
+itself) and confirms that no child is left. Nothing here kills or signals. A
+worker that is busy, mid-transition, cannot be authenticated or whose daemon
+record names another binding raises :class:`WorkerBusy`, and the caller leaves
+the pane untouched.
+"""
+from __future__ import annotations
+
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import os
+from typing import Callable
+import re
+import subprocess
+from types import SimpleNamespace
+
+from ccbd.services.dispatcher_runtime.residency_runtime import managed, workers
+from storage.locks import file_lock
+from provider_core.pathing import session_filename_for_agent
+
+WORKER_NOT_SETTLED = 'worker_not_settled'
+# Phases of a worker that holds no native child.
+RESTING = frozenset({'cold', 'hibernated', 'blocked'})
+PANE_QUERY_S = 2
+# What a worker launch leaves in the session sidecar; a record carrying any of them started a worker.
+WORKER_RECORD_KEYS = ('ccb_worker_socket', 'ccb_worker_signature', 'ccb_worker_mode', 'omp_worker_signature',
+                      'omp_worker_mode')
+PANE_FIELDS = '#{pane_id}|#{pane_dead}|#{@ccb_agent}|#{@ccb_session_id}'
+# tmux's own words for a server that is not there. Any other failure proves nothing.
+NO_SERVER = re.compile(r'no server running on|error connecting to .*: (No such file or directory|Connection refused)')
+
+
+class WorkerBusy(RuntimeError):
+    """The worker is not proven settled; nothing of its pane may be destroyed."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = str(reason)
+        super().__init__(self.reason)
+
+
+class WorkerUnproven(WorkerBusy):
+    """The worker's identity could not be proven; its pane may or may not be a worker's."""
+
+
+@dataclass(frozen=True)
+class SettledWorker:
+    """A worker that holds no native child, with the checkpoint sealed for its next open."""
+
+    agent_name: str
+    kind: str
+    phase: str
+    supervisor: int
+    supervisor_born: int
+    checkpoint: dict | None
+    hibernated: bool
+    # Set by ``settle(defer_record_drop=True)``: drops the daemon record of this binding once its
+    # pane is surely going. Until then the record stays, as a worker that is not destroyed needs it.
+    drop_record: Callable[[], None] | None = field(default=None, compare=False, repr=False)
+
+    def to_record(self) -> dict[str, object]:
+        return {
+            'agent_name': self.agent_name,
+            'kind': self.kind,
+            'phase': self.phase,
+            'supervisor': self.supervisor,
+            'supervisor_born': self.supervisor_born,
+            'checkpoint': self.checkpoint,
+            'hibernated': self.hibernated,
+        }
+
+
+def owned(dispatcher, agent_name: str) -> bool:
+    """Whether a worker owns the agent's pane: by the policy now, or by the launch that started it."""
+    return _owner(dispatcher, agent_name) is not None
+
+
+def inspect(dispatcher, agent_name: str) -> SettledWorker | None:
+    """What ``settle`` would find, with nothing changed; ``None`` when no worker owns the agent's pane.
+
+    Raises ``WorkerBusy`` wherever ``settle`` would and for the same reasons: the identity proof,
+    the worker's status, the durability of its history and the ownership of its record are all
+    checked here, before any worker is asked to close. Only ``status`` is sent, so a caller that
+    must learn about every worker first can refuse without having touched any of them.
+    """
+    return _run(dispatcher, agent_name, hibernate=False)
+
+
+def settle(dispatcher, agent_name: str, *, defer_record_drop: bool = False) -> SettledWorker | None:
+    """``None`` when no worker owns the agent's pane; otherwise the worker once it holds no child.
+
+    Raises ``WorkerBusy`` for anything in between: a resident still processing, a
+    worker mid-transition, or a pane that may be a worker's but cannot be authenticated.
+
+    With ``defer_record_drop`` the daemon record of the binding is kept and returned as
+    ``SettledWorker.drop_record``, for a caller that destroys panes only once every worker settled.
+    """
+    return _run(dispatcher, agent_name, hibernate=True, defer_record_drop=defer_record_drop)
+
+
+def _run(dispatcher, agent_name: str, *, hibernate: bool, defer_record_drop: bool = False) -> SettledWorker | None:
+    kind = _owner(dispatcher, agent_name)
+    if kind is None:
+        return None
+    try:
+        return _attempt(dispatcher, agent_name, kind, hibernate=hibernate, defer_record_drop=defer_record_drop)
+    except WorkerUnproven:
+        if _pane_absent(dispatcher, agent_name):
+            return None
+        raise
+
+
+def launch_past_worker(dispatcher, agent_name: str, launch):
+    """Run ``launch``, which replaces the agent's pane, behind a settled worker.
+
+    The slow part, a cooperative hibernation, runs first and outside the
+    dispatcher lock. The lock is then held from the last proof that no child
+    exists until the pane is replaced: a wake, a sleep and a new mailbox head
+    each need it, so none can land on the worker in between. ``dispatcher`` is
+    ``None`` for a caller without one; no worker is owned then.
+    """
+    kind = None if dispatcher is None else _owner(dispatcher, agent_name)
+    if kind is None:
+        return launch()
+    try:
+        _attempt(dispatcher, agent_name, kind, hibernate=True)
+    except WorkerUnproven:
+        if _pane_absent(dispatcher, agent_name):
+            return launch()
+        raise
+    with getattr(dispatcher, '_chain_transition_lock', None) or nullcontext():
+        _attempt(dispatcher, agent_name, kind, hibernate=True)
+        return launch()
+
+
+def source_for(paths, registry):
+    """What ``settle`` reads from a dispatcher, for a caller that holds only the project's paths and registry."""
+    agents = {}
+    for agent_name in registry.list_known_agents():
+        try:
+            agents[agent_name] = registry.spec_for(agent_name)
+        except Exception:
+            continue
+    return SimpleNamespace(_layout=paths, _registry=registry, _config=SimpleNamespace(agents=agents))
+
+
+def _owner(dispatcher, agent_name: str) -> str | None:
+    """``'managed'`` or ``'omp'``; ``'unknown'`` when the launch record cannot be read."""
+    try:
+        if managed.selected(dispatcher, agent_name):
+            return 'managed'
+        if workers.selected(dispatcher, agent_name):
+            return 'omp'
+        if managed.retained(dispatcher, agent_name):
+            return 'managed'
+        if workers.retained(dispatcher, agent_name):
+            return 'omp'
+    except Exception:
+        return 'unknown'
+    return None
+
+
+def _attempt(dispatcher, agent_name: str, kind: str, *, hibernate: bool, defer_record_drop: bool = False) -> SettledWorker:
+    bind = workers.Binding if kind == 'omp' else managed.Binding
+    try:
+        b = bind(dispatcher, agent_name)
+    except Exception as exc:
+        # Only a worker that could not be authenticated may turn out to have no pane at all.
+        raise WorkerUnproven(_reason(exc)) from exc
+    try:
+        settle_worker = _settle_omp if kind == 'omp' else _settle_managed
+        return settle_worker(dispatcher, agent_name, b, hibernate=hibernate, defer_record_drop=defer_record_drop)
+    except WorkerBusy:
+        raise
+    except Exception as exc:
+        raise WorkerBusy(_reason(exc)) from exc
+
+
+def _settle_managed(dispatcher, agent_name, b, *, hibernate: bool, defer_record_drop: bool) -> SettledWorker:
+    status = managed.status_of(b, b.call('status'))
+    checkpoint, hibernated = status['checkpoint'], False
+    if status['child'] is not None:
+        # A waking child is a restore under way; only a resident may be asked to hibernate.
+        if status['phase'] != 'resident':
+            raise workers.Blocked(status['phase'])
+        managed.native_key(status)  # The native reason itself when the session is still processing.
+        checkpoint = status['checkpoint']
+        if checkpoint is None:
+            # History that is not durable yet: closed by a kill, this session could never be restored.
+            raise workers.Blocked('not_durable')
+    elif status['phase'] not in RESTING:
+        raise workers.Blocked(status['phase'])
+    _checkpoint, record = _owned_record(dispatcher, agent_name, b)  # proven this binding's before anything is closed
+    if status['child'] is not None and hibernate:
+        b.call('sleep', before=status['probe'], born=status['born'], checkpoint=checkpoint)
+        status = managed.status_of(b, b.call('status'))
+        if status['child'] is not None or status['phase'] != 'hibernated' or status['checkpoint'] != checkpoint:
+            raise workers.Blocked('sleep_not_confirmed')
+        hibernated = True
+    return SettledWorker(agent_name, 'managed', status['phase'], b.pid, b.born, checkpoint, hibernated,
+                         _release_record(record if hibernate else None, deferred=defer_record_drop, identity=b.identity))
+
+
+def _settle_omp(dispatcher, agent_name, b, *, hibernate: bool, defer_record_drop: bool) -> SettledWorker:
+    status = b.call('status')
+    checkpoint, hibernated = None, False
+    if status['phase'] == 'resident':
+        workers.native_key(status)
+        checkpoint = b.checkpoint(status['probe'])
+    elif status['phase'] not in RESTING:
+        raise workers.Blocked(status['phase'])
+    saved, record = _owned_record(dispatcher, agent_name, b)  # proven this binding's before anything is closed
+    if status['phase'] == 'resident' and hibernate:
+        b.call('sleep', before=status['probe'], born=status['born'], checkpoint=checkpoint)
+        if b.call('status')['phase'] != 'hibernated':
+            raise workers.Blocked('sleep_not_confirmed')
+        if b.checkpoint(checkpoint) != checkpoint:
+            raise workers.Blocked('history_changed')
+        hibernated = True
+    # Without a child the OMP worker names the checkpoint it holds only to an authenticated `held`
+    # request, and the slot rebuilds the record for this same proven pane if the pane outlives the
+    # transaction. The record of a binding whose pane is replaced is dropped instead: left behind, it
+    # blocks the next launch.
+    # What was merely inspected neither loses its record nor is handed a way to drop it.
+    return SettledWorker(agent_name, 'omp', 'hibernated' if hibernated else status['phase'], b.pid, b.born,
+                         checkpoint if hibernated else saved, hibernated,
+                         _release_record(record if hibernate else None, deferred=defer_record_drop, identity=b.identity))
+
+
+def _owned_record(dispatcher, agent_name: str, b) -> tuple[dict | None, Path | None]:
+    """The checkpoint a binding's daemon record keeps, and the record once proven this binding's own.
+
+    The record fences this binding's pane alone, and a replacement launch proves
+    nothing about it: left behind it would block the next launch of the agent.
+    One that names another binding is never touched, and refuses instead.
+    """
+    path = dispatcher._layout.agent_dir(agent_name) / 'hibernation.json'
+    try:
+        if path.is_symlink():
+            raise workers.Blocked('checkpoint_invalid')
+        saved = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError):
+        raise workers.Blocked('checkpoint_invalid') from None
+    if not isinstance(saved, dict):
+        raise workers.Blocked('checkpoint_invalid')
+    if saved.get('binding') != b.identity:
+        raise workers.Blocked('checkpoint_owner_changed')
+    checkpoint = saved.get('checkpoint')
+    return (checkpoint if isinstance(checkpoint, dict) else None), path
+
+
+def _release_record(record: Path | None, *, deferred: bool, identity: dict) -> Callable[[], None] | None:
+    """Drop the daemon record now, or hand back what drops it once the pane is surely gone.
+
+    What is handed back drops the record only while it still names this binding: a relaunch
+    that wrote its own record in the meantime keeps it.
+    """
+    if record is None:
+        return None
+    # The same record lock the move rebind and worker saves take: a record drop
+    # must not interleave with a transaction that is re-reading and rewriting
+    # the exact file, or a deleted record would come back stale.
+    guard = workers.checkpoint_guard_path(record)
+    if not deferred:
+        with file_lock(guard):
+            record.unlink()
+        return None
+
+    def drop() -> None:
+        with file_lock(guard):
+            try:
+                saved = json.loads(record.read_bytes())
+            except (OSError, ValueError):
+                return
+            if isinstance(saved, dict) and saved.get('binding') == identity:
+                record.unlink(missing_ok=True)
+
+    return drop
+
+
+def _pane_gone(socket: str, pane: str) -> bool:
+    """True only when tmux proves the pane does not exist or is dead.
+
+    For a caller that holds a pane id alone: a tmux that cannot be asked, or
+    answers something unexpected, proves nothing, and the pane then counts as
+    present so nothing is torn down on a guess.
+    """
+    if not _is_pane(pane) or not isinstance(socket, str) or not os.path.isabs(socket):
+        return False
+    panes = _panes(socket)
+    return panes is not None and panes.get(pane, ('1', '', ''))[0] == '1'
+
+
+def _panes(socket: str) -> dict | None:
+    """The server's panes by id as ``(dead, agent, launch)``; ``{}`` when tmux reports no server.
+
+    ``None`` when nothing is proven: tmux could not be run or failed for another
+    reason, or its answer is not the listing that was asked for.
+    """
+    try:
+        answer = subprocess.run(
+            ['tmux', '-S', socket, 'list-panes', '-a', '-F', PANE_FIELDS],
+            timeout=PANE_QUERY_S, capture_output=True, text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if answer.returncode != 0:
+        return {} if NO_SERVER.search(str(answer.stderr or '')) else None
+    panes: dict = {}
+    for line in str(answer.stdout or '').splitlines():
+        fields = line.split('|')
+        if len(fields) != 4 or not _is_pane(fields[0]) or fields[1] not in ('0', '1'):
+            return None
+        panes[fields[0]] = (fields[1], fields[2], fields[3])
+    return panes
+
+
+def _is_pane(pane) -> bool:
+    return isinstance(pane, str) and len(pane) > 1 and pane.startswith('%')
+
+
+def _pane_absent(dispatcher, agent_name: str) -> bool:
+    """True only when nothing names a live tmux pane of this agent's worker.
+
+    A launch record without worker keys, or no launch record and no pane named
+    by the runtime, releases the agent: no worker was started for it. Otherwise
+    the pane must be named, its socket one absolute path the records agree on,
+    and tmux itself must say the pane is not there. A deleted record, a tmux
+    error or an unreadable answer never proves a worker gone.
+    """
+    layout = getattr(dispatcher, '_layout', None)
+    registry = getattr(dispatcher, '_registry', None)
+    if layout is None or registry is None:
+        return False
+    try:
+        runtime = registry.get(agent_name)
+        provider = str(getattr(registry.spec_for(agent_name), 'provider', '') or '').strip().lower()
+    except Exception:
+        return False
+    if not provider:
+        return True
+    try:
+        sidecar = json.loads((layout.ccb_dir / session_filename_for_agent(provider, agent_name)).read_bytes())
+    except FileNotFoundError:
+        sidecar = None
+    except Exception:
+        return False
+    if sidecar is not None and not isinstance(sidecar, dict):
+        return False
+    if sidecar is not None and not any(key in sidecar for key in WORKER_RECORD_KEYS):
+        return True
+    pane = getattr(runtime, 'pane_id', None) if sidecar is None else sidecar.get('pane_id') or getattr(runtime, 'pane_id', None)
+    sockets = {value for value in (getattr(runtime, 'tmux_socket_path', None),) if value}
+    if sidecar is not None and sidecar.get('tmux_socket_path'):
+        sockets.add(sidecar['tmux_socket_path'])
+    if not _is_pane(pane):
+        return sidecar is None  # a worker was launched, but nothing names where
+    socket = next(iter(sockets)) if len(sockets) == 1 else None
+    if socket is None or not isinstance(socket, str) or not os.path.isabs(socket):
+        return False  # no socket, or the records disagree on it
+    panes = _panes(socket)
+    if panes is None:
+        return False
+    state = panes.get(pane)
+    if state is None:
+        return True  # tmux listed its panes and this one is not among them
+    dead, agent, _launch = state
+    # A live pane is gone for this agent only when tmux says it is another agent's.
+    return dead == '1' or (bool(agent) and agent != agent_name)
+
+
+def _reason(exc: Exception) -> str:
+    """The worker's own reason code when it gave one; the exception's type otherwise."""
+    if isinstance(exc, workers.Blocked):
+        return str(exc)
+    reason = getattr(exc, 'reason', None)
+    return str(reason) if isinstance(reason, str) and reason else type(exc).__name__
+
+
+__all__ = [
+    'RESTING',
+    'WORKER_NOT_SETTLED',
+    'SettledWorker',
+    'WorkerBusy',
+    'inspect',
+    'launch_past_worker',
+    'owned',
+    'settle',
+    'source_for',
+]

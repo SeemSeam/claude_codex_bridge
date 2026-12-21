@@ -128,6 +128,7 @@ def _agent_runtime_from_record(record: dict) -> AgentRuntime:
         pid=record.get('pid'),
         started_at=record.get('started_at'),
         last_seen_at=record.get('last_seen_at'),
+        dispatch_idle_since=record.get('dispatch_idle_since'),
         runtime_ref=record.get('runtime_ref'),
         session_ref=record.get('session_ref'),
         workspace_path=record.get('workspace_path'),

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import shlex
 import stat
 import os
+import sys
 from pathlib import Path
 from .socket_paths import socket_temp_root
 from .platform import collab_enabled
@@ -22,10 +24,11 @@ from provider_backends.native_cli_support.launcher import (
 from provider_backends.pi.launcher import _PI_COMPLETION_EXTENSION_SOURCE
 from provider_backends.pi.launcher import _has_session_control, _template_parts
 from provider_backends.omp.session import (
-    OMP_RESTART_SESSION_MARKER, render_restart_command, resume_binding_for_launch,
+    OMP_RESTART_SESSION_MARKER, never_used, render_restart_command, resume_binding_for_launch,
 )
 from provider_core.contracts import ProviderRuntimeLauncher
 from provider_core.pathing import session_filename_for_agent
+from provider_backends.residency import policy
 from provider_core.runtime_shared import provider_start_parts
 
 _OMP_COMPLETION_SCHEMA_VERSION = 1
@@ -90,12 +93,18 @@ def prepare_launch_context(
         prepared_state,
     )
     payload["omp_session_dir"] = str(_omp_session_dir(payload))
+    if policy.mode(spec) in policy.WORKER_MODES:
+        payload['omp_worker_lease'] = str(context.paths.ccbd_lease_path)
+    session_file = context.paths.ccb_dir / session_filename_for_agent("omp", spec.name)
     payload.update(resume_binding_for_launch(
-        context.paths.ccb_dir / session_filename_for_agent("omp", spec.name),
+        session_file,
         agent_name=spec.name, project_id=context.project.project_id,
         work_dir=Path(str(payload.get("workspace_path") or plan.workspace_path)),
         session_dir=_omp_session_dir(payload),
     ))
+    # Read before this launch writes its own sidecar: the Agent was never used when the project never
+    # wrote one, or when the launch that wrote it started childless and observed no session.
+    payload['omp_never_used'] = never_used(session_file, payload['omp_resume_status'])
     return payload
 
 
@@ -113,6 +122,7 @@ def _launch_config() -> NativeCliLaunchConfig:
             "CCB_OMP_COMPLETION_EVENTS",
             "CCB_OMP_DISPATCH_EVENTS",
             "CCB_OMP_COMPOSER_SOCKET",
+            "CCB_OMP_IDLE_GC_SECONDS",
         ),
     )
 
@@ -145,9 +155,56 @@ def _build_start_cmd(
         runtime_dir=runtime_dir,
         launch_session_id=launch_session_id,
     )
-    _materialize_terminal_overlay(prepared_state, runtime_dir)
-    if collab_enabled():
+    _materialize_terminal_overlay(prepared_state, runtime_dir, env=spec.env)
+    if 'CCB_OMP_WORKER_NONCE' in spec.env:
+        raise ValueError('CCB_OMP_WORKER_NONCE is reserved for the dedicated worker')
+    from .worker import NEVER_USED, cold_fresh, enabled, signature
+    residency = policy.mode(spec)
+    # The legacy opt-in keeps its M5 launch checks on every Agent; an explicit
+    # CCB_RESIDENCY on a protected Agent stays an ordinary pane.
+    legacy = policy.requested(spec) is None and spec.env.get('CCB_OMP_WORKER') == '1'
+    if residency in policy.WORKER_MODES or legacy:
+        overrides = any(arg.split('=', 1)[0] in ('--session-dir', '--no-session', '--mode', '--print', '-p', '--')
+                        for arg in spec.startup_args)
+        if (not enabled(spec) or explicit or overrides or spec.provider_command_template
+                or provider_start_parts('omp') != ['omp'] or not prepared_state.get('omp_worker_lease')):
+            raise ValueError('OMP worker requires a dedicated Linux OMP launch without session overrides')
+        # A cold worker opens its first session for a queued task. That may be
+        # the exact session the launch bound, or a fresh one only when the
+        # launch proves that no native history is bound; never a blank session
+        # over history that cannot be restored.
+        status = prepared_state['omp_resume_status']
+        if residency == policy.ONDEMAND and status != 'exact_session_selected' and not cold_fresh(status):
+            raise ValueError('OMP ondemand worker requires an exact session binding or a launch without native history')
+        # The project's implicit ``auto`` starts the same way for an Agent no launch ever used: a
+        # session opened before the first task holds no durable history, and a pane that cannot be
+        # settled cannot be killed. Only that launch goes childless, and its mode stays ``auto``.
+        # Nobody asked for this ``auto``, so it never opens a fresh session over a record it cannot
+        # read or that names another Agent, project or work dir: such a launch is refused, where the
+        # M5 launch an Agent asked for itself keeps its eager fresh start. An exact session is resumed.
+        if residency == policy.AUTO and getattr(spec, 'implicit_residency', False):
+            if (status in NEVER_USED and prepared_state.get('omp_never_used') is True):
+                prepared_state['omp_worker_cold'] = True
+            elif status not in ('exact_session_selected', 'fresh_restore_disabled'):
+                raise ValueError('OMP implicit auto worker requires an exact session binding or a never-used Agent')
+        prepared_state['omp_worker_signature'] = signature(spec)
+        prepared_state['omp_worker_mode'] = residency
+    elif collab_enabled():
         _prepare_collab_binding(prepared_state, runtime_dir, launch_session_id, spec)
+    # A long-lived tmux server may still have the previous launch's value.
+    # Agent overrides already go through the native launcher's spec.env.
+    key = "CCB_OMP_IDLE_GC_SECONDS"
+    prepared_state.pop("omp_idle_gc_seconds", None)
+    if key not in spec.env:
+        value = os.getenv(key, "").strip()
+        try:
+            seconds = float(value)
+        except ValueError:
+            seconds = 300
+        if math.isnan(seconds):
+            seconds = 300
+        delay = 0 if seconds <= 0 else min(max(seconds, 10), 86400)
+        prepared_state["omp_idle_gc_seconds"] = str(delay).removesuffix(".0")
     template = build_native_start_cmd(
         config,
         command,
@@ -156,6 +213,8 @@ def _build_start_cmd(
         launch_session_id,
         prepared_state=prepared_state,
     )
+    if not prepared_state.get('omp_worker_signature') and 'export ' in template:
+        template = 'unset CCB_OMP_WORKER_NONCE; ' + template
     if explicit:
         return template
     if template.count(OMP_RESTART_SESSION_MARKER) != 1:
@@ -211,7 +270,12 @@ def _build_session_payload(
             ),
         }
     )
-    if collab_enabled():
+    if prepared_state.get('omp_worker_signature'):
+        payload['omp_worker_signature'] = prepared_state['omp_worker_signature']
+        payload['omp_worker_mode'] = prepared_state['omp_worker_mode']
+        if prepared_state.get('omp_worker_cold'):
+            payload['omp_worker_cold'] = True  # started childless: the daemon alone opens the first session
+    elif collab_enabled():
         payload.update(
             omp_collab_socket=str(prepared_state.get("omp_collab_socket") or ""),
             omp_collab_protocol_version=3,
@@ -257,22 +321,39 @@ def _prepare_collab_binding(prepared_state, runtime_dir, launch_session_id, spec
 
 
 def _wrap_collab_command(command: str, prepared_state: dict[str, object]) -> str:
+    if signature := prepared_state.get('omp_worker_signature'):
+        from .worker import COLD_AUTO_FLAG, COLD_FLAG
+        script = Path(__file__).with_name('worker.py').resolve()
+        worker = [sys.executable, '-I', str(script), str(prepared_state['omp_worker_lease']), str(signature)]
+        if prepared_state.get('omp_worker_cold'):
+            worker.append(COLD_AUTO_FLAG)
+        elif prepared_state['omp_worker_mode'] == policy.ONDEMAND:
+            worker.append(COLD_FLAG)
+        prefix = shlex.join(worker)
+        return f'exec {prefix} {command}'
     supervisor = Path(__file__).with_name("collab_runtime.mjs").resolve()
     binding = _path_from_prepared(prepared_state, "omp_collab_binding")
     # Preserve the complete command, including quoted semicolons and templates.
     return f"bun {shlex.quote(str(supervisor))} {shlex.quote(str(binding))} -- /bin/sh -c {shlex.quote(command)}"
 
 
-def _materialize_terminal_overlay(prepared_state: dict[str, object], runtime_dir: Path) -> None:
+def _materialize_terminal_overlay(prepared_state: dict[str, object], runtime_dir: Path, *, env=None) -> None:
     config_dir = runtime_dir / "terminal"
     config_dir.mkdir(parents=True, exist_ok=True)
     overlay = config_dir / "omp-display.json"
     # Passthrough images can escape the pane on resize; rebuilding scrollback
     # keeps reflowed history without appending a second copy of the transcript.
-    _write_owner_only(overlay, json.dumps({
+    settings = {
         "terminal": {"showImages": False},
         "tui": {"resizeScrollback": "rebuild"},
-    }) + "\n")
+    }
+    # Only adjust the native host's idle timeout. Never enable sharing,
+    # change its identity boundary, or close a transport from outside OMP.
+    key = "CCB_OMP_MCP_IDLE_MINUTES"
+    value = (env or {}).get(key, os.getenv(key, "")).strip()
+    if value.isascii() and value.isdecimal() and len(value) <= 4 and 1 <= int(value) <= 1440:
+        settings["mcp"] = {"idleStopMinutes": int(value)}
+    _write_owner_only(overlay, json.dumps(settings) + "\n")
     prepared_state["omp_terminal_overlay"] = str(overlay)
 
 
@@ -293,7 +374,7 @@ def _omp_visible_args(prepared_state: dict[str, object]) -> tuple[str, ...]:
         "--config",
         str(_path_from_prepared(prepared_state, "omp_terminal_overlay")),
     )
-    if collab_enabled():
+    if collab_enabled() and not prepared_state.get('omp_worker_signature'):
         args = (*args, "--config", str(_path_from_prepared(prepared_state, "omp_collab_overlay")))
     if prepared_state.get("omp_explicit_session_control") is False:
         return (*args, OMP_RESTART_SESSION_MARKER)
@@ -319,6 +400,8 @@ def _omp_visible_env(prepared_state: dict[str, object]) -> dict[str, str]:
         "CCB_OMP_COMPLETION_EVENTS": str(completion_events),
         "CCB_OMP_DISPATCH_EVENTS": str(dispatch_events),
         "CCB_OMP_COMPOSER_SOCKET": str(prepared_state.get("omp_draft_guard_socket") or ""),
+        **({"CCB_OMP_IDLE_GC_SECONDS": str(prepared_state["omp_idle_gc_seconds"])}
+           if "omp_idle_gc_seconds" in prepared_state else {}),
     }
 
 

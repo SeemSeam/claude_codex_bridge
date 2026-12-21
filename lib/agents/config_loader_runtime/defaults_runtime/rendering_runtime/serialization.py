@@ -47,8 +47,9 @@ def update_optional_agent_fields(payload: dict[str, object], spec) -> None:
     startup_args = _config_startup_args(spec)
     if startup_args:
         payload['startup_args'] = list(startup_args)
-    if spec.env:
-        payload['env'] = dict(spec.env)
+    env = spec.explicit_env()
+    if env:
+        payload['env'] = env
     if spec.api != AgentApiSpec():
         payload.update(spec.api.to_record())
     provider_profile_payload = _provider_profile_config_dict(spec)
@@ -207,9 +208,18 @@ def _config_startup_args(spec) -> tuple[str, ...]:
     return startup_args
 
 
+def residency_to_config_dict(residency) -> dict[str, object] | None:
+    """What the ``[residency]`` table says; None when nothing is written (absent or empty table).
+
+    Only the keys the text wrote come back, so an implicit ``default_mode`` stays implicit.
+    """
+    return None if residency is None else (residency.to_config_dict() or None)
+
+
 __all__ = [
     'agent_spec_to_config_dict',
     'agent_spec_to_hybrid_overlay_dict',
     'loop_capacity_to_config_dict',
+    'residency_to_config_dict',
     'update_optional_agent_fields',
 ]
