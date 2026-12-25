@@ -49,6 +49,44 @@ void main() {
     expect(find.text('demo'), findsNothing);
   });
 
+  testWidgets(
+    'iOS onboarding keeps QR and code pairing without Android controls',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ProjectHomeScreen(
+            repository: FakeMobileCcbRepository.demo(),
+            profileStore: GatewayHostProfileStore(
+              secureStore: MemorySecureStore(),
+            ),
+            showOnboardingWhenUnpaired: true,
+            autoActivateStoredProfile: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Local Network'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('project-home-onboarding-scan-button')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('gateway-pairing-panel')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('background-connection-switch')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('project-home-update-panel')),
+        findsNothing,
+      );
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
   testWidgets('stored product profile opens server project list on launch', (
     tester,
   ) async {

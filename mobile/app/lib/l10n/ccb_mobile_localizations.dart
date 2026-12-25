@@ -37,6 +37,11 @@ class CcbMobileLocalizations {
           ? '扫描电脑显示的二维码；地址和路由配置已经包含在其中。'
           : 'Scan the computer QR; it already contains the address and route configuration.';
 
+  String get iosLanPairingHint =>
+      isChinese
+          ? '使用局域网时，请允许 CCB Mobile 访问本地网络。若连接失败，请在“设置”→“隐私与安全性”→“本地网络”中检查权限后重试。'
+          : 'For LAN pairing, allow Local Network access. If connection fails, check Settings → Privacy & Security → Local Network and try again.';
+
   String get pairing => isChinese ? '正在配对' : 'Pairing';
 
   String get scanComputerQr => isChinese ? '扫描电脑二维码' : 'Scan computer QR';
