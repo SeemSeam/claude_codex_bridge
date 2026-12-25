@@ -19,6 +19,14 @@ quiescing, hibernation and the wake, until the restored provider's own screen re
 bounded; past the bound preservation gives way to ordered passthrough, so a refused exit never loses
 or doubles a byte.
 
+A confirmed sleep leaves the provider's last frame on the pane, and the restored provider paints its
+screen in steps: a clear of the pane's history first, then partial repaints, each shown as it
+arrives. On a wake after a confirmed sleep the first repaint, from that clear on, is held back for
+``WAKE_HOLD_S`` and handed over as one packet, so the retained frame gives way to the restored screen
+without the clear and the half-painted screens between. The provider's startup probes pass before the
+clear, nothing is reordered or dropped, the hold is bounded in time and size, and the keyboard never
+waits for it.
+
 All PTY I/O is nonblocking and serialized with ownership changes under one lock. Only the worker
 attaches a child and only a publication opens the keyboard. The wake RPC runs on its own thread, never
 on the relay and never under the lock, and it never carries the user's text.
@@ -41,7 +49,10 @@ RECENT_S = 1.0  # how long after a keystroke a sleep still counts the keyboard a
 WAKE_RETRY_S = 0.5  # how long a failed or busy wake waits before its next attempt
 WAKE_TIMEOUT_S = 30.0  # how long an accepted wake may take to attach the child it asked for
 WAKE_ATTEMPTS = 3
+WAKE_HOLD_S = 0.15  # how long the first repaint of a retained wake is held back to reach the pane as one packet
+WAKE_ARM_S = 30.0  # how long after a retained wake the child's history clear is awaited; a later one is an ordinary repaint
 CLEAR = b'\x1b[2J\x1b[H'
+CLEAR_ALL = b'\x1b[H\x1b[2J\x1b[3J'  # a provider's history clear: where the restored screen's first repaint begins
 # The terminal modes a provider may leave engaged once its shutdown output is dropped: synchronized
 # output, the kitty keyboard protocol, modifyOtherKeys and SGR. Ending them cannot touch the visible
 # frame: no clear, home, cursor move or alternate-screen exit is written.
@@ -55,6 +66,85 @@ def _draft():
     """Pi's keyboard draft: the one decoder CCB's native panes have for typeahead."""
     from provider_backends.residency.pi_tty import _Draft
     return _Draft()
+
+
+class _StartupHold:
+    """One retained wake's first repaint: held back from the pane and handed over as one packet.
+
+    A provider restores its screen in steps, a clear of the pane's history (``CLEAR_ALL``) first and
+    partial repaints after, each shown as it arrives. Until the clear everything passes as it arrives,
+    so the startup's probes are answered at once. From the clear on, what the child writes is kept
+    for ``hold`` seconds and let through together: the pane goes from its retained frame to the
+    restored screen without the clear and the partial repaints in between. The clear is awaited for
+    ``arm`` seconds after the wake; a later one is an ordinary repaint. Nothing is parsed beyond the
+    clear, reordered or dropped, and too much to keep is let through at once. A clear cut in two by a
+    read waits for its other half; a fragment left dangling goes through alone when its time is up.
+    """
+
+    def __init__(self, hold, limit, arm):
+        self._hold, self._limit = hold, limit
+        self._fragment = b''  # the end of the last read: maybe the clear's beginning
+        self._kept = bytearray()  # the clear and everything written since
+        self._armed_until = time.monotonic() + arm  # when a clear is no longer the wake's first repaint
+        self._until = self._armed_until  # when a dangling fragment, the kept repaint or the wait ends
+        self._done = False  # once the repaint was let through or no longer awaited
+
+    @property
+    def deadline(self):
+        """When something kept here must reach the pane or the wait for the clear is over."""
+        return self._until
+
+    @property
+    def done(self):
+        """Whether this wake's repaint was let through or is no longer awaited."""
+        return self._done
+
+    @property
+    def holding(self):
+        """Whether the clear or its beginning is kept here."""
+        return bool(self._kept or self._fragment)
+
+    def feed(self, data):
+        """What may reach the pane now of ``data``; the rest is kept, in order."""
+        if self._done:
+            return data
+        if self._kept:
+            self._kept.extend(data)
+            return b'' if len(self._kept) < self._limit else self.release()  # too much to keep
+        fragment, self._fragment = self._fragment, b''
+        data = fragment + data
+        at = data.find(CLEAR_ALL)
+        if at >= 0:
+            self._kept.extend(data[at:])
+            self._until = time.monotonic() + self._hold
+            return data[:at]
+        for size in range(min(len(CLEAR_ALL) - 1, len(data)), 0, -1):
+            if data[-size:] == CLEAR_ALL[:size]:
+                self._fragment = data[-size:]
+                if not fragment or not self._fragment.startswith(fragment):
+                    self._until = min(self._armed_until, time.monotonic() + self._hold)
+                break
+        else:
+            self._until = self._armed_until
+        return data[:len(data) - len(self._fragment)]
+
+    def expire(self):
+        """The time is up: a kept repaint goes through whole and the hold is over; a dangling fragment
+        goes through alone; a clear no longer awaited is not held when it comes."""
+        if self._kept:
+            return self.release()
+        data, self._fragment = self._fragment, b''
+        if time.monotonic() >= self._armed_until:
+            self._done, self._until = True, None
+        else:
+            self._until = self._armed_until
+        return data
+
+    def release(self):
+        """Everything kept here, in order; from here on every byte passes as it arrives."""
+        data = self._fragment + bytes(self._kept)
+        self._kept, self._fragment, self._until, self._done = bytearray(), b'', None, True
+        return data
 
 
 class NativeDisplay:
@@ -88,6 +178,8 @@ class NativeDisplay:
         self._epoch = 0
         self._frozen = self._preserve = self._banner = False
         self._sized = None
+        self._repaint = None  # the first repaint of a wake after a confirmed sleep while it is awaited or held back
+        self._armed = False  # a confirmed sleep left its frame on the pane: the next child's first repaint is held
         self._out = bytearray()  # what the pane is owed
         self._held = bytearray()  # output received after the sleep boundary, replayed or dropped
         self._keyboard = self.interactive
@@ -146,7 +238,9 @@ class NativeDisplay:
     def attach(self, master):
         """Take the PTY master of a new child, its close included.
 
-        Its screen is relayed from its first byte; its keyboard opens only at ``publish``.
+        Its screen is relayed from its first byte and its keyboard opens only at ``publish``. After a
+        confirmed sleep the pane keeps its frame and the child's first repaint, from its history clear
+        on, is handed over as one packet.
         """
         self.start()
         os.set_blocking(master, False)
@@ -173,7 +267,10 @@ class NativeDisplay:
                 self._out.extend(CLEAR)
                 self._banner = False
             # A retained frame of the last sleep stays exactly where it is: the restored provider's
-            # own screen replaces it. Nothing here clears the pane first.
+            # own screen replaces it, its first repaint held back for a moment and handed over as one
+            # packet. Nothing here clears the pane first.
+            self._repaint = _StartupHold(WAKE_HOLD_S, HOLD_LIMIT, WAKE_ARM_S) if self._armed else None
+            self._armed = False
             self._resize()
             self._kick()
 
@@ -208,6 +305,7 @@ class NativeDisplay:
                     self._exit()
                     return True  # the child is already gone: nothing is left to hold
                 self._display(data)
+            self._settle_repaint()  # held back or not, what the child wrote before the boundary is shown
             self._frozen = self._preserve = True
             return True
 
@@ -228,7 +326,8 @@ class NativeDisplay:
 
         A confirmed cooperative close (``sleeping``) drops what the boundary holds, so the pane keeps
         the provider's last real frame, and closes the terminal at once: a leftover process must not
-        hold it open. Any other end has let the child's final output through, so that end is awaited.
+        hold it open. The wake after it hands the child's first repaint over as one packet. Any other
+        end has let the child's final output through, so that end is awaited.
         The keyboard leaves with the child: keys typed behind a confirmed exit are the next
         activation's draft, and a draft no editor ever took is not carried into another activation.
         """
@@ -241,6 +340,7 @@ class NativeDisplay:
             if sleeping and self.enabled:
                 self._held.clear()
                 self._out.extend(RETAIN)
+                self._armed = True
                 self._kick()
 
     def close(self):
@@ -283,6 +383,8 @@ class NativeDisplay:
         return self._eof or self._master is None
 
     def _release(self):
+        self._settle_repaint()  # what the hold kept is shown before the child's terminal goes
+        self._repaint = None
         master, self._master = self._master, None
         if master is not None:
             os.close(master)
@@ -324,6 +426,7 @@ class NativeDisplay:
         except OSError:
             return  # the child just closed
         self._sized = size
+        self._settle_repaint()  # the retained frame a resized pane no longer shows is not worth keeping
 
     def _display(self, data):
         if not self.enabled:
@@ -337,7 +440,31 @@ class NativeDisplay:
                 self._out.extend(self._held)
                 self._held.clear()
         else:
-            self._out.extend(data)
+            repaint = self._repaint
+            if repaint is None:
+                self._out.extend(data)
+            else:
+                self._out.extend(repaint.feed(data))
+                if repaint.done:
+                    self._repaint = None
+
+    def _settle_repaint(self):
+        """What the hold kept reaches the pane now, in order; a hold that keeps nothing still awaits the
+        clear (caller holds the lock)."""
+        repaint = self._repaint
+        if repaint is not None and repaint.holding:
+            self._out.extend(repaint.release())
+            self._repaint = None
+            self._kick()  # freeze or detach can release while the relay is blocked in poll()
+
+    def _expire_repaint(self):
+        """The hold's time is up: the pane gets what it kept, and a wake whose clear never came holds
+        nothing from here on (caller holds the lock)."""
+        repaint = self._repaint
+        if repaint is not None and time.monotonic() >= repaint.deadline:
+            self._out.extend(repaint.expire())
+            if repaint.done:
+                self._repaint = None
 
     def _flush(self):
         """Give the pane what it is owed; the unwritten suffix stays queued until the pane takes it."""
@@ -444,6 +571,8 @@ class NativeDisplay:
                         self._resize()
                         resize = now + RESIZE_S
                     timeout = resize - now if timeout is None else min(timeout, resize - now)
+                    if self._repaint is not None:
+                        timeout = min(timeout, self._repaint.deadline - now)
             ready = poll.poll(None if timeout is None else max(0, int(timeout * 1000) + 1))
             with self._lock:
                 if self._closed:
@@ -468,6 +597,7 @@ class NativeDisplay:
                                 self._exit()
                             elif data:
                                 self._display(data)
+                self._expire_repaint()  # after what just arrived, so a read at the deadline is kept with the rest
 
     def _input(self, data):
         self._input_epoch += 1

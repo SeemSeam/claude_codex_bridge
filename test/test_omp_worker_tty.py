@@ -24,7 +24,7 @@ import termios
 from ccbd import socket_client
 from provider_backends.omp import worker as worker_module
 from provider_backends.omp import worker_tty
-from test_omp_worker_residency import BEFORE, CHECKPOINT
+from test_omp_worker_residency import BEFORE, CHECKPOINT, pane as output_pane
 from test_residency_omp_modes import _request
 
 
@@ -48,6 +48,11 @@ def receive(fd, expected):
 def quiet(fd):
     """Nothing reached this terminal."""
     assert not select.select([fd], [], [], 0.1)[0]
+
+
+def packet(fd, wait):
+    """One read from the terminal within ``wait`` seconds; ``b''`` when nothing arrived in time."""
+    return os.read(fd, 65536) if select.select([fd], [], [], wait)[0] else b''
 
 
 @contextmanager
@@ -104,6 +109,20 @@ def rig(tmp_path, monkeypatch, *, paired=True):
         assert termios.tcgetattr(pane) == original  # the pane's own modes return with the worker
         for fd in (outer, pane, *slaves):
             os.close(fd)
+
+
+@contextmanager
+def slept(monkeypatch, *, hold=0.3, arm=30.0):
+    """A pane whose child's sleep was confirmed: it keeps that child's last frame, and the next child's
+    history clear is awaited for ``arm`` seconds and its first repaint held for ``hold`` seconds."""
+    monkeypatch.setattr(worker_tty, 'WAKE_HOLD_S', hold)
+    monkeypatch.setattr(worker_tty, 'WAKE_ARM_S', arm)
+    with output_pane(monkeypatch) as (display, outer, child, end):
+        end(child())
+        assert display.freeze()
+        display.detach(sleeping=True)
+        receive(outer, worker_tty.RETAIN)
+        yield display, outer, child, end
 
 
 def test_a_printable_key_wakes_once_and_the_draft_is_pasted_once_at_publication(tmp_path, monkeypatch):
@@ -404,3 +423,156 @@ def test_a_sleep_is_refused_while_input_is_newer_than_the_daemon_judged_and_the_
                         checkpoint=CHECKPOINT) == dict(phase='resident', child=4242, born=7, probe=dict(
                             state='idle', pid=4242, interactive=True, input_epoch=judged + 1, editor_busy=False))
         assert 'residency_exit' not in ops and worker.phase == 'resident' and worker.saved is None
+
+
+# --- the first repaint of a retained wake ---------------------------------------------------------------------------
+
+
+def test_a_staged_startup_repaint_reaches_the_pane_of_a_retained_wake_as_one_packet(monkeypatch):
+    with slept(monkeypatch, hold=0.5) as (_, outer, child, _):
+        restored = child()
+        probes = b'\x1b[?2026$p\x1b[?1004$p\x1b[6n'  # the startup's probes: answered while the retained frame stays
+        os.write(restored, probes)
+        receive(outer, probes)
+        steps = [worker_tty.CLEAR_ALL + b'\x1b[?7llogo', b'\x1b[?5522h\x1b]0;omp\x07', b'\x1b[?25l\x1b[?7leditor line',
+                 b'notice']  # the clear, then partial repaints with the modes written between them
+        started = time.monotonic()
+        for step in steps:
+            os.write(restored, step)
+            time.sleep(0.03)  # staged like the provider's: each written as soon as it is ready
+        quiet(outer)  # the retained frame stays while the restored screen is incomplete
+        assert packet(outer, 3) == b''.join(steps)  # one packet: every byte, in order, once
+        assert time.monotonic() - started >= 0.5
+        os.write(restored, worker_tty.CLEAR_ALL + b'again')  # one hold per wake
+        assert packet(outer, 0.1) == worker_tty.CLEAR_ALL + b'again'
+
+
+def test_a_first_launch_and_a_launch_after_an_ended_child_pass_their_repaint_through_as_it_arrives(monkeypatch):
+    monkeypatch.setattr(worker_tty, 'WAKE_HOLD_S', 0.5)
+    monkeypatch.setattr(worker_tty, 'EOF_S', 0.01)
+    with output_pane(monkeypatch) as (display, outer, child, end):
+        first = child()
+        os.write(first, worker_tty.CLEAR_ALL + b'first launch')  # no frame is retained to keep
+        assert packet(outer, 0.1) == worker_tty.CLEAR_ALL + b'first launch'
+        end(first)
+        display.detach(sleeping=False)  # not a confirmed sleep: the next launch is no retained wake
+        second = child()
+        os.write(second, worker_tty.CLEAR_ALL + b'next launch')
+        assert packet(outer, 0.1) == worker_tty.CLEAR_ALL + b'next launch'
+
+
+@pytest.mark.parametrize('cut', range(1, len(worker_tty.CLEAR_ALL)))
+def test_a_clear_cut_by_a_read_still_begins_the_hold(monkeypatch, cut):
+    with slept(monkeypatch, hold=0.25) as (_, outer, child, _):
+        restored = child()
+        os.write(restored, worker_tty.CLEAR_ALL[:cut])
+        time.sleep(0.02)  # read on its own: the clear's beginning waits for the rest
+        os.write(restored, worker_tty.CLEAR_ALL[cut:] + b'logo')
+        quiet(outer)
+        assert packet(outer, 3) == worker_tty.CLEAR_ALL + b'logo'
+
+
+def test_a_fragment_of_the_clear_that_never_completes_is_let_through_whole_at_its_bound(monkeypatch):
+    with slept(monkeypatch, hold=0.3) as (_, outer, child, _):
+        restored = child()
+        os.write(restored, worker_tty.CLEAR_ALL[:-2])  # the clear's beginning...
+        quiet(outer)  # ...kept while the rest may still come
+        assert packet(outer, 3) == worker_tty.CLEAR_ALL[:-2]  # ...which never comes: let through alone at the bound
+        os.write(restored, worker_tty.CLEAR_ALL[:7])
+        time.sleep(0.02)
+        os.write(restored, b'Kline')  # an erasure, not a clear after all
+        assert packet(outer, 0.1) == worker_tty.CLEAR_ALL[:7] + b'Kline'  # at once, whole and in order
+        os.write(restored, worker_tty.CLEAR_ALL + b'late')  # the wake's clear is awaited still
+        quiet(outer)
+        assert packet(outer, 3) == worker_tty.CLEAR_ALL + b'late'
+
+
+def test_the_hold_ends_at_its_bound_while_the_provider_keeps_repainting_and_the_next_sleep_arms_another(monkeypatch):
+    with slept(monkeypatch, hold=0.2) as (display, outer, child, _):
+        restored = child()
+        frames = [b'frame %d' % index for index in range(8)]  # an animated logo: a repaint every 30 ms
+        started = time.monotonic()
+        os.write(restored, worker_tty.CLEAR_ALL + b'logo')
+        for frame in frames:
+            time.sleep(0.03)
+            os.write(restored, frame)
+        shown = packet(outer, 3)
+        assert time.monotonic() - started >= 0.2 and shown.startswith(worker_tty.CLEAR_ALL + b'logo')
+        everything = worker_tty.CLEAR_ALL + b'logo' + b''.join(frames)
+        receive(outer, everything[len(shown):])  # past the bound every repaint passes as it arrives: nothing lost, nothing twice
+        os.write(restored, worker_tty.CLEAR_ALL + b'again')  # the wake held one repaint
+        assert packet(outer, 0.1) == worker_tty.CLEAR_ALL + b'again'
+        display.freeze()
+        display.detach(sleeping=True)
+        receive(outer, worker_tty.RETAIN)
+        third = child()
+        os.write(third, worker_tty.CLEAR_ALL + b'third')
+        quiet(outer)
+        assert packet(outer, 3) == worker_tty.CLEAR_ALL + b'third'
+
+
+def test_an_ended_child_and_a_frozen_boundary_show_what_the_hold_kept_at_once(monkeypatch):
+    with slept(monkeypatch, hold=0.5) as (display, outer, child, end):
+        restored = child()
+        os.write(restored, worker_tty.CLEAR_ALL + b'could not resume')  # kept with the repaint...
+        end(restored)  # ...and the child is gone before the hold ends
+        assert packet(outer, 0.2) == worker_tty.CLEAR_ALL + b'could not resume'  # its last output shows at once
+        display.detach(sleeping=True)
+        receive(outer, worker_tty.RETAIN)
+        restored = child()
+        os.write(restored, worker_tty.CLEAR_ALL + b'before the boundary')
+        assert display.freeze()  # what the child wrote before the boundary closes is shown, kept or not
+        assert packet(outer, 0.2) == worker_tty.CLEAR_ALL + b'before the boundary'
+
+
+def test_a_resized_pane_shows_what_the_hold_kept_at_once(monkeypatch):
+    monkeypatch.setattr(worker_tty, 'RESIZE_S', 0.01)
+    with slept(monkeypatch, hold=0.5) as (display, outer, child, _):
+        restored = child()
+        os.write(restored, worker_tty.CLEAR_ALL + b'logo')
+        eventually(lambda: display._repaint.holding)
+        started = time.monotonic()
+        fcntl.ioctl(1, termios.TIOCSWINSZ, struct.pack('HHHH', 34, 120, 0, 0))  # the pane no longer shows the frame kept
+        receive(outer, worker_tty.CLEAR_ALL + b'logo')
+        assert time.monotonic() - started < 0.45
+
+
+def test_a_repaint_too_large_to_keep_is_let_through_at_once(monkeypatch):
+    monkeypatch.setattr(worker_tty, 'HOLD_LIMIT', 4096)
+    with slept(monkeypatch, hold=0.5) as (_, outer, child, _):
+        restored = child()
+        os.write(restored, worker_tty.CLEAR_ALL + b'x' * 8192)
+        started = time.monotonic()
+        receive(outer, worker_tty.CLEAR_ALL + b'x' * 8192)  # the bound fails open: every byte, in order
+        assert time.monotonic() - started < 0.45
+        os.write(restored, b'after')
+        assert packet(outer, 0.1) == b'after'  # and nothing more is kept
+
+
+def test_a_clear_that_comes_too_late_for_the_wake_passes_through(monkeypatch):
+    with slept(monkeypatch, hold=0.3, arm=0.2) as (_, outer, child, _):
+        restored = child()
+        time.sleep(0.25)
+        os.write(restored, worker_tty.CLEAR_ALL + b'a later /clear')  # not the wake's first repaint
+        assert packet(outer, 0.1) == worker_tty.CLEAR_ALL + b'a later /clear'
+
+
+def test_the_hold_keeps_the_keyboard_live_and_no_key_waits_for_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker_tty, 'WAKE_HOLD_S', 0.3)
+    monkeypatch.setattr(worker_tty, 'RECENT_S', 0)
+    with rig(tmp_path, monkeypatch) as (display, outer, attach, _, _, _):
+        attach()
+        display.publish()
+        assert display.freeze(0)
+        os.write(outer, b'next\r')  # typed behind the exit
+        eventually(lambda: display.pending)
+        display.detach(sleeping=True)
+        receive(outer, worker_tty.RETAIN)
+        restored = attach()
+        os.write(restored, worker_tty.CLEAR_ALL + b'logo')  # the restored screen is held back...
+        quiet(outer)  # ...while the pane keeps the retained frame
+        display.publish()  # the editor is ready meanwhile: the draft is the child's at once
+        receive(restored, b'\x1b[200~next\x1b[201~')
+        os.write(outer, b'k')
+        receive(restored, b'k')  # and so is every later key
+        receive(outer, worker_tty.CLEAR_ALL + b'logo')
