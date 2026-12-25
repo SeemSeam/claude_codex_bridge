@@ -40,6 +40,20 @@
 
 </div>
 
+---
+
+<a href="https://mozhenzhen.com/go/claude-codex-bridge">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/partners/ccb-zh-tile-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="../assets/partners/ccb-zh-tile-light.png">
+    <img alt="CCB × 模真真" src="../assets/partners/ccb-zh-tile-light.png">
+  </picture>
+</a>
+
+模真真：买 AI 别花冤枉钱！API/套餐比价、模型验真、免费额度与免密钥 MCP，全部免费查：[mozhenzhen.com](https://mozhenzhen.com/go/claude-codex-bridge)
+
+---
+
 <a id="why-ccb"></a>
 
 ## 为什么用 CCB？
