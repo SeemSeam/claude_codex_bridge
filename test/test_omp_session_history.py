@@ -46,6 +46,17 @@ def test_legacy_launch_resumes_observed_session_not_newest(tmp_path):
     assert binding["omp_resume_status"] == "exact_session_ready"
 
 
+def test_a_cold_launch_keeps_its_selected_history_until_the_first_native_observation(tmp_path):
+    root, native, events, event, data, record = fixture(tmp_path)
+    events.write_text('')
+    data.update(omp_resume_status='exact_session_selected', omp_session_id='native-old', omp_session_path=str(native))
+    record.write_text(json.dumps(data))
+    assert resolve(tmp_path, root, record)['omp_resume_session_path'] == str(native)
+
+    native.unlink()
+    assert resolve(tmp_path, root, record)['omp_resume_status'].startswith('fresh_')
+
+
 @pytest.mark.parametrize("field,value", [("actor", "other"), ("launch_session_id", "ccb-stale"),
                                          ("runtime_instance_id", ""), ("schema_version", 2)])
 def test_foreign_or_invalid_observations_never_restore(tmp_path, field, value):

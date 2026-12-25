@@ -20,18 +20,15 @@ LEGACY_OMP_WORKER_ENV_NAME = policy.LEGACY_OMP_ENV_NAME
 # What a project gets when its config names no mode: a worker that may hibernate when idle.
 DEFAULT_RESIDENCY_MODE = AUTO
 DEFAULT_RESIDENCY_IDLE_S = 1800
-DEFAULT_RESIDENCY_MIN_RESIDENT_S = 600
 DEFAULT_RESIDENCY_PROBE_INTERVAL_S = 30
 # Inclusive bounds, in whole seconds, of each time threshold.
 RESIDENCY_SECONDS_BOUNDS = {
     'idle_s': (1, 86400),
-    'min_resident_s': (0, 86400),
     'probe_interval_s': (1, 3600),
 }
 _RESIDENCY_DEFAULTS = {
     'default_mode': DEFAULT_RESIDENCY_MODE,
     'idle_s': DEFAULT_RESIDENCY_IDLE_S,
-    'min_resident_s': DEFAULT_RESIDENCY_MIN_RESIDENT_S,
     'probe_interval_s': DEFAULT_RESIDENCY_PROBE_INTERVAL_S,
 }
 
@@ -43,8 +40,8 @@ class ResidencyConfig:
     ``default_mode`` is the mode of every eligible Agent whose own env does not
     name one; ``always`` leaves all of them as ordinary panes. The thresholds
     are policy constants read by the residency runtime: ``idle_s`` of confirmed
-    inactivity before a worker may hibernate, ``min_resident_s`` to stay
-    resident after a wake, and ``probe_interval_s`` between checks.
+    inactivity before a worker may hibernate, and ``probe_interval_s`` between
+    checks.
 
     ``explicit_keys`` are the keys the config text wrote. A table that names no
     ``default_mode`` takes the implicit default, and ``to_config_dict`` keeps
@@ -53,7 +50,6 @@ class ResidencyConfig:
 
     default_mode: str = DEFAULT_RESIDENCY_MODE
     idle_s: int = DEFAULT_RESIDENCY_IDLE_S
-    min_resident_s: int = DEFAULT_RESIDENCY_MIN_RESIDENT_S
     probe_interval_s: int = DEFAULT_RESIDENCY_PROBE_INTERVAL_S
     # A hand-built table chooses every value; the parser names only the keys it read.
     explicit_keys: tuple[str, ...] = field(default=tuple(_RESIDENCY_DEFAULTS), compare=False)
@@ -79,7 +75,6 @@ class ResidencyConfig:
         return {
             'default_mode': self.default_mode,
             'idle_s': self.idle_s,
-            'min_resident_s': self.min_resident_s,
             'probe_interval_s': self.probe_interval_s,
         }
 
@@ -148,7 +143,6 @@ __all__ = [
     'ALWAYS',
     'AUTO',
     'DEFAULT_RESIDENCY_IDLE_S',
-    'DEFAULT_RESIDENCY_MIN_RESIDENT_S',
     'DEFAULT_RESIDENCY_MODE',
     'DEFAULT_RESIDENCY_PROBE_INTERVAL_S',
     'IMPLICIT_RESIDENCY',

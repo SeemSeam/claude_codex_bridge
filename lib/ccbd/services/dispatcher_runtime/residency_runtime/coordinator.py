@@ -225,6 +225,7 @@ class ResidencyCoordinator:
                 return
             now = self._monotonic()
             if now - self._last_pass_at < self._summary_interval_s:
+                self._schedule_due_workers_locked(now)
                 return
             self._last_pass_at = now
             self._sync_agents_locked()
@@ -240,9 +241,42 @@ class ResidencyCoordinator:
                 if slot is None:
                     continue
                 slot.hint_fingerprint = fingerprint
-                if fingerprint != last[name] or (name in self._workers and not slot.failures
-                                                  and self._workers[name].due(now)):
+                if fingerprint != last[name] or self._worker_due_locked(name, now):
                     self._executor.submit(name)
+
+    def schedule_due_workers(self) -> None:
+        """Queue one run for every worker whose next probe is due: the maintenance heartbeat's share.
+
+        ``reconcile`` runs only inside a dispatcher tick, which an idle daemon takes once
+        per full heartbeat, so a resident worker judged that seldom would sleep long after
+        its idle window. Every heartbeat in between may ask this instead: only the
+        coordinator's own memory is read, under its lock and never waiting for it, and no
+        ledger, store or worker is touched. A parked activation waits for the backoff it
+        already owns and a manual operation for the run it queued; whatever else
+        reconciliation does (a new agent, a changed fingerprint) stays with ``reconcile``.
+        Never fails the heartbeat it runs in.
+        """
+        try:
+            if not self._lock.acquire(blocking=False):
+                return
+            try:
+                if not self._closed:
+                    self._schedule_due_workers_locked(self._monotonic())
+            finally:
+                self._lock.release()
+        except Exception:
+            pass
+
+    def _schedule_due_workers_locked(self, now) -> None:
+        for name in self._workers:
+            if self._worker_due_locked(name, now):
+                self._executor.submit(name)
+
+    def _worker_due_locked(self, name, now) -> bool:
+        """Whether ``name``'s worker is due for a run that nothing else already owes; the caller holds the lock."""
+        worker, slot = self._workers.get(name), self._slots.get(name)
+        return (worker is not None and slot is not None and not slot.failures
+                and slot.manual is None and worker.due(now))
 
     def _sync_agents_locked(self) -> None:
         agents = getattr(getattr(self._dispatcher, '_config', None), 'agents', None) or {}

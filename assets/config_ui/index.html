@@ -2764,11 +2764,10 @@ model = "gpt-5.5"</pre>
         residencyMode_auto: "Auto · hibernate when idle",
         residencyMode_ondemand: "On demand · start with the first task",
         residencyIdle: "Idle before hibernation",
-        residencyMinResident: "Minimum resident time",
         residencyProbe: "Idle check interval",
         residencyUnitMin: "min",
         residencyUnitSec: "s",
-        residencyThresholdsNote: "Whole numbers; shown in minutes when exact, otherwise in seconds. Idle 1 s to 24 h, minimum resident 0 s to 24 h, check interval 1 s to 1 h. A threshold is written only when you change it.",
+        residencyThresholdsNote: "Whole numbers; shown in minutes when exact, otherwise in seconds. Idle 1 s to 24 h, check interval 1 s to 1 h. A threshold is written only when you change it.",
         residencyInvalidValue: "Enter a whole number within the allowed range.",
         residencyInvalidStored: "Invalid value in [residency]: {key}. The draft is rejected until it is fixed.",
         residencyRestartNote: "Takes effect after the project restarts; the running daemon keeps the policy it loaded.",
@@ -3559,11 +3558,10 @@ model = "gpt-5.5"</pre>
         residencyMode_auto: "自动 · 空闲后休眠",
         residencyMode_ondemand: "按需 · 首个任务到达时启动",
         residencyIdle: "休眠前空闲时长",
-        residencyMinResident: "最短常驻时长",
         residencyProbe: "空闲检查间隔",
         residencyUnitMin: "分钟",
         residencyUnitSec: "秒",
-        residencyThresholdsNote: "必须是整数；能整除时按分钟显示，否则按秒显示。空闲 1 秒至 24 小时，最短常驻 0 秒至 24 小时，检查间隔 1 秒至 1 小时。只有修改过的阈值才会写入。",
+        residencyThresholdsNote: "必须是整数；能整除时按分钟显示，否则按秒显示。空闲 1 秒至 24 小时，检查间隔 1 秒至 1 小时。只有修改过的阈值才会写入。",
         residencyInvalidValue: "请输入允许范围内的整数。",
         residencyInvalidStored: "[residency] 中的 {key} 无效；修正前草稿会被拒绝。",
         residencyRestartNote: "项目重启后才生效；运行中的 daemon 继续使用已加载的策略。",
@@ -4497,8 +4495,8 @@ main = "demo:codex"
     const RESIDENCY_MODES = ["always", "auto", "ondemand"];
     const RESIDENCY_WORKER_MODES = ["auto", "ondemand"];
     const RESIDENCY_ACTIONS = ["sleep", "wake"];
-    const RESIDENCY_LIMITS = { idle_s: [1, 86400], min_resident_s: [0, 86400], probe_interval_s: [1, 3600] };
-    const RESIDENCY_DEFAULTS = { default_mode: "auto", idle_s: 1800, min_resident_s: 600, probe_interval_s: 30 };
+    const RESIDENCY_LIMITS = { idle_s: [1, 86400], probe_interval_s: [1, 3600] };
+    const RESIDENCY_DEFAULTS = { default_mode: "auto", idle_s: 1800, probe_interval_s: 30 };
     const RESIDENCY_ENV_NAME = "CCB_RESIDENCY";
     const RESIDENCY_LEGACY_OMP_ENV_NAME = "CCB_OMP_WORKER";
     const RESIDENCY_STATE_BADGE = {
@@ -4592,7 +4590,7 @@ main = "demo:codex"
           <span class="field-note">${escapeHtml(t("residencySectionNote"))}</span>
           ${kept.length ? `<span class="field-note">${escapeHtml(tf("residencyKeptAgentsNote", { agents: kept.join(", ") }))}</span>` : ""}</label>
         <p class="field-note">${escapeHtml(t("residencyDeferredStartNote"))}</p>
-        <div class="field-row">${residencyThresholdField(record, "idle_s", "residencyIdle")}${residencyThresholdField(record, "min_resident_s", "residencyMinResident")}</div>
+        <div class="field-row">${residencyThresholdField(record, "idle_s", "residencyIdle")}</div>
         ${residencyThresholdField(record, "probe_interval_s", "residencyProbe")}
         <p class="field-note">${escapeHtml(t("residencyThresholdsNote"))}</p>
         ${invalid.length ? `<div class="storage-notice warn">${escapeHtml(tf("residencyInvalidStored", { key: invalid.join(", ") }))}</div>` : ""}

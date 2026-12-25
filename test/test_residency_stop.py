@@ -393,6 +393,151 @@ def test_an_ordinary_launch_record_is_no_worker_whatever_it_names(fx, monkeypatc
     assert wl.settle(fx.d, 'claude') is None and fx.asked == []
 
 
+# --- a start's own placeholder replaces the id of a retired worker -----------------------------
+
+
+def _retired(f, monkeypatch, *, omp=False, **fields):
+    """The agent as a graceful stop left it: stopped and unbound, no checkpoint record, its worker's
+    launch record kept; a new tmux server lists a live pane of the agent's, with no launch, where
+    that record points."""
+    f.d._registry.upsert_authority(replace(
+        f.d._registry.get(f.agent), state=AgentState.STOPPED, desired_state='stopped', pane_id=None,
+        active_pane_id=None, tmux_socket_path=None, tmux_socket_name=None, runtime_ref=None, session_ref=None,
+        session_file=None, runtime_pid=None, pid=None, runtime_root=None))
+    _sidecar(f, **{**dict(agent_name=f.agent, provider=f.agent, ccb_project_id=f.ctx.project_id, ccb_session_id='l1'),
+                    **fields})
+    _unknown(monkeypatch)
+    if omp:
+        def unknown(dispatcher, name):
+            raise w.Blocked('runtime_unknown')
+
+        monkeypatch.setattr(w, 'Binding', unknown)
+    _tmux(f.answered, stdout=f'%1|0|{f.agent}|\n')
+
+
+def _proof(answer=True):
+    asked = []
+
+    def placeholder(socket, pane):
+        asked.append((socket, pane))
+        return answer
+
+    return placeholder, asked
+
+
+def _replaced(f, proof):
+    """What a launch over the agent's pane came to behind ``proof``; the launch itself only fails the test."""
+    return wl.launch_past_worker(f.d, f.agent, lambda: pytest.fail('the pane was replaced'), placeholder=proof)
+
+
+def test_the_pane_id_of_a_retired_worker_on_a_new_servers_pane_still_refuses(fx, monkeypatch):
+    """A launch record outlives a graceful stop, and a new server numbers its panes from the start
+    again: nothing but the start's own proof tells its agent pane from the worker's."""
+    _retired(fx, monkeypatch, ccb_worker_signature='signature')
+    launched = []
+    for placeholder in (None, _proof(False)[0]):
+        with pytest.raises(wl.WorkerUnproven, match='runtime_unknown'):
+            wl.launch_past_worker(fx.d, 'claude', lambda: launched.append(True), placeholder=placeholder)
+    assert launched == [] and fx.worker.ops() == []
+
+
+def test_a_start_launches_over_the_id_of_a_retired_worker_once_it_proves_the_pane_its_own(fx, monkeypatch):
+    _retired(fx, monkeypatch, ccb_worker_signature='signature')
+    proof, asked = _proof()
+
+    assert wl.launch_past_worker(fx.d, 'claude', lambda: 'launched', placeholder=proof) == 'launched'
+    assert asked == [(SOCKET, '%1')]  # what the launch record names, asked at the launch itself
+    assert fx.worker.ops() == []  # a worker that is not proven is asked nothing
+
+
+def test_an_omp_retired_worker_is_replaced_on_the_starts_placeholder_too(omp, monkeypatch):
+    _retired(omp, monkeypatch, omp=True, omp_worker_signature='signature', omp_worker_mode='auto')
+    proof, asked = _proof()
+
+    assert wl.launch_past_worker(omp.d, 'omp', lambda: 'launched', placeholder=proof) == 'launched'
+    assert asked == [(SOCKET, '%1')]
+
+
+@pytest.mark.parametrize('bound', [
+    dict(state=AgentState.IDLE, desired_state='mounted'),  # not stopped at all
+    dict(state=AgentState.STOPPED, desired_state='running'),  # stopped by a crash, not a graceful stop
+    dict(state=AgentState.STOPPED, desired_state='stopped', pane_id='%1', runtime_ref='tmux:%1'),  # still bound
+])
+def test_a_worker_of_an_agent_that_is_not_stopped_and_unbound_is_never_replaced(fx, monkeypatch, bound):
+    _retired(fx, monkeypatch, ccb_worker_signature='signature')
+    fx.d._registry.upsert_authority(replace(fx.d._registry.get('claude'), **bound))
+    proof, asked = _proof()
+
+    with pytest.raises(wl.WorkerUnproven, match='runtime_unknown'):
+        _replaced(fx, proof)
+    assert asked == []
+
+
+@pytest.mark.parametrize('kept', ['a record', 'an unreadable record', 'a broken symlink'])
+def test_a_retired_worker_whose_checkpoint_record_is_kept_is_not_replaced(fx, monkeypatch, kept):
+    _retired(fx, monkeypatch, ccb_worker_signature='signature')
+    path = fx.layout.agent_dir('claude') / 'hibernation.json'
+    if kept == 'a record':
+        _record(fx, {'launch': 'l1'}, phase='hibernated', checkpoint=CP)
+    elif kept == 'an unreadable record':
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('not a record', encoding='utf-8')
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to('/nowhere/hibernation.json')
+    proof, asked = _proof()
+
+    with pytest.raises(wl.WorkerUnproven, match='runtime_unknown'):
+        _replaced(fx, proof)
+    assert asked == []
+
+
+@pytest.mark.parametrize('fields', [
+    dict(ccb_worker_signature='signature', ccb_project_id='another-project'),
+    dict(ccb_worker_signature='signature', agent_name='beta'),
+    dict(ccb_worker_signature='signature', ccb_session_id=''),
+    dict(ccb_worker_signature='signature', active=False),
+    dict(ccb_worker_mode='auto'),  # nothing vouches that a worker was launched
+    dict(ccb_worker_signature='signature', tmux_socket_path='ccb-tmux'),  # no address a server is proven by
+])
+def test_only_this_projects_own_worker_launch_record_is_replaced_on_a_proof(fx, monkeypatch, fields):
+    _retired(fx, monkeypatch, **fields)
+    proof, asked = _proof()
+
+    with pytest.raises(wl.WorkerUnproven, match='runtime_unknown'):
+        _replaced(fx, proof)
+    assert asked == []
+
+
+def test_a_retired_worker_whose_launch_record_is_gone_needs_no_proof(fx, monkeypatch):
+    _retired(fx, monkeypatch, ccb_worker_signature='signature')
+    _sidecar_path(fx).unlink()
+    proof, asked = _proof(False)
+
+    assert wl.launch_past_worker(fx.d, 'claude', lambda: 'launched', placeholder=proof) == 'launched'
+    assert asked == []
+
+
+def test_a_proof_is_asked_neither_for_a_settled_worker_nor_for_a_pane_tmux_no_longer_lists(fx, monkeypatch):
+    proof, asked = _proof(False)
+
+    assert wl.launch_past_worker(fx.d, 'claude', lambda: 'launched', placeholder=proof) == 'launched'
+    assert fx.worker.ops() == ['status', 'sleep', 'status', 'status']  # the proven worker settles as before
+    _unknown(monkeypatch)
+    _tmux(fx.answered, returncode=1, stdout='', stderr=NO_SERVER)
+    assert wl.launch_past_worker(fx.d, 'claude', lambda: 'launched', placeholder=proof) == 'launched'
+    assert asked == []
+
+
+def test_a_proof_never_bypasses_a_worker_that_refuses_to_settle(fx, monkeypatch):
+    fx.worker.status = _status(**BUSY)
+    proof, asked = _proof()
+
+    with pytest.raises(wl.WorkerBusy, match='native_tool') as refused:
+        _replaced(fx, proof)
+    assert type(refused.value) is wl.WorkerBusy and asked == []
+
+
 # --- settle: the dedicated OMP pane -----------------------------------------------------------
 
 

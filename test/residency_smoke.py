@@ -440,7 +440,7 @@ class Residency:
         self.workers = coord._workers
         assert set(self.workers) == set(self.worker_names), sorted(set(self.worker_names) ^ set(self.workers))
         for w in self.workers.values():
-            w.idle_s, w.min_resident_s, w.probe_interval, w.not_before = self.idle, .5, .2, 0
+            w.idle_s, w.probe_interval = self.idle, .2
         self.thread = threading.Thread(target=self.app.serve_forever, kwargs={'poll_interval': .04}, daemon=True)
         self.thread.start()
         self.client = CcbdClient(self.app.paths.ccbd_socket_path)

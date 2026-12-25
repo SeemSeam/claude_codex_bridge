@@ -44,6 +44,7 @@ from cli.services.config_ui_residency import (
     residency_mode_switches,
     residency_request_parameters,
     residency_restart_changes,
+    residency_table_without_retired_threshold,
     residency_switch_blockers,
     residency_switch_suspects,
     residency_switch_detail,
@@ -2424,6 +2425,15 @@ def _render_candidate_document(
     if not isinstance(raw_document, dict):
         raise _ConfigUiHttpError(HTTPStatus.BAD_REQUEST, 'document must be a JSON object')
     document = dict(raw_document)
+    # A stale draft that still carries the retired minimum threshold must not render it back;
+    # a table that named only that key is no table.
+    residency = document.get('residency')
+    if isinstance(residency, dict):
+        table = residency_table_without_retired_threshold(residency)
+        if table:
+            document['residency'] = table
+        else:
+            document.pop('residency', None)
     try:
         _validate_document(
             document,
@@ -2479,9 +2489,12 @@ def _editor_payload(
     if isinstance(raw_document.get('config_ui'), dict):
         canonical_document['config_ui'] = raw_document['config_ui']
     # The table stays as written: a timing-only table keeps its implicit mode instead of gaining
-    # an explicit default_mode, and a project without one stays without.
+    # an explicit default_mode, and a project without one stays without. The retired minimum
+    # threshold is dropped even here, so a table the parser kept cannot reach a visual save.
     if isinstance(raw_document.get('residency'), dict):
-        canonical_document['residency'] = raw_document['residency']
+        table = residency_table_without_retired_threshold(raw_document['residency'])
+        if table:
+            canonical_document['residency'] = table
     raw_ui = raw_document.get('ui')
     if isinstance(raw_ui, dict) and isinstance(raw_ui.get('sidebar'), dict):
         canonical_ui = canonical_document.setdefault('ui', {})

@@ -17,6 +17,7 @@ from agents.config_loader import (
     render_project_config_text,
     validate_project_config,
 )
+from agents.config_identity import project_config_identity_payload
 from agents.config_loader_runtime.dynamic_agent_overlays import apply_dynamic_agent_overlays
 from agents.config_loader_runtime.io_runtime.documents import parse_config_document_text
 from agents.config_loader_runtime.loop_overlays import apply_loop_capacity_overlays
@@ -69,14 +70,15 @@ probe_interval_s = 3600
 '''
     )
 
-    assert config.residency == ResidencyConfig(
-        default_mode='auto', idle_s=120, min_resident_s=0, probe_interval_s=3600
-    )
+    assert config.residency == ResidencyConfig(default_mode='auto', idle_s=120, probe_interval_s=3600)
     assert config.residency.default_mode_explicit is True
     # Everything the text wrote comes back; an explicit project default is not the implicit one.
     assert config.residency.to_config_dict() == {
-        'default_mode': 'auto', 'idle_s': 120, 'min_resident_s': 0, 'probe_interval_s': 3600,
+        'default_mode': 'auto', 'idle_s': 120, 'probe_interval_s': 3600,
     }
+    # The retired minimum reached the parser, then stopped there: no field, no record, no render.
+    assert config.residency.explicit_keys == ('default_mode', 'idle_s', 'probe_interval_s')
+    assert 'min_resident_s' not in render_project_config_text(config)
     worker = config.agents['worker']
     assert worker.env == {ENV: 'auto'}
     assert policy.mode(worker) == 'auto'
@@ -454,6 +456,9 @@ def test_another_host_inherits_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
         ('[residency]\nidle_s = "1800"\n', 'residency.idle_s'),
         ('[residency]\nmin_resident_s = -1\n', 'residency.min_resident_s'),
         ('[residency]\nmin_resident_s = 86401\n', 'residency.min_resident_s'),
+        ('[residency]\nmin_resident_s = 600.0\n', 'residency.min_resident_s'),
+        ('[residency]\nmin_resident_s = true\n', 'residency.min_resident_s'),
+        ('[residency]\nmin_resident_s = "600"\n', 'residency.min_resident_s'),
         ('[residency]\nprobe_interval_s = 0\n', 'residency.probe_interval_s'),
         ('[residency]\nprobe_interval_s = 3601\n', 'residency.probe_interval_s'),
         ('[residency]\ntimeout_s = 1\n', 'unknown fields'),
@@ -470,9 +475,77 @@ def test_threshold_bounds_are_inclusive() -> None:
         'worker:codex\n\n[residency]\nidle_s = 86400\nmin_resident_s = 0\nprobe_interval_s = 3600\n'
     )
 
-    assert config.residency == ResidencyConfig(idle_s=86400, min_resident_s=0, probe_interval_s=3600)
+    # The retired minimum keeps its old inclusive range at the parser boundary, then leaves
+    # no trace in the model.
+    assert config.residency == ResidencyConfig(idle_s=86400, probe_interval_s=3600)
     assert config.residency.default_mode == 'auto'
-    assert config.residency.to_config_dict() == {'idle_s': 86400, 'min_resident_s': 0, 'probe_interval_s': 3600}
+    assert config.residency.to_config_dict() == {'idle_s': 86400, 'probe_interval_s': 3600}
+
+
+@linux_only
+def test_legacy_min_resident_key_alone_normalizes_to_absence() -> None:
+    legacy = _load('worker:codex\n\n[residency]\nmin_resident_s = 600\n')
+
+    # The retired minimum is not a timing value: a table that names only it is no table at
+    # all, so the Agent takes the implicit auto exactly as if the section were absent.
+    assert legacy.residency is None
+    worker = legacy.agents['worker']
+    assert worker.env == {ENV: 'auto'}
+    assert worker.inherited_env_keys == (ENV,)
+    assert worker.implicit_residency is True
+    assert policy.mode(worker) == 'auto'
+    assert 'residency' not in legacy.to_record()
+    # Load never rewrites the file, and a canonical render drops the retired key.
+    assert render_project_config_text(legacy) == 'worker:codex\n'
+    assert _load(render_project_config_text(legacy)).to_record() == legacy.to_record()
+
+
+@linux_only
+def test_legacy_key_beside_explicit_timing_is_dropped_not_reinterpreted() -> None:
+    both = _load('worker:codex\n\n[residency]\nidle_s = 60\nmin_resident_s = 600\nprobe_interval_s = 7\n')
+
+    # The explicit idle_s decides the threshold; the legacy minimum is never summed,
+    # maximized or reinterpreted as idle time.
+    assert both.residency == ResidencyConfig(idle_s=60, probe_interval_s=7)
+    assert both.residency.explicit_keys == ('idle_s', 'probe_interval_s')
+    assert both.residency.to_config_dict() == {'idle_s': 60, 'probe_interval_s': 7}
+    rendered = render_project_config_text(both)
+    assert '[residency]\nidle_s = 60\nprobe_interval_s = 7\n' in rendered
+    assert 'min_resident_s' not in rendered
+    assert _load(rendered).residency == both.residency
+
+
+@linux_only
+def test_legacy_only_table_keeps_the_implicit_inheritance(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(HISTORY, lambda root, agents: ('worker',))
+
+    legacy = _load('worker:codex, helper:claude\n\n[residency]\nmin_resident_s = 0\n')
+
+    # Normalized absence preserves implicit mode and session inheritance.
+    assert legacy.residency is None
+    assert legacy.residency_preserved == ('worker',)
+    assert legacy.agents['worker'].env == {}
+    assert policy.mode(legacy.agents['worker']) == 'always'
+    assert legacy.agents['helper'].env == {ENV: 'auto'}
+
+
+def test_identity_ignores_the_retired_legacy_key() -> None:
+    written = _load(
+        'worker:codex\n\n[residency]\ndefault_mode = "auto"\nidle_s = 60\nmin_resident_s = 600\nprobe_interval_s = 7\n'
+    )
+    clean = _load('worker:codex\n\n[residency]\ndefault_mode = "auto"\nidle_s = 60\nprobe_interval_s = 7\n')
+    legacy_only = _load('worker:codex\n\n[residency]\nmin_resident_s = 600\n')
+    legacy_changed = _load('worker:codex\n\n[residency]\nmin_resident_s = 0\n')
+    absent = _load('worker:codex\n')
+
+    # Removing or changing the retired key alone: identical normalized identity, so no
+    # residency restart or reload operation can follow from it.
+    assert written.to_record() == clean.to_record()
+    assert project_config_identity_payload(written) == project_config_identity_payload(clean)
+    assert legacy_only.to_record() == legacy_changed.to_record() == absent.to_record()
+    assert project_config_identity_payload(legacy_only) == project_config_identity_payload(absent)
+    # A real timing change still moves the identity.
+    assert project_config_identity_payload(clean) != project_config_identity_payload(absent)
 
 
 @linux_only

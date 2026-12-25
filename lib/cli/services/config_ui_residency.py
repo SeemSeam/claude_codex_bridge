@@ -58,10 +58,18 @@ def residency_section(config) -> dict[str, object] | None:
     return None if section is None else dict(section.to_record())
 
 
-def effective_timing(section: dict[str, object] | None) -> tuple[int, int, int]:
-    """idle_s, min_resident_s, probe_interval_s a worker keeps; the model defaults while the table is absent."""
+_RETIRED_MIN_RESIDENT_KEY = 'min_resident_s'
+
+
+def residency_table_without_retired_threshold(table: dict[str, object]) -> dict[str, object]:
+    """The table as written without the retired ``min_resident_s``; empty when it named only that key."""
+    return {key: value for key, value in table.items() if key != _RETIRED_MIN_RESIDENT_KEY}
+
+
+def effective_timing(section: dict[str, object] | None) -> tuple[int, int]:
+    """The idle_s and probe_interval_s a worker keeps; the model defaults while the table is absent."""
     record = section if section is not None else ResidencyConfig().to_record()
-    return int(record['idle_s']), int(record['min_resident_s']), int(record['probe_interval_s'])
+    return int(record['idle_s']), int(record['probe_interval_s'])
 
 
 def residency_mode_switches(current_config, candidate_config) -> tuple[str, ...]:
@@ -536,5 +544,6 @@ __all__ = [
     'residency_switch_blockers',
     'residency_switch_suspects',
     'residency_switch_detail',
+    'residency_table_without_retired_threshold',
     'sanitize_residency_payload',
 ]

@@ -447,7 +447,7 @@ def test_editor_keeps_a_timing_only_table_implicit(tmp_path: Path, monkeypatch: 
         status2, validated = _call(handle, '/api/validate', method='POST', payload={'text': rendered['text']})
     assert config['editor']['document']['residency'] == {'idle_s': 5}
     assert config['editor']['residency']['project'] == {
-        'default_mode': 'auto', 'idle_s': 5, 'min_resident_s': 600, 'probe_interval_s': 30,
+        'default_mode': 'auto', 'idle_s': 5, 'probe_interval_s': 30,
     }
     assert config['editor']['residency']['agents'] == [
         {'name': 'coder', 'provider': 'pi', 'mode': 'auto', 'source': 'inherited', 'reason': ''},
@@ -458,6 +458,60 @@ def test_editor_keeps_a_timing_only_table_implicit(tmp_path: Path, monkeypatch: 
     assert '[residency]\nidle_s = 5\n' in rendered['text'] and 'default_mode' not in rendered['text']
     assert validated['restart_bound_agents'] == []
     assert (project_root / '.ccb' / 'ccb.config').read_text(encoding='utf-8') == config_text
+
+
+def test_editor_and_visual_save_drop_the_retired_minimum_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_home(monkeypatch, tmp_path)
+    config_text = _EXISTING_CONFIG + '\n[residency]\ndefault_mode = "auto"\nmin_resident_s = 900\n'
+    project_root, paths = _project(tmp_path, config_text)
+    config_path = project_root / '.ccb' / 'ccb.config'
+
+    with _server(tmp_path, _context(project_root, paths)) as handle:
+        _, config = _call(handle, '/api/config')
+        # The editor document drops the retired key even where the table is copied as written;
+        # the effective record keeps only the pair that takes effect.
+        assert config['editor']['document']['residency'] == {'default_mode': 'auto'}
+        assert config['editor']['residency']['project'] == {
+            'default_mode': 'auto', 'idle_s': 1800, 'probe_interval_s': 30,
+        }
+        # A stale draft that still carries the key cannot render it back into the saved text.
+        stale = dict(config['editor']['document'])
+        stale['residency'] = {'default_mode': 'auto', 'min_resident_s': 900}
+        status, rendered = _call(handle, '/api/render', method='POST', payload={'document': stale})
+        assert status == 200, rendered
+        assert 'min_resident_s' not in rendered['text'] and 'default_mode = "auto"' in rendered['text']
+        status, body = _apply(handle, rendered['text'], config['digest'], 'save')
+        assert status == 200 and body['residency_changed_agents'] == [], body
+        saved = config_path.read_text(encoding='utf-8')
+        assert 'min_resident_s' not in saved and 'default_mode = "auto"' in saved
+
+
+def test_a_legacy_only_threshold_table_stays_absent_and_implicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_home(monkeypatch, tmp_path)
+    config_text = _EXISTING_CONFIG + '\n[residency]\nmin_resident_s = 900\n'
+    project_root, paths = _project(tmp_path, config_text)
+    config_path = project_root / '.ccb' / 'ccb.config'
+
+    with _server(tmp_path, _context(project_root, paths)) as handle:
+        _, config = _call(handle, '/api/config')
+        # The retired key alone is no table: the draft normalizes it to absence, the implicit
+        # default applies, and the project section stays unwritten.
+        assert 'residency' not in config['editor']['document']
+        assert config['editor']['residency']['project'] is None
+        assert config['editor']['residency']['agents'] == [
+            {'name': 'coder', 'provider': 'pi', 'mode': 'auto', 'source': 'inherited', 'reason': ''},
+        ]
+        status, rendered = _call(
+            handle, '/api/render', method='POST', payload={'document': config['editor']['document']},
+        )
+        assert status == 200 and '[residency]' not in rendered['text'], rendered
+        status, body = _apply(handle, rendered['text'], config['digest'], 'save')
+        assert status == 200 and body['residency_changed_agents'] == [], body
+        assert '[residency]' not in config_path.read_text(encoding='utf-8')
 
 
 def test_capabilities_report_residency_support_without_the_project() -> None:
@@ -596,11 +650,37 @@ def test_timing_change_under_a_worker_mode_is_restart_bound_for_hot_reload(
     assert (agent_dir / 'hibernation.json').read_text(encoding='utf-8') == '{}'
 
 
+def test_hot_reload_that_only_drops_the_retired_threshold_reloads_without_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_home(monkeypatch, tmp_path)
+    project_root, paths = _project(tmp_path, _AUTO_CONFIG + 'min_resident_s = 900\n')
+    reload_calls: list[bool] = []
+
+    def reload_action(dry_run: bool) -> dict[str, object]:
+        reload_calls.append(dry_run)
+        return (
+            {'status': 'ok', 'plan_class': 'no_change', 'future_safe_to_apply': True, 'operations': []}
+            if dry_run
+            else {'status': 'published'}
+        )
+
+    with _server(tmp_path, _context(project_root, paths), reload_action=reload_action) as handle:
+        _, config = _call(handle, '/api/config')
+        status, body = _apply(handle, _AUTO_CONFIG, config['digest'], 'hot_reload')
+    assert status == 200, body
+    assert body['status'] == 'reloaded'
+    assert body['residency_changed_agents'] == []
+    assert reload_calls == [True, False]
+    saved = (project_root / '.ccb' / 'ccb.config').read_text(encoding='utf-8')
+    assert 'min_resident_s' not in saved and 'default_mode = "auto"' in saved
+
+
 def test_restart_changes_track_the_effective_mode_and_timing() -> None:
     implicit = _config(_EXISTING_CONFIG)
     explicit_auto = _config(
         _EXISTING_CONFIG
-        + '\n[residency]\ndefault_mode = "auto"\nidle_s = 1800\nmin_resident_s = 600\nprobe_interval_s = 30\n'
+        + '\n[residency]\ndefault_mode = "auto"\nidle_s = 1800\nprobe_interval_s = 30\n'
     )
     explicit_always = _config(_ALWAYS_CONFIG)
     always_short_idle = _config(_EXISTING_CONFIG + '\n[residency]\ndefault_mode = "always"\nidle_s = 5\n')
@@ -616,6 +696,21 @@ def test_restart_changes_track_the_effective_mode_and_timing() -> None:
     assert residency_restart_changes(implicit, timing_only_short_idle) == ('coder',)
     # Timing under `always` touches no worker.
     assert residency_restart_changes(explicit_always, always_short_idle) == ()
+
+
+def test_dropping_or_editing_the_retired_minimum_threshold_restarts_no_worker() -> None:
+    legacy = _config(_EXISTING_CONFIG + '\n[residency]\ndefault_mode = "auto"\nmin_resident_s = 900\n')
+    without = _config(_AUTO_CONFIG)
+    implicit_legacy = _config(_EXISTING_CONFIG + '\n[residency]\nmin_resident_s = 900\n')
+    # The effective timing is the (idle_s, probe_interval_s) pair only: the retired key is
+    # accepted and discarded at load, so removing or editing it alone moves no worker.
+    assert residency_restart_changes(legacy, without) == ()
+    assert residency_restart_changes(without, legacy) == ()
+    assert residency_restart_changes(implicit_legacy, _config(_EXISTING_CONFIG)) == ()
+    assert residency_restart_changes(
+        legacy,
+        _config(_EXISTING_CONFIG + '\n[residency]\ndefault_mode = "auto"\nmin_resident_s = 60\n'),
+    ) == ()
 
 
 def _suspects(before: str, after: str) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:

@@ -205,6 +205,10 @@ def heartbeat(app):
                         app._idle_trim_at = started
                     failures = _heartbeat_failures(app)
                     app._last_full_heartbeat_at = started
+                else:
+                    # Between two full heartbeats the dispatcher does not tick: the probes of due
+                    # residency workers are still scheduled, from the coordinator's own deadlines.
+                    _schedule_residency_probes(app)
                 if failures:
                     app._idle_trim_at = None
                 deadline = getattr(app, '_idle_trim_at', None)
@@ -245,6 +249,20 @@ def heartbeat(app):
         duration = max(0.0, monotonic() - started)
         app.control_plane_metrics.last_maintenance_duration_s = duration
         app.control_plane_metrics.last_heartbeat_duration_s = duration
+
+
+def _schedule_residency_probes(app) -> None:
+    """Queue the probes of the residency workers that are due, between two full heartbeats.
+
+    Residency is reconciled inside the dispatcher tick, which runs on a full heartbeat
+    only; an idle daemon takes one every 30 seconds, so a resident worker judged that
+    seldom slept long after its idle window. This asks the coordinator's own deadlines
+    and nothing else, and never fails the heartbeat.
+    """
+    coordinator = getattr(getattr(app, 'dispatcher', None), '_residency', None)
+    schedule = getattr(coordinator, 'schedule_due_workers', None)
+    if callable(schedule):
+        schedule()
 
 
 def _begin_maintenance_tick(app) -> bool:

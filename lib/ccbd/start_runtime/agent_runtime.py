@@ -33,12 +33,14 @@ _TMUX_PROVIDER_PROCESS_NAMES = {
 }
 
 
-def _worker_launch_gate(runtime_service, *, namespace_backend_impl, assigned_pane_ref):
+def _worker_launch_gate(runtime_service, *, namespace_backend_impl, assigned_pane_ref, placeholder_fn=None):
     """The settled-worker gate for a start-flow launch that replaces the assigned pane.
 
     Only a tmux-family pane can host a proven worker: herdr panes are not tmux, so no
     gate is built there and the launch behaves exactly as before. ``None`` also keeps a
     caller without layout or registry unfenced, as ``worker_lifecycle`` already allows.
+    ``placeholder_fn`` is the fresh-start proof a start that created its namespace in this
+    call hands over per agent; without it the gate is exactly what every other caller gets.
     """
     if str(namespace_backend_impl or '').strip().lower() == 'herdr':
         return None
@@ -50,8 +52,12 @@ def _worker_launch_gate(runtime_service, *, namespace_backend_impl, assigned_pan
         return None
 
     def gate(agent_name, launch):
+        if placeholder_fn is None:
+            return worker_lifecycle.launch_past_worker(
+                worker_lifecycle.source_for(layout, registry), agent_name, launch)
         return worker_lifecycle.launch_past_worker(
-            worker_lifecycle.source_for(layout, registry), agent_name, launch)
+            worker_lifecycle.source_for(layout, registry), agent_name, launch,
+            placeholder=placeholder_fn(agent_name))
 
     return gate
 
@@ -301,6 +307,7 @@ def start_agent_runtime(
     binding_reject_reason: str | None = None,
     pane_runtime_pid_resolver=None,
     tmux_pane_evidence_resolver=None,
+    worker_gate_placeholder_fn=None,
     process_source=None,
 ) -> StartAgentExecution:
     started_ns = monotonic_ns()
@@ -349,6 +356,7 @@ def start_agent_runtime(
                 runtime_service,
                 namespace_backend_impl=namespace_backend_impl,
                 assigned_pane_ref=assigned_pane_ref,
+                placeholder_fn=worker_gate_placeholder_fn,
             ),
             timings_ms=timings_ms,
         )

@@ -26,11 +26,17 @@ worker: ``residency_probe``/``residency_exit``/``residency_cancel`` exist only
 when CCB_OMP_WORKER_NONCE is set and the request repeats it. A probe reports
 the inspect binding plus session_path, activity_epoch and ingress_ready, the
 fresh-worker claim gate that neither implies nor is implied by ``idle``; idle
-needs affirmative native evidence on every gate. An exit must repeat the exact
+needs affirmative native evidence on every gate. A keyboard prompt counts as
+native work from its input until its turn starts, so nothing is admitted or
+exited over a turn that is still starting. An exit must repeat the exact
 probed snapshot, is serialized with delivery admission, flushes the session and
 reobserves the owner after every yield before refusing further CCB mutations
 and leaving through the documented ctx.shutdown() once its reply is written. A
-cancel aborts only the running turn of the exact request anchor.
+cancel aborts only the running turn of the task a verified dispatch admitted;
+a prompt typed at the keyboard names no task, binds no request and continues
+none, whatever its first line says. A worker's editor belongs to the person at
+the keyboard: CCB never clears it, and a task is admitted only into an empty
+one. ``clear`` keeps its ordinary meaning on every other launch.
 """
 
 IMPORTS = '''import { createServer, createConnection } from "node:net";
@@ -404,7 +410,10 @@ BRIDGE = r'''
     // journal intent and may be retried; an ambiguous send is never replayed.
     if (task && (typeof ctx.hasPendingMessages !== "function" || typeof bindDispatchedInput !== "function"))
       return unknown("task_ingress_unavailable", 503);
-    if (task && (!ctx.isIdle() || ctx.hasPendingMessages() || modelControlBusy || ctx.ui.getEditorText() !== ""))
+    // A task enters an idle owner with nothing queued and an empty editor. A worker must also
+    // pass every native gate sleep demands, an input still starting its turn included.
+    if (task && ((workerNonce && !residencyObserve().ingress_ready) ||
+        !ctx.isIdle() || ctx.hasPendingMessages() || modelControlBusy || ctx.ui.getEditorText() !== ""))
       return { ...base, state: "blocked", reason: "owner_busy_or_draft" };
     try { replyJournal({ ingress, actor, launch_session_id: launchSessionId, session_id: sessionId,
       delivery_id: id, body_sha256: hash }); }
@@ -442,10 +451,22 @@ BRIDGE = r'''
   let residencyTurnOpen = false;
   let residencyCompacting = 0;
   let residencyActiveTask: string | null = null;
+  let residencyInputAt: number | null = null;
+  // How long a keyboard submission may take to start its turn before it is
+  // taken for a command that starts none. The turn's own events end it sooner.
+  const residencyInputWindowMs = 2000;
   const residencyOpenTools = new Set<string>();
   const residencyBump = () => { activityEpoch++; };
-  // The request anchor names the task a turn belongs to; the completion
-  // template binds the same line before the native send.
+  const residencyInputPending = () => residencyInputAt !== null &&
+    performance.now() - residencyInputAt < residencyInputWindowMs;
+  const residencyWorkOpen = () => residencyAgentActive || residencyTurnOpen || residencyCompacting > 0 ||
+    residencyOpenTools.size > 0 || residencyInputPending();
+  // The completion template releases the task when a turn other than the
+  // task's own takes over the owner.
+  const residencyReleaseTask = () => { residencyActiveTask = null; };
+  // The request anchor names the task a turn belongs to. Only a verified
+  // dispatch sets it: the completion template binds the same line first, and
+  // no keyboard input ever reaches here.
   const residencyTrackTask = (text: unknown) => {
     const match = /^CCB_REQ_ID:\s*(\S+)\s*$/.exec(String(text ?? "").split(/\r?\n/, 1)[0].trim());
     if (match) residencyActiveTask = match[1];
@@ -509,7 +530,7 @@ BRIDGE = r'''
         if (typeof pi.sendMessage !== "function" || typeof bindDispatchedInput !== "function") return "ingress_unavailable";
         if (idle !== true) return idle === false ? "native_busy" : "unknown_state";
         if (pending !== false) return pending === true ? "pending_messages" : "unknown_state";
-        if (residencyAgentActive || residencyTurnOpen) return "native_busy";
+        if (residencyAgentActive || residencyTurnOpen || residencyInputPending()) return "native_busy";
         if (residencyOpenTools.size) return "native_tool";
         if (residencyCompacting) return "background_work";
         if (typeof ctx.getAsyncJobSnapshot !== "function" || typeof ctx.getPendingToolApprovals !== "function" ||
@@ -579,8 +600,9 @@ BRIDGE = r'''
     return { ...last, ingress_ready: false, state: "exiting",
       [residencyExitAction]: () => { try { ctx.shutdown(); } catch { residencyExiting = false; } } };
   };
-  // Aborts only the running turn of the exact request anchor, so a stale
-  // cancel never stops a newer task; an idle owner has nothing to abort.
+  // Aborts only the running turn of the task a verified dispatch named, so a
+  // stale cancel never stops a newer task or a keyboard turn; an idle owner
+  // has nothing to abort.
   const residencyCancel = (request: any) => {
     const { state: _state, reason: _reason, ...base } = residencyObserve();
     if (residencyExiting) return { ...base, state: "blocked", reason: "exit_in_progress" };
@@ -609,15 +631,19 @@ BRIDGE = r'''
     for (const event of ["session_start", "session_switch", "session_branch", "session_tree", "session_clear"])
       pi.on(event, async () => {
         residencyBump(); residencyAgentActive = false; residencyTurnOpen = false; residencyCompacting = 0;
-        residencyOpenTools.clear(); residencyActiveTask = null;
+        residencyOpenTools.clear(); residencyActiveTask = null; residencyInputAt = null;
       });
-    pi.on("input", async (event: any) => { residencyTrackTask(event?.text); });
+    // OMP emits input for every keyboard submission, a command included, before
+    // it decides whether a turn starts at all. Nothing may be admitted, changed
+    // or exited over that submission until its turn has started or its start
+    // has plainly passed. It names no task.
+    pi.on("input", async () => { residencyInputAt = performance.now(); });
     pi.on("agent_start", async () => {
       residencyBump(); residencyAgentActive = true; residencyTurnOpen = false; residencyCompacting = 0;
-      residencyOpenTools.clear();
+      residencyOpenTools.clear(); residencyInputAt = null;
     });
     pi.on("agent_end", async (event: any) => {
-      residencyBump();
+      residencyBump(); residencyInputAt = null;
       const last = Array.isArray(event?.messages)
         ? event.messages.findLast((message: any) => message?.role === "assistant") : undefined;
       // A settle that announces a continuation, or ends on a tool call, is no
@@ -713,7 +739,8 @@ BRIDGE = r'''
       if (previous) return previous.signature === signature ? await previous.result
         : { ...base, error: "OMP model idempotency conflict", status_code: 409 };
       if (current.error) return { ...base, ...current };
-      if (residencyExiting || modelControlBusy || modelAttempts.size >= 256 || !ctx.isIdle() || ctx.hasPendingMessages?.() || ctx.ui.getEditorText() !== "")
+      if (residencyExiting || modelControlBusy || modelAttempts.size >= 256 || residencyWorkOpen() ||
+          !ctx.isIdle() || ctx.hasPendingMessages?.() || ctx.ui.getEditorText() !== "")
         return { ...base, error: "OMP owner busy or editor draft pending", status_code: 409 };
       if (request.runtime_instance_id !== runtimeInstanceId || request.session_id !== sessionId ||
           request.expected_model?.provider !== current.model?.provider || request.expected_model?.id !== current.model?.id ||
@@ -730,13 +757,13 @@ BRIDGE = r'''
         try {
           const fresh = modelSnapshot(ctx);
           if (editorContext !== ctx || ctx.sessionManager?.getSessionId?.() !== sessionId ||
-              !ctx.isIdle() || ctx.hasPendingMessages?.() || ctx.ui.getEditorText() !== "" ||
+              residencyWorkOpen() || !ctx.isIdle() || ctx.hasPendingMessages?.() || ctx.ui.getEditorText() !== "" ||
               fresh.model_revision !== request.expected_model_revision)
             return { ...base, error: "OMP model state changed; refresh", status_code: 409 };
           // Only the documented native model APIs; no command or model prompt.
           if (!await pi.setModel(target)) return { ...base, error: "OMP model authentication unavailable", status_code: 409 };
-          if (editorContext !== ctx || ctx.sessionManager?.getSessionId?.() !== sessionId || !ctx.isIdle() ||
-              ctx.hasPendingMessages?.() || ctx.ui.getEditorText() !== "" ||
+          if (editorContext !== ctx || ctx.sessionManager?.getSessionId?.() !== sessionId || residencyWorkOpen() ||
+              !ctx.isIdle() || ctx.hasPendingMessages?.() || ctx.ui.getEditorText() !== "" ||
               ctx.model?.provider !== target.provider || ctx.model?.id !== target.id)
             return { ...base, error: "OMP model change raced owner; refresh", status_code: 502 };
           if (request.thinking != null) pi.setThinkingLevel(request.thinking);
@@ -751,6 +778,9 @@ BRIDGE = r'''
     if (!ctx.isIdle() || ctx.hasPendingMessages?.()) return { ...base, state: "unknown", reason: "provider_busy" };
     if (request.operation === "clear") {
       if (residencyExiting) return { ...base, state: "unknown", reason: "owner_exiting" };
+      // A worker's editor is the keyboard's: the generic draft guard must not
+      // erase what a person typed there.
+      if (workerNonce) return { ...base, state: "unknown", reason: "worker_draft_protected" };
       if (request.runtime_instance_id !== runtimeInstanceId || request.session_id !== sessionId)
         return { ...base, state: "unknown", reason: "editor_binding_changed" };
       ctx.ui.setEditorText("");

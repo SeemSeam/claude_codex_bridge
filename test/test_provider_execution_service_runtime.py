@@ -164,6 +164,20 @@ def test_execution_service_cancel_evidence_is_best_effort_and_requires_reply() -
     assert empty_service.capture_cancel_evidence("job_1") is None
 
 
+def test_omp_worker_cancel_never_clears_the_native_editor() -> None:
+    from provider_execution.service import _cancel_submission
+
+    calls = []
+    backend = SimpleNamespace(send_key=lambda pane, key: calls.append((pane, key)))
+    submission = replace(_submission(provider='omp'), runtime_state={
+        'backend': backend, 'pane_id': '%1', 'omp_worker': True, 'task_native_transport': True,
+    })
+    adapter = SimpleNamespace(cancel=lambda active: calls.append(active.job_id))
+
+    assert _cancel_submission(adapter, submission)
+    assert calls == [submission.job_id]
+
+
 def test_interrupt_active_submission_prefers_structured_pane_ref() -> None:
     calls: list[tuple[object, str]] = []
 

@@ -13,6 +13,7 @@ from storage.paths import PathLayout
 from .registry import AgentRegistry
 from .runtime_runtime.attach import attach_runtime as attach_runtime_impl
 from .runtime_runtime.common import ACTIVE_RUNTIME_STATES
+from .runtime_runtime.refresh import OmpWorkerRecovery
 from .runtime_runtime.refresh import refresh_provider_binding as refresh_provider_binding_impl
 from .runtime_runtime.restore import ensure_runtime_ready as ensure_runtime_ready_impl
 from .runtime_runtime.restore import restore_runtime as restore_runtime_impl
@@ -94,6 +95,27 @@ class RuntimeService:
         self._daemon_generation_getter = daemon_generation_getter
         self._clock = clock
         self._attach_lock = RLock()
+        self._omp_recovery = OmpWorkerRecovery(registry=registry)
+
+    def bind_recovery_dispatcher(self, dispatcher) -> None:
+        """The dispatcher whose residency authenticates the successor of a crashed OMP Worker pane.
+
+        Bound by the dispatcher that owns this service; without it every runtime keeps the generic
+        stability window.
+        """
+        self._omp_recovery.bind_dispatcher(dispatcher)
+
+    def omp_recovery_proof(self, runtime, *, wait_s: float = 0.0):
+        """Verify the provisional OMP Worker successor of ``runtime``, or ``None`` when none is retained."""
+        return self._omp_recovery.prove(runtime, wait_s=wait_s)
+
+    def release_omp_recovery(self, agent_name: str) -> None:
+        """The retained recovery of this agent is over: nothing will be verified against it again."""
+        self._omp_recovery.release(agent_name)
+
+    def request_residency_evaluation(self, agent_name: str) -> None:
+        """Ask residency to judge this agent's pane now rather than at its next probe."""
+        self._omp_recovery.request_residency_evaluation(agent_name)
 
     def attach(
         self,
@@ -223,6 +245,8 @@ class RuntimeService:
             current = self._registry.get(agent_name)
             if current is None or current.mount_attempt_id != attempt_id:
                 return current, False
+            # A launch of the mount transaction replaces the pane: what a crash recovery retained is void.
+            self._omp_recovery.release(agent_name)
             runtime = self.attach(
                 agent_name=agent_name,
                 workspace_path=workspace_path,
@@ -467,6 +491,7 @@ class RuntimeService:
             patch_runtime_state_fn=self.patch_runtime_state,
             agent_name=agent_name,
             recover=recover,
+            omp_recovery=self._omp_recovery,
         )
 
     def _upsert_authority(self, runtime: AgentRuntime) -> AgentRuntime:

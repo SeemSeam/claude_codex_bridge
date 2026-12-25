@@ -48,6 +48,9 @@ _RUNTIME_TOP_LEVEL_KEYS = {'mux'}
 _RUNTIME_MUX_KEYS = {'backend'}
 _ALLOWED_MUX_BACKENDS = {'herdr', 'rmux'}
 _RESIDENCY_KEYS = frozenset({'default_mode', 'idle_s', 'min_resident_s', 'probe_interval_s'})
+# The retired ``min_resident_s``: accepted only here, validated against its old range, then
+# discarded before any model is built. It was a wake-side minimum, never an idle threshold.
+_LEGACY_MIN_RESIDENT_S_BOUNDS = (0, 86400)
 
 
 def validate_project_config(
@@ -280,15 +283,29 @@ def _parse_maintenance_heartbeat(document: dict[str, Any]) -> MaintenanceHeartbe
 
 
 def parse_residency(value: object) -> ResidencyConfig | None:
-    """Parse the top-level ``[residency]`` table; ``None`` when the project has none."""
+    """Parse the top-level ``[residency]`` table; ``None`` when the project has none.
+
+    The retired ``min_resident_s`` key is accepted at this boundary, validated
+    against its old inclusive range and then discarded: an explicit ``idle_s``
+    decides the hibernation threshold, and a table that names only the retired
+    key normalizes to absence, so it inherits the implicit mode like no table.
+    """
     if value is None:
         return None
     residency = expect_mapping(value, field_name='residency')
     unknown = sorted(set(residency) - _RESIDENCY_KEYS)
     if unknown:
         raise ConfigValidationError(f'residency contains unknown fields: {", ".join(unknown)}')
+    if 'min_resident_s' in residency:
+        legacy = residency['min_resident_s']
+        low, high = _LEGACY_MIN_RESIDENT_S_BOUNDS
+        if isinstance(legacy, bool) or not isinstance(legacy, int) or not low <= legacy <= high:
+            raise ConfigValidationError(f'residency.min_resident_s must be an integer from {low} to {high}')
+    table = {key: item for key, item in residency.items() if key != 'min_resident_s'}
+    if not table and 'min_resident_s' in residency:
+        return None
     try:
-        return ResidencyConfig(**residency, explicit_keys=tuple(residency))
+        return ResidencyConfig(**table, explicit_keys=tuple(table))
     except AgentValidationError as exc:
         raise ConfigValidationError(str(exc)) from exc
 

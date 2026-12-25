@@ -11,10 +11,27 @@ first launch is the pane's own launch command: it restores the exact session the
 launch bound with ``--resume``, or starts a fresh one only because the launch
 rendered no binding. The daemon judges the binding before the wake; the worker
 never chooses a blank session itself.
-A pane terminal shows the worker's own phase through the shared status renderer
-(``provider_backends.residency.pane``); a pipe or a dumb terminal gets one banner
-line instead. The worker never sees a task, so it reports its phase and the
-checkpoint it holds, and nothing about busy or outcomes.
+
+On a pane terminal the child's own native screen is what the pane shows:
+:class:`NativeDisplay` relays it and nothing of the worker's — no phase,
+checkpoint or footer — is ever drawn over it. A cooperative sleep keeps the last
+real frame; the sidebar alone marks the residency. Where the pane's input is the
+same terminal, its keyboard is the worker's to hold as well: in a childless or
+sleeping pane the first printable key, or ``ESC W``, asks the mounted daemon for
+one official wake through the lease and is kept as a draft; nothing reaches a
+child before the daemon publishes it, the draft is pasted into the native editor
+once, and only an ``Enter`` after that is the child's own. The worker never sees
+a task and never wakes itself. A pipe, a dumb terminal or a pane without a
+keyboard gets one banner line and its child's output drained; a childless one
+shows that line until its first launch. A pane with a keyboard draws nothing of
+the worker's, childless or not.
+
+A worker that replaces a crashed one in the same pane starts the same childless
+way whatever the pane's mode: ``--cold`` keeps an ``auto`` pane's mode. It opens
+nothing until the daemon wakes it. The checkpoint its predecessor sealed reaches
+it only from the authenticated daemon (``import_checkpoint``), into a worker
+that is pristine, or again as the very same checkpoint. What its launch bound
+the daemon asks of it (``bound``); the status answer carries neither.
 """
 from __future__ import annotations
 
@@ -32,6 +49,7 @@ LIB = Path(__file__).resolve().parents[2]
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
+from provider_backends.omp.worker_tty import NativeDisplay  # noqa: E402  (fixed repo lib path)
 
 BANNER = 'CCB dedicated OMP worker — native mailbox only'
 
@@ -118,37 +136,45 @@ def cancel_task(state):
 
 
 class Worker:
-    def __init__(self, lease, digest, argv, *, cold=False, pane=None):
+    def __init__(self, lease, digest, argv, *, cold=False, display=None):
         self.lease = Path(lease)
         self.digest = digest
         self.actor = os.environ['CCB_CALLER_ACTOR']
         self.launch = os.environ['CCB_SESSION_ID']
         self.editor = os.environ['CCB_OMP_COMPOSER_SOCKET']
         # The launch command exactly as rendered: --resume <bound session>
-        # when the launch bound one, otherwise a fresh start.
+        # when the launch bound one, otherwise a fresh start. ``resume`` is that
+        # session's path, the one fact of its launch the worker answers the daemon for.
         self.command = argv.copy()
         self.argv = argv.copy()
+        self.resume = None
+        # Whether the launch starts childless (``--cold`` or ``--ondemand``): a fact of the launch the
+        # daemon asks for (``bound``), as the phase says it only until the first wake.
+        self.cold_launch = cold
         if '--resume' in argv:
             index = argv.index('--resume')
+            self.resume = argv[index + 1] if index + 1 < len(argv) else None
             del self.argv[index:index+2]
         self.child = None
         self.identity = (None, None)
         self.saved = None
-        self.pane = pane
+        # The pane's terminal: the relay of the child's native screen and, on a capable pane, its
+        # keyboard; without a capable terminal it only drains the child.
+        self.display = NativeDisplay(lease=lease, actor=self.actor) if display is None else display
         self.phase = 'cold' if cold else 'resident'
         if not cold:
             self.start(argv)
 
     def start(self, argv):
+        import fcntl
         import pty
         import secrets
         import termios
-        import threading
         master, slave = pty.openpty()
         self.nonce = secrets.token_hex(32)
         try:
-            import fcntl
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
+            lines, columns = self.display.size()
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', lines, columns, 0, 0))
             self.child = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave,
                                           start_new_session=True,
                                           env=dict(os.environ, CCB_OMP_WORKER_NONCE=self.nonce))
@@ -157,18 +183,12 @@ class Worker:
             raise
         finally:
             os.close(slave)
-        threading.Thread(target=self.drain, args=(master,), daemon=True).start()
         self.identity = (self.child.pid, process(self.child.pid)[1])
-
-    @staticmethod
-    def drain(master):
         try:
-            while os.read(master, 65536):
-                pass
-        except OSError:
-            pass  # Linux PTY EOF is EIO.
-        finally:
-            os.close(master)
+            self.display.attach(master)  # the relay owns the master from here, its close included
+        except BaseException:
+            os.close(master)  # not taken: still this worker's to close
+            raise
 
     def native(self, operation, **fields):
         if self.child is None:
@@ -188,6 +208,30 @@ class Worker:
                 raise PermissionError
             return result
 
+    def probe(self):
+        """The native observation of the resident child, with the pane's keyboard generation when it has one."""
+        if not self.display.interactive:
+            return self.native('residency_probe')
+        native, epoch, busy = self.display.probe(lambda: self.native('residency_probe'))
+        return dict(native, interactive=True, input_epoch=epoch, editor_busy=busy)
+
+    def hand_over(self):
+        """A resident the launch started itself opens its keyboard once its native editor is ready to take it.
+
+        Only a pane with a keyboard has anything to open. A mailbox-only pane is never published here:
+        the daemon's own ``publish``, on a verified wake, stays its only one.
+        """
+        if self.phase != 'resident' or not self.display.interactive or self.display.published:
+            return
+        try:
+            probe = self.native('residency_probe')
+        except OSError:
+            return  # still starting: the next tick looks again
+        if not (probe.get('state') == 'idle' or probe.get('ingress_ready') is True
+                or probe.get('reason') == 'editor_draft'):
+            return
+        self.display.publish()
+
     def handle(self, conn):
         req = receive(conn)
         lease = json.loads(self.lease.read_bytes())
@@ -200,6 +244,7 @@ class Worker:
         if (req['signature'] != self.digest or req['generation'] != lease['generation']
                 or req['project_id'] != lease['project_id'] or req['cwd'] != str(Path.cwd())):
             raise PermissionError
+        observe = op == 'status'  # whether the answer carries the native observation
         if op == 'sleep' and self.phase == 'resident':
             before = req['before']
             if before['pid'] != self.identity[0] or req['born'] != self.identity[1]:
@@ -209,19 +254,27 @@ class Worker:
                 raise ValueError('checkpoint mismatch')
             self.exiting_instance = before['runtime_instance_id']
             self.phase = 'quiescing'
-            self.show()  # the exit below can block for seconds; the pane learns the phase first
-            result = self.native('residency_exit', **{k: before[k] for k in (
-                'session_id', 'runtime_instance_id', 'leaf_id', 'branch_generation', 'activity_epoch')})
-            if result.get('state') == 'blocked':
-                self.phase = 'resident'
-                self.saved = None
-            elif result.get('state') == 'exiting':
-                self.child.wait(timeout=10)
-                self.phase = 'hibernated'
+            # The pane keeps the child's screen as it is now: the shutdown output the exit below
+            # brings is held behind the boundary until the worker settles the phase. Input newer
+            # than the daemon's last observation, or still on its way, keeps the same child.
+            if not self.display.freeze(before.get('input_epoch')):
+                self.phase, self.saved, observe = 'resident', None, True
+            else:
+                result = self.native('residency_exit', **{k: before[k] for k in (
+                    'session_id', 'runtime_instance_id', 'leaf_id', 'branch_generation', 'activity_epoch')})
+                if result.get('state') == 'blocked':
+                    self.phase = 'resident'
+                    self.saved = None
+                    self.display.thaw()  # the child stays: its held output returns to its screen
+                elif result.get('state') == 'exiting':
+                    self.child.wait(timeout=10)
+                    self.phase = 'hibernated'
+                    self.display.detach(sleeping=True)  # confirmed: the last real frame is the pane's display
         elif op == 'wake' and self.phase == 'hibernated':
             if self.saved != req['checkpoint']:
                 raise ValueError('wrong checkpoint')
             self.phase = 'waking'
+            # The retained frame stays until the restored provider's own screen replaces it.
             self.start([*self.argv, '--resume', self.saved['session_path']])
         elif op == 'wake' and self.phase == 'cold':
             # First launch: the pane's own launch command, exactly as rendered.
@@ -242,12 +295,28 @@ class Worker:
                 raise ValueError('wrong wake')
             self.phase = 'resident'
             self.saved = None
+            self.display.publish()  # the keyboard is the native editor's own from here
         elif op == 'held' and self.phase == 'hibernated':
             # Only the authenticated daemon asks for the checkpoint this worker
             # holds; the status answer never carries it.
             if self.saved is None:
                 raise ValueError('no checkpoint held')
-        elif op != 'status':
+        elif op == 'import_checkpoint' and self.phase in ('cold', 'hibernated'):
+            # The checkpoint a pane's earlier worker sealed reaches its replacement only from the
+            # authenticated daemon, and only into a worker that is pristine: childless, holding
+            # nothing. The same checkpoint again changes nothing, so a lost answer is asked over
+            # or read back with ``held``; anything else the worker is or holds refuses it.
+            if self.phase == 'hibernated':
+                if self.saved != req['checkpoint']:
+                    raise ValueError('checkpoint conflict')
+            else:
+                cp = req['checkpoint']
+                if self.child is not None or not isinstance(cp, dict) or any(
+                        not isinstance(cp.get(key), str) or not cp[key]
+                        for key in ('session_id', 'session_path', 'leaf_id')):
+                    raise ValueError('worker not pristine')
+                self.saved, self.phase = cp, 'hibernated'
+        elif op != 'status' and op != 'bound':
             raise ValueError('worker transition denied')
         if op == 'status' and self.phase == 'quiescing':
             # Lost ACK: a live child can only be released by fresh native
@@ -257,43 +326,41 @@ class Worker:
                     and probe.get('session_id') == self.saved['session_id']):
                 self.phase = 'resident'
                 self.saved = None
+                self.display.thaw()
         result = dict(phase=self.phase, child=self.identity[0], born=self.identity[1])
         if op == 'held':
             result['checkpoint'] = self.saved
-        if op == 'status' and self.phase in ('resident', 'waking'):
-            result['probe'] = self.native('residency_probe')
+        if op == 'bound':
+            # What the launch bound with --resume, and whether it started childless, for the
+            # authenticated daemon alone as the status answer never carries them. No transition:
+            # asked of any phase.
+            result.update(resume=self.resume, cold=self.cold_launch)
+        if observe and self.phase in ('resident', 'waking'):
+            result['probe'] = self.probe()
         return result
 
     def settle_exit(self):
         """The child ended: settle the phase it leaves behind, or end the worker."""
         if self.phase in ('quiescing', 'waking') and self.saved:
+            # Only the cooperative close drops the output the boundary holds; a wake's child
+            # that ended on its own has shown whatever it wrote.
+            sleeping = self.phase == 'quiescing'
             self.phase = 'hibernated'
+            self.display.detach(sleeping=sleeping)
         elif self.phase == 'waking':
             # A first launch ended before it was published. Nothing is bound,
             # so the next demand opens the launch command again.
+            self.display.detach(sleeping=False)
             self.phase, self.identity = 'cold', (None, None)
         elif self.phase not in ('hibernated', 'cold'):
             raise SystemExit('OMP worker child exited unexpectedly')
-
-    def show(self):
-        """Report the worker's own state to the pane: its phase and the checkpoint it holds.
-
-        Nothing here probes or infers the native session: this worker never sees a
-        task, so busy and the last outcome stay unknown.
-        """
-        if self.pane is None:
-            return
-        # Only a first launch without --resume is known to hold no checkpoint and to open a fresh
-        # session; a resident worker tracks none, and a bound session is the daemon's to judge.
-        fresh = self.phase in ('cold', 'waking') and '--resume' not in self.command
-        saved = True if self.saved else (False if fresh else None)
-        self.pane.update(self.phase, saved=saved)
 
     def serve(self, server):
         while True:
             if self.child is not None and self.child.poll() is not None:
                 self.settle_exit()
-            self.show()
+            else:
+                self.hand_over()
             try:
                 conn, _ = server.accept()
             except TimeoutError:
@@ -319,19 +386,6 @@ def arguments(argv):
     return argv[0], argv[1], argv[2:], False, 'auto'
 
 
-def status_pane(actor, mode):
-    """The shared status renderer of a pane terminal, or None once the banner went to a pipe or a dumb terminal."""
-    if not sys.stdout.isatty() or os.environ.get('TERM', '').strip().lower() in ('', 'dumb'):
-        print(BANNER, flush=True)
-        return None
-    from provider_backends.residency.pane import WorkerPane
-    pane = WorkerPane(actor, 'omp', mode)
-    if not pane.enabled:  # a terminal the renderer cannot write to, such as a non-UTF-8 locale
-        print(BANNER, flush=True)
-        return None
-    return pane
-
-
 def main():
     import signal
     def stop(*_):
@@ -345,13 +399,21 @@ def main():
         server.bind(str(path))
         server.listen(4)
         server.settimeout(1)
-        lease, digest, command, cold, mode = arguments(sys.argv[1:])
-        worker = Worker(lease, digest, command, cold=cold, pane=status_pane(os.environ['CCB_CALLER_ACTOR'], mode))
+        lease, digest, command, cold, _mode = arguments(sys.argv[1:])
+        display = NativeDisplay(lease=lease, actor=os.environ['CCB_CALLER_ACTOR'])
+        if not display.interactive and (cold or not display.enabled):
+            # A pipe, a dumb terminal or a display-only pane keeps this one line while childless; a
+            # pane with a keyboard shows nothing of the worker's, ever.
+            print(BANNER, flush=True)
+            display.banner()
+        display.start()  # from here the pane's keys are the worker's to hold, never echoed over a frame
+        worker = Worker(lease, digest, command, cold=cold, display=display)
         try:
             worker.serve(server)
         finally:
             if worker.child is not None and worker.child.poll() is None:
                 worker.child.terminate()
+            display.close()
             path.unlink(missing_ok=True)
             path.parent.rmdir()
 

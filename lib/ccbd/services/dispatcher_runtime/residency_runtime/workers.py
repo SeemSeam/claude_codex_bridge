@@ -10,6 +10,16 @@ childless way (``omp_worker_cold`` in its sidecar; the mode stays ``auto``).
 That pane opens a fresh session only while its own launch still proves nothing
 was ever used; any other record keeps the queue pending, as ``ondemand`` keeps
 a session that cannot be restored.
+
+On a pane with a real terminal the worker also takes the user's keyboard: a key
+typed into a cold or sleeping pane asks, through the panel's own manual wake, for
+the one verified wake that makes it resident, and what was typed is delivered
+unsent. A turn typed at the pane is nothing the dispatcher dispatched and leaves
+no mailbox: the keyboard generation the probe reports is part of the idle
+identity, an unsent draft refuses the exit and any claim over it, and such a
+pane's automatic exit is proved against the ledgers exactly as a manual sleep
+is. A wake itself is never refused for a draft; only work and the idle window
+wait for one.
 """
 from __future__ import annotations
 
@@ -24,6 +34,7 @@ import time
 
 from agents.models import AgentState
 from ccbd.api_models import TargetKind
+from ccbd.services.runtime_recovery_policy import RUNTIME_RECOVERY_PROBING_HEALTH
 from storage.atomic import atomic_write_json
 from storage.locks import file_lock
 from ..lifecycle_start_runtime.recovery_runtime.slots import dispatch_suspended
@@ -43,6 +54,9 @@ class NativeBusy(Blocked):
 # The only phases a daemon checkpoint record may carry; anything else is not a record
 # a transition may rely on.
 CHECKPOINT_PHASES = frozenset({'quiescing', 'hibernated', 'waking'})
+
+# Phases of a pane with nothing open. One at rest is asked again at every probe whether it still is.
+RESTING = frozenset({'cold', 'hibernated'})
 
 
 def checkpoint_guard_path(path: Path) -> Path:
@@ -146,8 +160,9 @@ def quiet(d, name, runtime, delay, *, never_routed=False):
     ``never_routed`` serves an agent that was never routed anything and so has no
     mailbox summary: the summary must be truly absent, not unreadable, and the
     inbound history must hold no event at all. Every other check stands, so the
-    ledgers themselves prove the agent owes nothing. Manual exits and the automatic
-    exit of an interactive Pi child may ask for this; mailbox workers still require a summary on idle.
+    ledgers themselves prove the agent owes nothing. Manual exits and the automatic exit of an interactive
+    child (a native Pi, or an OMP pane that takes the keyboard) may ask for this; mailbox workers still
+    require a summary on idle.
     """
     require(runtime.state == AgentState.IDLE and runtime.queue_depth == 0 and runtime.dispatch_idle_since
             and not d._state.has_outstanding(name) and not d._reply_projection_pending, 'dispatch_busy')
@@ -179,6 +194,28 @@ def quiet(d, name, runtime, delay, *, never_routed=False):
     require(not (scan.head or scan.pending_count or scan.summary_drift or scan.active_job_id), 'ledger_pending')
 
 
+def keyboard(probe):
+    """``(input_epoch, editor_busy)`` of the pane keyboard a probe proves, or ``(None, False)`` without one.
+
+    The three keys come together or not at all. A pane with a real terminal reports ``interactive``
+    ``True``, a non-negative integer generation of its keyboard and whether its editor is busy; a pipe
+    or a dumb terminal reports none of them, since its worker takes no keyboard. Part of the trio is
+    not a probe a transition may rely on. Only the generation and the fact of a draft travel: never
+    their contents.
+    """
+    if 'interactive' not in probe:
+        require('input_epoch' not in probe and 'editor_busy' not in probe, 'native_unknown')
+        return None, False
+    require(probe['interactive'] is True and type(probe.get('input_epoch')) is int and probe['input_epoch'] >= 0
+            and type(probe.get('editor_busy')) is bool, 'native_unknown')
+    return probe['input_epoch'], probe['editor_busy']
+
+
+def draft_pending(probe):
+    """Typeahead the worker still holds, an unfinished paste, or text sitting unsent in the native editor."""
+    return probe.get('editor_busy') is True or probe.get('reason') == 'editor_draft'
+
+
 def native_key(status):
     p = status['probe']
     require(p.get('residency_version') == 1 and p.get('pid') == status['child']
@@ -187,8 +224,10 @@ def native_key(status):
     require(p.get('leaf_id') and p.get('session_path') and type(p.get('activity_epoch')) is int
             and p['activity_epoch'] >= 0 and type(p.get('branch_generation')) is int
             and p['branch_generation'] >= 0, 'native_unknown')
+    # The keyboard generation belongs to the identity too: a key typed at the pane is a new idle sample,
+    # as a dispatched turn is. The key stays valid for a draft; only the idle window and work refuse one.
     return (status['born'], p['pid'], p['runtime_instance_id'], p['activity_epoch'],
-            p['session_path'], p['session_id'], p['leaf_id'], p['branch_generation'])
+            p['session_path'], p['session_id'], p['leaf_id'], p['branch_generation'], keyboard(p)[0])
 
 
 def _read(path):
@@ -196,22 +235,83 @@ def _read(path):
     return json.loads(path.read_bytes())
 
 
-def _pane_pid(rt, launch):
+def _pane(rt, launch):
+    """``(pid, dead)`` of the agent's own pane: exactly this launch's, mounted by the daemon."""
     fmt = '#{pane_pid}|#{pane_dead}|#{pane_id}|#{@ccb_agent}|#{@ccb_project_id}|#{@ccb_session_id}|#{@ccb_managed_by}'
     result = subprocess.run(['tmux', '-S', rt.tmux_socket_path, 'display-message', '-p', '-t', rt.pane_id, fmt],
                             timeout=2, capture_output=True, text=True, check=True)
     pid, *fields = result.stdout.strip().split('|')
-    require(fields == ['0', rt.pane_id, rt.agent_name, rt.project_id, launch, 'ccbd'], 'pane_conflict')
-    return int(pid)
+    require(len(fields) == 6 and fields[0] in ('0', '1')
+            and fields[1:] == [rt.pane_id, rt.agent_name, rt.project_id, launch, 'ccbd'], 'pane_conflict')
+    return int(pid), fields[0] == '1'
 
 
-def _childless(b):
-    """A launch that starts without a native child: ``ondemand``, or the implicit ``auto`` of a never-used Agent."""
-    return getattr(b, 'ondemand', False) or getattr(b, 'implicit_cold', False)
+def _pane_pid(rt, launch):
+    pid, dead = _pane(rt, launch)
+    require(not dead, 'pane_conflict')
+    return pid
+
+
+def _childless(b, status):
+    """A launch that starts without a native child: ``ondemand``, the implicit ``auto`` of a never-used Agent, or the
+    childless replacement a same-pane recovery rendered for any mode. The sidecar proves the first two and the worker
+    the last, by its own launch: ``cold`` is only ever answered by a worker that started without a child."""
+    return (getattr(b, 'ondemand', False) or getattr(b, 'implicit_cold', False) or status['phase'] == 'cold'
+            or b.bound()[1])
+
+
+def verify_cold_wake_target(status, target):
+    """The session a first launch opened is exactly the one its launch was allowed to restore, judged before the pane
+    is published. One rule for the wake a demand head asked for and for the settling of a wake no demand waits for:
+    ``None`` is history that cannot be restored and stays pending, ``{}`` the fresh session of a launch that bound
+    nothing, and a dict must match the native session in ID and path alike.
+    """
+    require(target is not None, 'history_without_checkpoint')
+    if target:
+        require(status['probe']['session_id'] == target['session_id']
+                and status['probe']['session_path'] == target['session_path'], 'resume_mismatch')
+
+
+def _probing(rt, name, intent):
+    """Whether ``rt`` is the row supervision holds through its own recovery of this very pane: the one in
+    progress, for the agent, pane, socket and daemon the intent captured of the predecessor. Before that ends
+    the successor is nobody's to bind, and the row of another recovery does not do either."""
+    return (rt.pane_state == 'alive' and rt.state == AgentState.DEGRADED
+            and rt.health == RUNTIME_RECOVERY_PROBING_HEALTH and rt.reconcile_state == 'probing'
+            and intent.agent == name and rt.project_id == intent.binding['project_id']
+            and rt.pane_id == intent.binding['pane'] and rt.tmux_socket_path == intent.binding['socket']
+            and rt.daemon_generation == intent.binding['daemon'])
 
 
 class Binding:
     def __init__(self, d, name):
+        self._bind(d, name)
+
+    @classmethod
+    def for_recovery(cls, d, name, intent):
+        """The successor a same-pane recovery just respawned, bound only while supervision holds that recovery.
+
+        Ordinary work needs a mounted, idle, healthy pane. This entry accepts exactly the runtime of the
+        one recovery in progress instead, and only for the agent, pane, launch, signature and daemon the
+        intent captured of the predecessor; every other proof is the ordinary binding's. Nothing claims,
+        wakes, publishes or sleeps through it: it authenticates the one transfer :mod:`.omp_recovery` makes.
+        """
+        self = cls.__new__(cls)
+        self._bind(d, name, recovery=intent)
+        return self
+
+    @classmethod
+    def of_dead_pane(cls, d, name):
+        """The worker of the agent's pane as it last was, for the recovery about to respawn that pane.
+
+        Nothing is asked of the dead pane's process or of the state of a runtime whose pane is gone: the
+        launch record, the registry, the dead pane's own identity and the lease are what stand.
+        """
+        self = cls.__new__(cls)
+        self._bind(d, name, dead=True)
+        return self
+
+    def _bind(self, d, name, *, recovery=None, dead=False):
         from provider_backends.omp import worker
         from provider_core.pathing import session_filename_for_agent
         self.d, self.name = d, name
@@ -219,12 +319,17 @@ class Binding:
         self.rt = rt = d._registry.get(name)
         spec = d._registry.spec_for(name)
         require(worker.enabled(spec) and rt and rt.provider == 'omp' and rt.managed_by == 'ccbd'
-                and rt.desired_state == 'mounted' and rt.state == AgentState.IDLE and rt.terminal_backend == 'tmux'
-                and rt.binding_source == 'provider-session' and rt.pane_state == 'alive'
+                and rt.desired_state == 'mounted' and rt.terminal_backend == 'tmux'
+                and rt.binding_source == 'provider-session'
                 and rt.project_id == layout.project_id and rt.pane_id and rt.tmux_socket_path
                 and rt.runtime_ref == 'tmux:' + rt.pane_id and rt.active_pane_id == rt.pane_id
-                and rt.health in ('healthy', 'restored') and rt.binding_generation == rt.runtime_generation
+                and rt.binding_generation == rt.runtime_generation
                 and rt.binding_generation > 0, 'runtime_unknown')
+        if recovery is not None:
+            require(_probing(rt, name, recovery), 'recovery_inactive')
+        elif not dead:
+            require(rt.pane_state == 'alive' and rt.state == AgentState.IDLE and rt.health in ('healthy', 'restored'),
+                    'runtime_unknown')
         self.session = layout.ccb_dir / session_filename_for_agent('omp', name)
         require(rt.session_file and Path(rt.session_file) == self.session, 'session_file_conflict')
         data = _read(self.session)
@@ -250,10 +355,15 @@ class Binding:
                 and Path(data['start_dir']).resolve(strict=True) == layout.ccb_dir.parent.resolve(strict=True)
                 and self.cwd in (Path(rt.workspace_path).resolve(strict=True), layout.ccb_dir.parent.resolve(strict=True)),
                 'session_conflict')
-        self.pid = _pane_pid(rt, self.launch)
-        self.born = worker.process(self.pid)[1]
-        require(rt.runtime_pid in (None, self.pid) and Path(f'/proc/{self.pid}/cwd').resolve(strict=True) == self.cwd,
-                'worker_conflict')
+        if recovery is not None:
+            require(self.launch == recovery.binding['launch'] and self.digest == recovery.binding['signature']
+                    and str(self.cwd) == recovery.binding['cwd'], 'recovery_inactive')
+        pid, gone = _pane(rt, self.launch)
+        require(gone is dead, 'pane_conflict')
+        self.pid = pid
+        self.born = None if gone else worker.process(self.pid)[1]
+        require(rt.runtime_pid in (None, self.pid)
+                and (gone or Path(f'/proc/{self.pid}/cwd').resolve(strict=True) == self.cwd), 'worker_conflict')
         self.lease = _read(layout.ccbd_lease_path)
         require(self.lease['ccbd_pid'] == os.getpid() and self.lease['mount_state'] == 'mounted'
                 and self.lease['project_id'] == rt.project_id and rt.daemon_generation == self.lease['generation'],
@@ -287,6 +397,32 @@ class Binding:
             return {} if status == NEVER_OPENED else None
         return {} if cold_fresh(status) else None
 
+    def bound(self):
+        """``(resume, cold)`` of the pane's own launch as the worker holds it: the session path its command
+        restores, or ``None``, and whether it started without a child."""
+        answer = self.call('bound')
+        resume, cold = answer.get('resume'), answer.get('cold')
+        require(type(cold) is bool and (resume is None or (isinstance(resume, str) and resume)), 'launch_unknown')
+        return resume, cold
+
+    def cold_launch(self):
+        """What a cold pane may open for its first task: the session its own launch bound and the one the binding
+        as it is now allows, which must agree.
+
+        ``None`` keeps history that cannot be restored pending and ``{}`` opens a fresh session, both only
+        for a launch that bound no history. A dict names the exact prior session the pane restores. A
+        launch that resumes a session never opens a fresh one because the sidecar allows that later, and one
+        that bound nothing never opens a session the sidecar names: the replacement a recovery renders for a
+        sealed sleep is unbound, and must never be taken for a fresh start over history.
+        """
+        resume, _ = self.bound()
+        allowed = self.first_launch()
+        if resume is None:
+            require(not allowed, 'resume_mismatch')
+        else:
+            require(allowed and allowed['session_path'] == resume, 'resume_mismatch')
+        return allowed
+
     def checkpoint(self, probe):
         from provider_backends.omp.checkpoint import checkpoint
         require(not self.native_id or self.native_id == probe['session_id'], 'native_session_conflict')
@@ -318,7 +454,6 @@ class Binding:
 
 class WorkerSlot:
     idle_s = 1800
-    min_resident_s = 600
     probe_interval = 30
 
     def __init__(self, coordinator, name):
@@ -326,22 +461,23 @@ class WorkerSlot:
         self.now = coordinator._monotonic
         self.name = name
         self.d = coordinator._dispatcher
-        self.idle_s, self.min_resident_s, self.probe_interval = self._timing(self.d)
+        self.idle_s, self.probe_interval = self._timing(self.d)
         self.path = self.d._layout.agent_dir(name) / 'hibernation.json'
         self.summary = {'residency_state': 'unknown'}
         self.next_probe = self.now()
-        self.not_before = self.next_probe + self.min_resident_s
         self.sample = self.ready = None
+        self.incumbent = None
 
     @classmethod
-    def _timing(cls, dispatcher) -> tuple[int, int, int]:
-        """``(idle_s, min_resident_s, probe_interval_s)`` of the project's ``[residency]``; the class defaults while it is absent."""
+    def _timing(cls, dispatcher) -> tuple[int, int]:
+        """``(idle_s, probe_interval_s)`` of the project's ``[residency]``; the class defaults while it is absent."""
         section = getattr(getattr(dispatcher, '_config', None), 'residency', None)
-        return (getattr(section, 'idle_s', cls.idle_s), getattr(section, 'min_resident_s', cls.min_resident_s),
-                getattr(section, 'probe_interval_s', cls.probe_interval))
+        return (getattr(section, 'idle_s', cls.idle_s), getattr(section, 'probe_interval_s', cls.probe_interval))
 
     def due(self, now):
-        return now >= self.next_probe and self.summary['residency_state'] not in ('hibernated', 'cold')
+        # A pane at rest is asked again at the same cadence: a worker replaced in its pane without a word
+        # must not keep its predecessor's phase on the panel until demand arrives.
+        return now >= self.next_probe
 
     def guard(self, b=None):
         d, name = self.d, self.name
@@ -375,6 +511,43 @@ class WorkerSlot:
     def _phase(self, phase, reason=None):
         self.summary = dict(residency_state=phase, residency_reason=reason)
         self.next_probe = self.now() + self.probe_interval
+        if phase not in RESTING:
+            self.incumbent = None
+
+    def _rest(self, b, phase):
+        """The pane came to rest under this worker: the supervisor the slot proved, by PID and kernel birth."""
+        self.incumbent = (b.pid, b.born)
+        self._phase(phase)
+
+    def _resting(self, b):
+        """Whether the phase at rest still holds for the pane as it is now; one whose worker was replaced
+        is judged again from nothing by the caller.
+
+        Read-only: nothing is woken, published, adopted, written or dropped. The worker must be the one
+        the slot proved at rest, by supervisor PID and kernel birth, answering the same phase; one asleep
+        must also keep a record that is its own and hold exactly that record's checkpoint.
+        """
+        if self.incumbent != (b.pid, b.born):
+            return False
+        status = b.call('status')
+        require(status['phase'] == self.summary['residency_state'], 'phase_changed')
+        if status['phase'] == 'hibernated':
+            saved = self._load(b)
+            # With a record the worker holds exactly its checkpoint; without one, at least a whole checkpoint.
+            self._held(b, saved['checkpoint'] if saved is not None else None)
+        self._phase(status['phase'])
+        return True
+
+    @staticmethod
+    def _held(b, cp):
+        # What the worker holds is a whole checkpoint, and exactly ``cp`` when a record names one; a record the
+        # worker no longer backs is not a sleep to show.
+        response = b.call('held')
+        held = response.get('checkpoint')
+        require(response.get('phase') == 'hibernated' and isinstance(held, dict)
+                and all(isinstance(held.get(key), str) and held[key]
+                        for key in ('session_id', 'session_path', 'leaf_id')) and (cp is None or held == cp),
+                'checkpoint_conflict')
 
     def _save(self, b, phase, cp, old):
         # The final hibernated save runs after the supervisor call, outside the
@@ -397,26 +570,38 @@ class WorkerSlot:
     def observe(self, obs):
         self.ready = None
         if obs.reason != ResidencyReason.IDLE or obs.pending_count or obs.summary_drift:
+            # Due probes come with every heartbeat: demand seen here is judged again at the
+            # configured interval, as an idle sample is, not on the very next heartbeat.
             self.sample = None
+            self.next_probe = self.now() + self.probe_interval
             return
+        proved = False
         try:
             self.guard()
             b = Binding(self.d, self.name)
+            # A pane at rest is only asked whether it still is: nothing below adopts for it.
+            resting = self.summary['residency_state'] in RESTING
+            if resting and self._resting(b):
+                return
             saved = self._load(b)
             status = b.call('status')
             if status['phase'] == 'cold':
                 # Nothing is open and nothing is owed: only a queued head opens this pane.
                 self.sample = None
-                self._phase('cold')
+                self._rest(b, 'cold')
                 return
             if status['phase'] == 'hibernated':
                 if saved is None:
                     # A lifecycle path settled this pane and dropped the record;
                     # the worker still holds the exact checkpoint. Adopt it, never wake it here.
+                    # A pane that was at rest under another worker is judged by the next probe instead.
+                    require(not resting, 'worker_replaced')
                     self._adopt(b, status)
-                self._phase('hibernated')
+                else:
+                    self._held(b, saved['checkpoint'])
+                self._rest(b, 'hibernated')
                 return
-            if status['phase'] == 'waking' and (saved or _childless(b)):
+            if status['phase'] == 'waking' and (saved or _childless(b, status)):
                 # Demand disappeared after a wake. Finish only the instance
                 # already under way, without issuing a claim or another wake.
                 cp = None
@@ -426,14 +611,16 @@ class WorkerSlot:
                     self._confirm_resident(saved, b, status)
                     cp = saved['checkpoint']
                 else:
-                    self._ready(status)
+                    # Published with the typeahead the worker holds: a draft waits for work, never for the handover.
+                    self._idle(status)
+                    # Only the exact session the launch bound is published, here as on the wake a head asked for.
+                    verify_cold_wake_target(status, b.cold_launch())
 
                 def settle():
                     self.guard(b)
                     quiet(self.d, self.name, b.rt, 0)
 
                 b.call('publish', checkpoint=cp, pid=status['child'], commit=settle)
-                self.not_before = self.now() + self.min_resident_s
                 with self.d._chain_transition_lock:
                     settle()
                     if saved:
@@ -442,6 +629,10 @@ class WorkerSlot:
                 return
             require(status['phase'] == 'resident', 'transition_unconfirmed')
             self._phase('resident')
+            # From here on a failure keeps the resident shown: this bound worker has answered its own child resident.
+            proved = True
+            # An unsent draft is not slept over; once it is gone, the window starts afresh.
+            require(not draft_pending(status['probe']), 'draft_pending')
             key = native_key(status), b.rt.dispatch_idle_since, b.identity
             if saved:
                 self._confirm_resident(saved, b, status)
@@ -452,20 +643,29 @@ class WorkerSlot:
             if not self.sample or self.sample[0] != key:
                 self.sample = key, now
                 return
-            if now < max(self.not_before, self.sample[1] + self.idle_s):
+            if now < self.sample[1] + self.idle_s:
                 return
-            self._hibernate(b, status, self.idle_s)
+            # A turn typed at the pane is nothing the dispatcher dispatched, so it leaves no mailbox. As on
+            # manual sleep, a missing summary then stands only while the inbound history is empty, and the
+            # ledgers are read again under the dispatcher lock before the exit leaves.
+            self._hibernate(b, status, self.idle_s, never_routed=status['probe'].get('interactive') is True)
         except Exception as exc:
             self.sample = None
             reason = str(exc) if isinstance(exc, Blocked) else type(exc).__name__
-            self._phase('resident' if self.summary['residency_state'] == 'resident' else 'unknown', reason)
+            # The resident shown is the one this very observation proved: the bound worker's own child, idle or
+            # holding a draft, or one the ledgers were not at rest for. A pane whose worker cannot be bound, that
+            # was replaced, or that does not answer is unknown, never the resident it last was. The gate alone asks
+            # the pane nothing, so it disproves nothing.
+            resident = self.summary['residency_state'] == 'resident' and (proved or reason == 'dispatch_blocked')
+            self._phase('resident' if resident else 'unknown', reason)
 
     def _forget_instance(self):
         """The instance is leaving: no job may be addressed at it any more."""
         self.ready = self.sample = None
 
     def _at_rest(self, b, delay, never_routed=False):
-        """The dispatcher and ledgers at rest. The automatic exit keeps the plain four-argument check."""
+        """The dispatcher and ledgers at rest. The automatic exit lets a missing summary stand only for a pane
+        keyboard, as the manual sleep does."""
         if never_routed:
             quiet(self.d, self.name, b.rt, delay, never_routed=True)
         else:
@@ -477,7 +677,13 @@ class WorkerSlot:
         return b.checkpoint(status['probe']), status['probe']['runtime_instance_id']
 
     def _confirm_slept(self, b, cp, result):
-        require(result['phase'] == 'hibernated', 'sleep_not_confirmed')
+        # A worker that refused the exit for typeahead it holds or an unsent draft answers with its probe:
+        # that is a draft, not an exit that failed to confirm.
+        if result['phase'] != 'hibernated':
+            # A refusal names the pane resident: the same child stays, behind the intent this run saved, until
+            # the next observation confirms the survivor and drops the record. Nothing else may be assumed.
+            self._phase('resident' if result['phase'] == 'resident' else 'unknown')
+            raise Blocked('draft_pending' if draft_pending(result.get('probe') or {}) else 'sleep_not_confirmed')
         require(b.checkpoint(cp) == cp, 'history_changed')
 
     def _hibernate(self, b, status, delay, *, never_routed=False):
@@ -502,12 +708,13 @@ class WorkerSlot:
         self._confirm_slept(b, cp, result)
         self.guard(b)
         self._save(b, 'hibernated', cp, old)
+        self._rest(b, 'hibernated')
 
     def sleep(self):
         """A sleep nobody's idle timer asked for: the automatic exit without its timing.
 
         Ownership, the gate, a dispatcher and ledger at rest, the sealed checkpoint and
-        the durable intent all stand; only the idle window and the minimum residence go.
+        the durable intent all stand; only the idle window goes.
         """
         try:
             self._sleep()
@@ -526,10 +733,11 @@ class WorkerSlot:
             if status['phase'] == 'hibernated' and saved is None:
                 self._adopt(b, status)
             self._forget_instance()
-            self._phase(status['phase'])
+            self._rest(b, status['phase'])
             return
         require(status['phase'] == 'resident', 'transition_unconfirmed')
         self._phase('resident')
+        require(not draft_pending(status['probe']), 'draft_pending')
         native_key(status)
         if saved:
             self._confirm_resident(saved, b, status)
@@ -596,6 +804,10 @@ class WorkerSlot:
         Both run the same protected restore. Without a head the gate is fresh and the
         dispatcher and ledgers are rechecked at rest before anything is sent, and the
         pane ends resident with no claim: the next real head claims it.
+
+        A publish hands the pane its keyboard together with the typeahead the worker held, so
+        the instance is read again after one before anything is judged: readiness is never
+        that of the probe taken before the handover.
         """
         self.guard()
         b = Binding(self.d, self.name)
@@ -629,27 +841,27 @@ class WorkerSlot:
                 require(status['probe']['runtime_instance_id'] != old, 'stale_instance')
                 self._confirm_history(b, status['probe'], cp)
                 b.call('publish', checkpoint=cp, pid=status['child'], commit=commit)
-                self.not_before = self.now() + self.min_resident_s
+                status = self._published(b, status)
             else:
                 require(status['phase'] == 'resident', 'unconfirmed_transition')
                 self._confirm_resident(saved, b, status)
             with self.d._chain_transition_lock:
                 commit()
                 self.path.unlink()
-        elif _childless(b) and status['phase'] in ('cold', 'waking'):
+        elif status['phase'] in ('cold', 'waking') and _childless(b, status):
             # First launch, for this head alone. The pane opens exactly what its
-            # binding allows now: the prior session, or a fresh one only when no
-            # native history is bound. History that cannot be restored stays pending.
-            # A wake an earlier attempt left opening is only waited for, never repeated.
-            target = b.first_launch()
+            # launch bound and its binding allows now: the prior session, or a
+            # fresh one only when no native history is bound. History that cannot
+            # be restored stays pending. A wake an earlier attempt left opening is
+            # only waited for, never repeated.
+            target = b.cold_launch()
             require(target is not None, 'history_without_checkpoint')
             if status['phase'] == 'cold':
                 b.call('wake', checkpoint=None, commit=commit)
             status = self._await_wake(b, fresh=not target)
-            if target:
-                require(status['probe']['session_id'] == target['session_id'], 'resume_mismatch')
+            verify_cold_wake_target(status, target)
             b.call('publish', checkpoint=None, pid=status['child'], commit=commit)
-            self.not_before = self.now() + self.min_resident_s
+            status = self._published(b, status)
         else:
             require(status['phase'] == 'resident', 'missing_checkpoint')
             if obs is None:
@@ -658,13 +870,16 @@ class WorkerSlot:
                     commit()
                 self._phase('resident')
                 return
-        self._ready(status)
+        # The handover delivered the typeahead the worker held into the native editor: that is what a
+        # wake asked for, so it succeeds with it. A demand head is not claimed over a draft; it waits
+        # for it as for any busy resident.
+        if obs is not None or not draft_pending(status['probe']):
+            self._ready(status)
         with self.d._chain_transition_lock:
             commit()
             self._phase('resident')
             if obs is not None:
                 self.ready = b, obs.head.job_id, status['child'], status['born'], self.now() + 15
-            self.next_probe = self.now() + 10
 
     def _await_wake(self, b, *, fresh=False):
         """The status of the child a wake opened; one that ended or stays unready is refused."""
@@ -685,16 +900,48 @@ class WorkerSlot:
             time.sleep(0.08)
 
     @staticmethod
-    def _ready(status):
-        """The instance may take work; a merely busy one is reported, never a failed launch."""
+    def _published(b, status):
+        """The instance a publish just handed the keyboard to, read again before anything is judged.
+
+        It is the child that was published, bound as before and resident now. The worker delivers the
+        typeahead it holds while it publishes, so only this answer shows the draft: the probe taken
+        before the handover never grants a claim.
+        """
+        current = b.call('status')
+        require(current.get('phase') == 'resident' and isinstance(current.get('probe'), dict),
+                'unconfirmed_transition')
+        require((current.get('child'), current.get('born')) == (status['child'], status['born'])
+                and all(current['probe'].get(k) == status['probe'].get(k)
+                        for k in ('runtime_instance_id', 'session_id')), 'child_conflict')
+        keyboard(current['probe'])
+        return current
+
+    @staticmethod
+    def _idle(status):
+        """The native session is at rest, or one without durable history is admissible on its ingress proof alone.
+
+        Whether a draft is held is not asked here: a waking pane is published with its typeahead, and
+        it is work, never the handover, that waits for a draft.
+        """
         probe = status['probe']
-        if (probe.get('residency_version') == 1 and probe.get('pid') == status['child']
-                and probe.get('session_id') and probe.get('runtime_instance_id')
-                and probe.get('state') == 'blocked' and probe.get('reason') in (
-                    'native_busy', 'native_tool', 'background_work', 'pending_messages', 'model_busy')):
-            raise NativeBusy(probe['reason'])
+        keyboard(probe)
         require(probe.get('residency_version') == 1 and probe.get('pid') == status['child']
                 and probe.get('session_id') and probe.get('runtime_instance_id')
                 and (probe.get('state') == 'idle' or (probe.get('ingress_ready') is True
                      and probe.get('reason') in ('session_not_persisted', 'session_path_unavailable'))),
                 probe.get('reason') or 'native_unknown')
+
+    @classmethod
+    def _ready(cls, status):
+        """The instance may take work; a merely busy one is reported, never a failed launch."""
+        probe = status['probe']
+        if draft_pending(probe):
+            # A prompt over an unsent draft is refused natively: the queued head waits for it as for any
+            # busy resident, and nothing is claimed.
+            raise NativeBusy('draft_pending')
+        if (probe.get('residency_version') == 1 and probe.get('pid') == status['child']
+                and probe.get('session_id') and probe.get('runtime_instance_id')
+                and probe.get('state') == 'blocked' and probe.get('reason') in (
+                    'native_busy', 'native_tool', 'background_work', 'pending_messages', 'model_busy')):
+            raise NativeBusy(probe['reason'])
+        cls._idle(status)

@@ -371,7 +371,10 @@ class ManagedSlot(WorkerSlot):
     def observe(self, obs):
         self.ready = None
         if obs.reason != ResidencyReason.IDLE or obs.pending_count or obs.summary_drift:
+            # As for the OMP pane: demand seen on a due probe is judged again at the configured
+            # interval, not on the very next heartbeat.
             self.sample = None
+            self.next_probe = self.now() + self.probe_interval
             return
         try:
             self.guard()
@@ -408,7 +411,7 @@ class ManagedSlot(WorkerSlot):
             if not self.sample or self.sample[0] != key:
                 self.sample = key, now
                 return
-            if now < max(self.not_before, self.sample[1] + self.idle_s):
+            if now < self.sample[1] + self.idle_s:
                 return
             # A direct Pi turn creates no mailbox. As on manual sleep, allow a missing
             # summary only if the inbound history is empty, including at commit.
@@ -477,7 +480,6 @@ class ManagedSlot(WorkerSlot):
             quiet(self.d, self.name, b.rt, 0)
 
         b.call('publish', checkpoint=cp, pid=status['child'], commit=settle)
-        self.not_before = self.now() + self.min_resident_s
         with self.d._chain_transition_lock:
             settle()
             if saved:
@@ -597,7 +599,6 @@ class ManagedSlot(WorkerSlot):
             # Only an instance that may take work becomes the agent's resident.
             b.call('publish', checkpoint=status['checkpoint'], pid=status['child'], commit=commit)
             status = status_of(b, b.call('status'))
-            self.not_before = self.now() + self.min_resident_s
         require(status['phase'] == 'resident', 'unconfirmed_transition')
         if saved is not None:
             self._confirm_resident(saved, b, status)
@@ -615,7 +616,6 @@ class ManagedSlot(WorkerSlot):
         if obs is not None:
             self.resident = b, obs.head.job_id, status['child'], status['born'], status['probe']
             self.ready = b, obs.head.job_id, status['child'], status['born'], self.now() + 15
-        self.next_probe = self.now() + 10
 
 
 __all__ = ['Binding', 'ManagedSlot', 'native_key', 'retained', 'selected', 'status_of', 'supported']

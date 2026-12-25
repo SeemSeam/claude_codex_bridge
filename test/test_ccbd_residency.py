@@ -21,6 +21,7 @@ from agents.models import (
     RuntimeMode,
     WorkspaceMode,
 )
+from agents.models_runtime.config_runtime.residency import ResidencyConfig
 from ccbd.api_models import DeliveryScope, MessageEnvelope
 from ccbd.reload_drain import DrainBounds, DrainIntent, DrainQueue, DrainQueueStore, DrainRecord
 from ccbd.services.dispatcher import JobDispatcher
@@ -141,7 +142,7 @@ def _bootstrap(project_root: Path) -> ProjectContext:
     )
 
 
-def _config(*agents: str) -> ProjectConfig:
+def _config(*agents: str, residency: ResidencyConfig | None = None) -> ProjectConfig:
     return ProjectConfig(
         version=2,
         default_agents=tuple(agents),
@@ -159,6 +160,7 @@ def _config(*agents: str) -> ProjectConfig:
             )
             for name in agents
         },
+        residency=residency,
         cmd_enabled=True,
     )
 
@@ -181,10 +183,10 @@ def _runtime(agent_name: str, ctx: ProjectContext, layout: PathLayout) -> AgentR
     )
 
 
-def _dispatcher(root: Path, *agents: str) -> tuple[JobDispatcher, ProjectContext]:
+def _dispatcher(root: Path, *agents: str, residency: ResidencyConfig | None = None) -> tuple[JobDispatcher, ProjectContext]:
     ctx = _bootstrap(root)
     layout = PathLayout(root)
-    config = _config(*agents)
+    config = _config(*agents, residency=residency)
     registry = AgentRegistry(layout, config)
     for name in agents:
         registry.upsert(_runtime(name, ctx, layout))
@@ -910,3 +912,110 @@ def test_production_default_is_observe_only_and_touches_no_budget_file(tmp_path:
     coordinator.close()
     assert not (dispatcher._layout.ccbd_dir / 'residency').exists()
     assert coordinator.observation_for('codex')['reason'] == 'request_queued'
+
+
+# --- due worker probes between two full heartbeats ---------------------------------------------------
+
+
+class _Forbidden(BaseException):
+    """Raised out of the heartbeat path by a read it must never make; no ``except Exception`` hides it."""
+
+
+def _omp_worker_dispatcher(root: Path) -> tuple[JobDispatcher, ProjectContext]:
+    """A dispatcher whose one agent is handed to a dedicated pane worker."""
+    dispatcher, ctx = _dispatcher(root, 'omp')
+    dispatcher._config.agents['omp'] = replace(dispatcher._config.agents['omp'], env={'CCB_OMP_WORKER': '1'})
+    return dispatcher, ctx
+
+
+def test_heartbeat_schedules_a_due_worker_from_memory_alone_and_never_waits(tmp_path: Path, monkeypatch) -> None:
+    from ccbd.services.dispatcher_runtime.residency_runtime import coordinator as module
+
+    dispatcher, _ = _omp_worker_dispatcher(tmp_path / 'repo')
+    clock = Clock()
+    coordinator, executor = _attach(dispatcher, monotonic=clock, host_budget=StubBudget(), project_budget=StubBudget())
+    worker = coordinator._workers['omp']
+
+    def forbidden(*args, **kwargs):
+        raise _Forbidden('a due probe read a ledger or evaluated demand on the heartbeat')
+
+    with monkeypatch.context() as patch:
+        # The heartbeat path may read only the coordinator's memory: guard the two
+        # ledger and demand entry points it actually imports.
+        for name in ('hint_fingerprint', 'evaluate'):
+            patch.setattr(module, name, forbidden)
+        coordinator.schedule_due_workers()  # a worker is due as soon as it exists
+        assert executor.due == ['omp']
+        coordinator.schedule_due_workers()  # the run already queued covers it
+        assert executor.due == ['omp'] and executor.submissions == [('omp', 0.0), ('omp', 0.0)]
+        worker.next_probe, executor.due[:] = clock.now + 1, []
+        coordinator.schedule_due_workers()
+        assert executor.due == []
+        coordinator._last_pass_at = clock.now
+        clock.now += 1
+        coordinator.reconcile()  # full heartbeat before the next mailbox summary pass
+        assert executor.due == ['omp']
+    coordinator.close()
+
+
+@pytest.mark.parametrize('held', ['parked', 'manual', 'closed', 'busy'])
+def test_due_scheduling_leaves_the_timing_of_what_already_owns_the_run_alone(tmp_path: Path, held: str) -> None:
+    dispatcher, _ = _omp_worker_dispatcher(tmp_path / 'repo')
+    clock = Clock()
+    coordinator, executor = _attach(dispatcher, monotonic=clock, host_budget=StubBudget(), project_budget=StubBudget())
+    slot, worker = coordinator._slots['omp'], coordinator._workers['omp']
+    if held == 'parked':  # a failed activation: its backoff retry is the only run owed
+        slot.failures, executor.delayed['omp'] = 3, 4.0
+    elif held == 'manual':  # queued by the panel, which submitted the run itself
+        slot.manual, slot.manual_since, executor.due[:] = 'wake', clock.now, ['omp']
+    elif held == 'closed':
+        coordinator.close()
+    else:  # a reconciliation pass holds the coordinator
+        assert coordinator._lock.acquire(blocking=False)
+    before = (slot.failures, slot.manual, dict(executor.delayed), list(executor.due))
+    coordinator.schedule_due_workers()
+    assert (slot.failures, slot.manual, dict(executor.delayed), list(executor.due)) == before
+    if held == 'busy':
+        coordinator._lock.release()
+        coordinator.schedule_due_workers()
+        assert executor.due == ['omp']
+    coordinator.close()
+
+
+def test_idle_heartbeat_still_schedules_the_due_probes_of_a_resident_worker(tmp_path, monkeypatch) -> None:
+    """The real heartbeat of an idle daemon: a full heartbeat every 30 seconds only, and the worker's
+    own probes at its configured interval in between."""
+    from types import SimpleNamespace
+
+    from ccbd.app import CcbdApp
+    from ccbd.app_runtime import lifecycle
+    from test_v2_ccbd_socket import _prepare_project
+
+    root = tmp_path / 'project'
+    _prepare_project(root, 'version = 2\nentry_window = "main"\n\n[windows]\nmain = "omp:omp"\n\n'
+                           '[residency]\nidle_s = 5\nprobe_interval_s = 1\n\n'
+                           '[agents.omp]\nenv = { CCB_RESIDENCY = "ondemand" }\n')
+    app = CcbdApp(root)
+    app.lease = SimpleNamespace(generation=1)
+    monkeypatch.setattr(app.mount_manager, 'refresh_heartbeat', lambda **kwargs: app.lease)
+    time, full = [100.0], []
+    monkeypatch.setattr(lifecycle, 'monotonic', lambda: time[0])
+    monkeypatch.setattr(lifecycle, '_heartbeat_failures', lambda app: full.append(time[0]) or ())
+    for name in ('CCB_CCBD_IDLE_FULL_HEARTBEAT_INTERVAL_S', 'CCB_CCBD_IDLE_TRIM_SECONDS',
+                 'CCB_OMP_EXECUTION_MODE'):
+        monkeypatch.delenv(name, raising=False)
+    coordinator, executor = _attach(app.dispatcher, monotonic=lambda: time[0], host_budget=StubBudget(),
+                                    project_budget=StubBudget())
+    worker = coordinator._workers['omp']
+    assert (worker.idle_s, worker.probe_interval) == (5, 1)  # the project's timing
+    probed, observe = [], worker.observe
+    monkeypatch.setattr(worker, 'observe', lambda obs: (probed.append(time[0]), observe(obs))[1])
+    try:
+        for second in range(100, 131):
+            time[0] = float(second)
+            app.heartbeat()
+            executor.run_all()
+    finally:
+        coordinator.close()
+    assert full == [100.0, 130.0]  # no full heartbeat every second
+    assert probed == [float(second) for second in range(101, 130)]

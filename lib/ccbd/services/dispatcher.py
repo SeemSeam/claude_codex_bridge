@@ -125,6 +125,10 @@ class JobDispatcher(DispatcherRuntimeStateMixin, DispatcherFacadeMixin):
         if callable(bind_residency):
             # Worker-routed execution adapters ask this coordinator which Agent's jobs a worker takes.
             bind_residency(self._residency, layout.ccbd_lease_path)
+        bind_recovery = getattr(runtime_service, 'bind_recovery_dispatcher', None)
+        if callable(bind_recovery):
+            # The successor of a crashed OMP Worker pane is verified through this dispatcher's residency.
+            bind_recovery(self)
         self._message_bureau._commit_reply = lambda reply, event: commit_reply(self, reply, event)
         cleanup_stale_execution_states(self)
 

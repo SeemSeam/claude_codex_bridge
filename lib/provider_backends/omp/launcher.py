@@ -542,6 +542,37 @@ def _omp_completion_extension_source() -> str:
         '  pi.on("turn_end", async (event: any) => {',
         '  pi.on("turn_end", async (event: any, ctx: any) => {\n    observeNativeSession(ctx);',
     )
+    # A worker's keyboard is a person's. There a prompt that merely repeats a request
+    # anchor never continues that request, binds none and fails nobody.
+    for old, new in (
+        ('''      if (
+        !activeAgentStarted ||
+        anchorReqId === activeReqId ||
+        promptDigest === activePromptSha256''',
+         '''      // OMP announces a run once, with the exact text that started it, and a worker
+      // receives no typed dispatch: there an anchor alone never continues a request,
+      // because a keyboard prompt that repeats it is a new, unmanaged turn.
+      if (
+        !activeAgentStarted ||
+        (anchorReqId === activeReqId && !workerNonce) ||
+        promptDigest === activePromptSha256'''),
+        ('''      supersedeActiveRequest(
+        "unmanaged_agent_turn",''',
+         '''      // The task's run is over once another turn takes over the owner.
+      residencyReleaseTask();
+      supersedeActiveRequest(
+        "unmanaged_agent_turn",'''),
+        ('''      if (anchorReqId) {
+        // A transformed legacy prompt must fail explicitly instead of
+        // producing an unbound turn that leaves CCB running indefinitely.''',
+         '''      // A transformed legacy prompt must fail explicitly instead of producing
+      // an unbound turn that leaves CCB running indefinitely. An anchor-shaped
+      // prompt on a worker is a human's: it binds nothing and fails nobody.
+      if (anchorReqId && !workerNonce) {'''),
+    ):
+        if source.count(old) != 1:
+            raise RuntimeError("Pi completion extension template changed unexpectedly")
+        source = source.replace(old, new)
     from .composer_bridge import BRIDGE, IMPORTS
     return IMPORTS + source.replace(
         'export default function ccbOmpCompletion(pi: any): void {',

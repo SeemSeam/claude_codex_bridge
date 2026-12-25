@@ -352,8 +352,7 @@ class Project:
             self.workers[name] = Worker(self, name, guard=guard)
         for slot in self.coordinator._workers.values():
             # A worker with no demand hibernates as soon as the mailbox lets it; a busy one never does.
-            slot.idle_s = slot.min_resident_s = slot.probe_interval = 0
-            slot.not_before = 0
+            slot.idle_s = slot.probe_interval = 0
         return self
 
     def close(self) -> None:

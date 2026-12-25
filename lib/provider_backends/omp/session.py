@@ -22,6 +22,10 @@ OMP_RESTART_SESSION_MARKER = "__CCB_OMP_EXACT_SESSION_79AC210B__"
 
 class OmpProjectSession(NativeCliProjectSession):
     provider_name: ClassVar[str] = "omp"
+    # The childless replacement command that the daemon's recovery of this pane's worker bound this
+    # object to for the respawn. It is this object's alone, never in ``data``: no write-back carries
+    # it into the sidecar, and no later launch is classed by it.
+    _recovery_command = None
 
     @property
     def omp_session_id(self) -> str:
@@ -34,6 +38,8 @@ class OmpProjectSession(NativeCliProjectSession):
     @property
     def start_cmd(self) -> str:
         original = str(self.data.get("start_cmd") or "")
+        if self._recovery_command is not None:
+            return self._recovery_command
         template = str(self.data.get("omp_restart_start_cmd_template") or "")
         if self.data.get("omp_explicit_session_control") or not template:
             return original
@@ -46,6 +52,28 @@ class OmpProjectSession(NativeCliProjectSession):
         if self.data.get("omp_restore_enabled") is False:
             binding = {"omp_resume_status": "fresh_restore_disabled"}
         return render_restart_command(template, binding.get("omp_resume_session_path")) or original
+
+    def recover_cold(self, resume: str | None = None) -> str:
+        """Bind the next ``start_cmd`` to the childless replacement of this pane's worker.
+
+        The daemon's recovery of a crashed worker calls this on the session it loaded, once the
+        pane is proven gone and before anything respawns it, as its last step: the binding is this
+        object's from then on. The replacement is the pane's own restart template, started the way
+        a cold launch is, so nothing is opened until the daemon wakes it, in either mode, and the
+        mode stays what the sidecar says. ``resume`` is the one native session the command binds,
+        exactly as the caller validated it from the worker that left, or ``None`` for none: what
+        the sidecar would render now is not consulted. ``ValueError`` when the record is no worker
+        launch with that template, or the launch bound no session and one is named: nothing is bound
+        then.
+        """
+        if resume and self.data.get("omp_restore_enabled") is False:
+            raise ValueError("omp recovery command cannot bind a session of a launch that restores none")
+        command = render_recovery_command(
+            str(self.data.get("omp_restart_start_cmd_template") or ""),
+            str(self.data.get("omp_worker_signature") or ""), resume,
+        )
+        self._recovery_command = command
+        return command
 
 
 def find_project_session_file(work_dir: Path, instance: Optional[str] = None) -> Optional[Path]:
@@ -71,6 +99,31 @@ def render_restart_command(template: str, path: object = None) -> str:
         # argument. Preserve native argv quoting across that additional layer.
         args = args.replace("'", "'\"'\"'")
     return template.replace(OMP_RESTART_SESSION_MARKER, args).strip()
+
+
+def render_recovery_command(template: str, signature: str, path: object = None) -> str:
+    """The childless replacement command of a worker launch, from its own restart template.
+
+    The template runs ``worker.py <lease> <signature> [<flag>] omp ...``. Past the signature the
+    worker gains ``--cold`` unless it already starts childless, with ``--ondemand`` or the ``--cold``
+    of an implicit ``auto``: an eager ``auto`` pane keeps its mode and opens nothing by itself.
+    The native command binds exactly ``path``, or no session when there is none.
+
+    ``ValueError`` when the signature is not one whole token of the template or the marker that
+    carries the binding is not there exactly once: nothing is rendered in their place.
+    """
+    from provider_backends.omp.worker import COLD_AUTO_FLAG, COLD_FLAG
+    signature = str(signature or "")
+    at = template.index(signature) if signature and template.count(signature) == 1 else -1
+    if at < 1 or template[at - 1] != " " or not template[at + len(signature):].startswith(" "):
+        raise ValueError("omp recovery command requires the launch's worker signature")
+    head, tail = template[:at + len(signature)], template[at + len(signature):]
+    if not tail.startswith(f" {COLD_FLAG} ") and not tail.startswith(f" {COLD_AUTO_FLAG} "):
+        head += f" {COLD_AUTO_FLAG}"
+    command = render_restart_command(head + tail, path)
+    if not command:
+        raise ValueError("omp restart command template must preserve session marker")
+    return command
 
 
 def never_used(session_file: Path, status: str) -> bool:
@@ -143,7 +196,10 @@ def resume_binding_for_launch(
             observed = True
             break
         if not observed:
-            return fresh("no_current_session_observation")
+            # A cold launch has not opened OMP, so its event log cannot attest the target yet.
+            # The launcher only writes exact_session_selected with the previously validated path and ID.
+            if data.get('omp_resume_status') != 'exact_session_selected' or not native_id or not native_path:
+                return fresh("no_current_session_observation")
     if not native_id or not native_path or native_id.startswith("ccb-"):
         return fresh("no_observed_native_session")
     valid, reason = validate_native_session_binding(

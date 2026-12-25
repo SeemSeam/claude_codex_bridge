@@ -19,7 +19,9 @@ from ccbd.services.dispatcher_runtime.residency_runtime.coordinator import Backo
 from ccbd.services.dispatcher_runtime.residency_runtime.models import ResidencyReason
 from provider_backends.omp import launcher
 from provider_backends.omp import worker as worker_module
-from provider_backends.omp.session import OMP_RESTART_SESSION_MARKER, never_used, resume_binding_for_launch
+from provider_backends.omp import session as session_module
+from provider_backends.omp.session import OMP_RESTART_SESSION_MARKER, OmpProjectSession, never_used, render_recovery_command, resume_binding_for_launch
+from provider_backends.pane_log_support.session import read_session_json
 from provider_backends.residency import policy
 from provider_core.pathing import session_filename_for_agent
 from test_ccbd_residency import StubBudget, _ask, _attach, _dispatcher
@@ -220,6 +222,197 @@ def test_launch_arguments_carry_the_childless_start_and_its_mode_without_touchin
     assert worker_module.arguments(['lease', 'sig', '--ondemand', 'omp', '--x']) == ('lease', 'sig', ['omp', '--x'], True, 'ondemand')
     assert worker_module.arguments(['lease', 'sig', '--cold', 'omp', '--x']) == ('lease', 'sig', ['omp', '--x'], True, 'auto')
     assert worker_module.arguments(['lease', 'sig', 'omp', '--ondemand']) == ('lease', 'sig', ['omp', '--ondemand'], False, 'auto')
+
+
+# --- the replacement of a crashed worker ------------------------------------------------------
+
+
+def test_a_pristine_worker_takes_the_predecessor_checkpoint_once_from_the_daemon_alone(tmp_path, monkeypatch):
+    worker = _worker(tmp_path, monkeypatch, COMMAND[:3])  # a cold launch that bound no session
+    assert _request(worker, operation='import_checkpoint', checkpoint=HELD, signature='forged') == {
+        'error': 'PermissionError'}
+    assert (worker.phase, worker.saved) == ('cold', None)
+    assert _request(worker, operation='import_checkpoint', checkpoint=HELD) == dict(
+        phase='hibernated', child=None, born=None)
+    assert (worker.phase, worker.child, worker.saved) == ('hibernated', None, HELD)
+    # Asked over after a lost answer, or read back: the same checkpoint again changes nothing.
+    assert _request(worker, operation='import_checkpoint', checkpoint=HELD) == dict(
+        phase='hibernated', child=None, born=None)
+    assert _request(worker, operation='held') == dict(phase='hibernated', child=None, born=None, checkpoint=HELD)
+    assert 'checkpoint' not in _request(worker)
+    assert _request(worker, operation='sleep', before={}, born=7, checkpoint={}) == {'error': 'ValueError'}
+    # From there it is a sleep like any other: the wake restores the checkpoint's own session, and a
+    # worker that left its sleep is no pristine one.
+    assert _request(worker, operation='wake', checkpoint=HELD) == dict(phase='waking', child=4242, born=7)
+    assert worker.started == [['omp', '--session-dir', '/example/sessions', '--resume', '/example']]
+    assert _request(worker, operation='import_checkpoint', checkpoint=HELD) == {'error': 'ValueError'}
+    assert (worker.phase, worker.saved) == ('waking', HELD)
+    monkeypatch.setattr(worker, 'native', lambda operation, **fields: dict(state='idle', pid=4242))
+    assert _request(worker, operation='publish', checkpoint=HELD, pid=4242) == dict(
+        phase='resident', child=4242, born=7)
+    assert _request(worker, operation='import_checkpoint', checkpoint=HELD) == {'error': 'ValueError'}
+
+
+@pytest.mark.parametrize('checkpoint', [None, 'held', {}, dict(HELD, leaf_id=''), dict(HELD, session_path=1)])
+def test_an_import_that_is_no_whole_checkpoint_leaves_the_worker_cold(tmp_path, monkeypatch, checkpoint):
+    worker = _worker(tmp_path, monkeypatch)
+    assert _request(worker, operation='import_checkpoint', checkpoint=checkpoint) == {'error': 'ValueError'}
+    assert (worker.phase, worker.child, worker.saved) == ('cold', None, None)
+
+
+def test_nothing_but_a_pristine_worker_takes_a_checkpoint(tmp_path, monkeypatch):
+    worker = _worker(tmp_path, monkeypatch)
+    worker.child = NS(pid=4242, poll=lambda: None)  # childless no longer
+    assert _request(worker, operation='import_checkpoint', checkpoint=HELD) == {'error': 'ValueError'}
+    assert (worker.phase, worker.saved) == ('cold', None)
+    for phase in ('waking', 'resident', 'quiescing'):
+        worker = _worker(tmp_path, monkeypatch, cold=False)
+        worker.phase = phase
+        assert _request(worker, operation='import_checkpoint', checkpoint=HELD) == {'error': 'ValueError'}
+        assert (worker.phase, worker.saved) == (phase, None)
+    # A sleep of its own keeps the checkpoint it sealed, whatever another says.
+    worker = _worker(tmp_path, monkeypatch)
+    worker.phase, worker.saved = 'hibernated', dict(HELD)
+    assert _request(worker, operation='import_checkpoint', checkpoint=dict(HELD, leaf_id='later')) == {
+        'error': 'ValueError'}
+    assert worker.saved == HELD
+
+
+@pytest.mark.parametrize('cold', [True, False])
+def test_what_the_launch_bound_is_answered_to_the_authenticated_daemon_and_never_in_status(tmp_path, monkeypatch, cold):
+    for command, resume in ((COMMAND, '/example/sessions/native.jsonl'), (COMMAND[:3], None)):
+        worker = _worker(tmp_path, monkeypatch, command, cold=cold)
+        monkeypatch.setattr(worker, 'native', lambda operation, **fields: dict(state='idle', pid=4242))
+        assert _request(worker, operation='bound', signature='forged') == {'error': 'PermissionError'}
+        assert _request(worker, operation='bound') == dict(
+            phase='cold' if cold else 'resident', child=None if cold else 4242, born=None if cold else 7,
+            resume=resume, cold=cold)
+        assert 'resume' not in _request(worker) and 'cold' not in _request(worker)
+        # Asked of any phase: a first launch under way is judged against what its launch bound.
+        worker.phase = 'waking'
+        assert _request(worker, operation='bound')['resume'] == resume
+
+
+# --- the replacement launch of a crashed worker's pane ---------------------------------------
+
+
+PANE = ['exec', sys.executable, '-I', str(Path(launcher.__file__).with_name('worker.py').resolve())]
+SIG = 'ab' * 32
+
+
+def _crashed_pane(monkeypatch, tmp_path, *, mode='auto', cold=False, bound=None, **fields):
+    """The session of a worker pane as a recovery loads it: its sidecar, and what its own binding renders now."""
+    childless = {'omp_worker_cold': True} if cold else {}
+    lease = str(tmp_path / 'lease.json')
+    data = dict(agent_name='demo', ccb_project_id='proj', work_dir=str(tmp_path), omp_session_dir=str(tmp_path),
+                start_cmd='omp', omp_worker_signature=SIG, omp_worker_mode=mode, **childless,
+                omp_restart_start_cmd_template=launcher._wrap_collab_command(
+                    'omp ' + OMP_RESTART_SESSION_MARKER,
+                    dict(omp_worker_lease=lease, omp_worker_signature=SIG, omp_worker_mode=mode, **childless)))
+    data.update(fields)
+    binding = (dict(omp_resume_status='exact_session_ready', omp_resume_session_path=bound) if bound
+               else dict(omp_resume_status='fresh_no_binding'))
+    monkeypatch.setattr(session_module, 'resume_binding_for_launch', lambda *args, **kwargs: dict(binding))
+    return OmpProjectSession(tmp_path / session_filename_for_agent('omp', 'demo'), data)
+
+
+def _launch_of(command, lease):
+    """What a pane command launches once its fixed worker prefix is proven: the worker's own arguments."""
+    argv = shlex.split(command)
+    assert argv[:5] == [*PANE, str(lease)]
+    return worker_module.arguments(argv[4:])
+
+
+@pytest.mark.parametrize('mode,cold', [('auto', False), ('auto', True), ('ondemand', False)])
+def test_the_replacement_is_childless_in_both_modes_and_binds_exactly_the_validated_session(
+        monkeypatch, tmp_path, mode, cold):
+    lease = tmp_path / 'lease.json'
+    session = _crashed_pane(monkeypatch, tmp_path, mode=mode, cold=cold, bound='/sidecar/sessions/other.jsonl')
+    sidecar = dict(session.data)
+    # The pane's own launch: eager for an auto the Agent asked for, and bound as its sidecar renders now.
+    # The worker's own flag is consumed by its parsing: childless and the mode say which it was.
+    flag = '--ondemand' if mode == 'ondemand' else '--cold' if cold else None
+    assert _launch_of(session.start_cmd, lease) == (
+        str(lease), SIG, ['omp', '--resume', '/sidecar/sessions/other.jsonl'], mode == 'ondemand' or cold, mode)
+    command = session.recover_cold('/validated/sessions/native it.jsonl')
+    assert command == session.start_cmd
+    # The worker's own flag right after its signature is what makes the replacement childless.
+    assert shlex.split(command)[6:7] == [flag or worker_module.COLD_AUTO_FLAG]
+    assert _launch_of(command, lease) == (
+        str(lease), SIG, ['omp', '--resume', '/validated/sessions/native it.jsonl'], True, mode)
+    # The sidecar is not touched: no mode changes, and no Agent is classed never-used by it.
+    assert session.data == sidecar
+
+
+def test_a_replacement_without_a_session_binds_none_and_no_write_back_carries_the_binding(monkeypatch, tmp_path):
+    lease = tmp_path / 'lease.json'
+    session = _crashed_pane(monkeypatch, tmp_path, bound='/sidecar/sessions/other.jsonl')
+    assert _launch_of(session.recover_cold(), lease) == (str(lease), SIG, ['omp'], True, 'auto')
+    session._write_back()
+    # The sidecar as written back knows nothing of it: read again, the pane's launch is the eager one.
+    reloaded = OmpProjectSession(session.session_file, read_session_json(session.session_file))
+    assert _launch_of(reloaded.start_cmd, lease) == (
+        str(lease), SIG, ['omp', '--resume', '/sidecar/sessions/other.jsonl'], False, 'auto')
+
+
+def test_a_launch_that_restored_no_session_binds_none_on_replacement_either(monkeypatch, tmp_path):
+    lease = tmp_path / 'lease.json'
+    session = _crashed_pane(monkeypatch, tmp_path, bound='/sidecar/sessions/other.jsonl', omp_restore_enabled=False)
+    assert _launch_of(session.start_cmd, lease) == (str(lease), SIG, ['omp'], False, 'auto')
+    with pytest.raises(ValueError, match='restores none'):
+        session.recover_cold('/validated/sessions/native.jsonl')
+    assert session._recovery_command is None
+    assert _launch_of(session.recover_cold(), lease) == (str(lease), SIG, ['omp'], True, 'auto')
+
+
+@pytest.mark.parametrize('damage', ['signature', 'template', 'explicit', 'marker'])
+def test_a_record_that_is_no_worker_launch_with_a_restart_template_binds_nothing(monkeypatch, tmp_path, damage):
+    session = _crashed_pane(monkeypatch, tmp_path)
+    if damage == 'signature':
+        del session.data['omp_worker_signature']
+    elif damage == 'template':
+        del session.data['omp_restart_start_cmd_template']
+    elif damage == 'explicit':
+        session.data.update(omp_explicit_session_control=True, omp_restart_start_cmd_template='omp --resume user-choice')
+    else:
+        session.data['omp_restart_start_cmd_template'] = session.data['omp_restart_start_cmd_template'].replace(
+            OMP_RESTART_SESSION_MARKER, '')
+    before = session.start_cmd
+    with pytest.raises(ValueError):
+        session.recover_cold('/validated/sessions/native.jsonl')
+    assert session._recovery_command is None and session.start_cmd == before
+
+
+TEMPLATE = f'export A=b; exec py -I w.py lease {SIG} omp {OMP_RESTART_SESSION_MARKER} --yolo'
+
+
+def test_the_replacement_command_comes_from_the_worker_signature_and_the_marker_alone():
+    cold = ['export', 'A=b;', 'exec', 'py', '-I', 'w.py', 'lease', SIG, '--cold', 'omp']
+    assert shlex.split(render_recovery_command(TEMPLATE, SIG, '/s/native.jsonl')) == [
+        *cold, '--resume', '/s/native.jsonl', '--yolo']
+    assert shlex.split(render_recovery_command(TEMPLATE, SIG)) == [*cold, '--yolo']
+    assert shlex.split(render_recovery_command(TEMPLATE, SIG, "/s/it's.jsonl")) == [
+        *cold, '--resume', "/s/it's.jsonl", '--yolo']
+    # A launch that already starts childless keeps its own flag.
+    for flag in (worker_module.COLD_FLAG, worker_module.COLD_AUTO_FLAG):
+        childless = TEMPLATE.replace(f'{SIG} omp', f'{SIG} {flag} omp')
+        assert shlex.split(render_recovery_command(childless, SIG, '/s/native.jsonl')) == [
+            *cold[:-2], flag, 'omp', '--resume', '/s/native.jsonl', '--yolo']
+
+
+@pytest.mark.parametrize('template,signature,reason', [
+    (TEMPLATE, '', 'worker signature'), (TEMPLATE, 'cd', 'worker signature'),
+    (TEMPLATE + f' export B={SIG}', SIG, 'worker signature'),
+    (TEMPLATE.replace(SIG, SIG + 'x'), SIG, 'worker signature'),
+    (TEMPLATE.replace(SIG, 'x' + SIG), SIG, 'worker signature'),
+    (f'{SIG} omp {OMP_RESTART_SESSION_MARKER}', SIG, 'worker signature'),
+    (TEMPLATE.replace(OMP_RESTART_SESSION_MARKER, ''), SIG, 'session marker'),
+    (TEMPLATE.replace(OMP_RESTART_SESSION_MARKER, f'{OMP_RESTART_SESSION_MARKER} {OMP_RESTART_SESSION_MARKER}'), SIG,
+     'session marker'),
+])
+def test_nothing_is_rendered_where_the_signature_or_the_marker_is_not_exactly_there(template, signature, reason):
+    with pytest.raises(ValueError, match=reason):
+        render_recovery_command(template, signature, '/s/native.jsonl')
 
 
 # --- launch ----------------------------------------------------------------------------------
@@ -446,7 +639,8 @@ def fx(tmp_path, monkeypatch):
     monkeypatch.setattr(slot, 'guard', lambda *args: None)
     # A scripted pane worker: `target` is what Binding.first_launch() answers.
     pane = NS(phase='cold', target={}, calls=[], script=[], fail={}, tick=0, opened=dict(state='idle'),
-              held=dict(HELD), answer=None, on_held=None, history='same')
+              held=dict(HELD), answer=None, on_held=None, history='same', delivered={}, after=None, refuse=None,
+              published=False)
 
     def status():
         if pane.phase == 'cold':
@@ -466,7 +660,8 @@ def fx(tmp_path, monkeypatch):
             raise ConnectionError(pane.fail[op])
         if op == 'status':
             clock[0] += pane.tick
-            answer = pane.script.pop(0) if pane.script else status()
+            answer = pane.after if pane.published and pane.after is not None else (
+                pane.script.pop(0) if pane.script else status())
             # A scripted answer is the worker's real phase from then on.
             if isinstance(answer, dict) and 'phase' in answer:
                 pane.phase = answer['phase']
@@ -481,8 +676,15 @@ def fx(tmp_path, monkeypatch):
                 return pane.answer
             return dict(phase='hibernated', child=10, born=555, checkpoint=dict(pane.held))
         if op == 'publish':
-            pane.phase = 'resident'
+            # The keyboard opens with the typeahead the worker held; the next probe shows it.
+            pane.phase, pane.published = 'resident', True
+            pane.opened = {**pane.opened, **pane.delivered}
             return dict(phase='resident', child=10, born=555)
+        if op == 'sleep':
+            if pane.refuse is not None:
+                return pane.refuse
+            pane.phase = 'hibernated'
+            return dict(phase='hibernated', child=10, born=555)
         raise AssertionError(op)
 
     def checkpoint(probe):
@@ -494,7 +696,8 @@ def fx(tmp_path, monkeypatch):
         return dict(pane.held)
 
     binding = NS(identity={'launch': 'launch'}, call=call, rt=d._registry.get('omp'), checkpoint=checkpoint,
-                 first_launch=lambda: pane.target, ondemand=True, implicit_cold=False)
+                 first_launch=lambda: pane.target, cold_launch=lambda: pane.target, ondemand=True,
+                 implicit_cold=False, pid=4321, born=7)
     monkeypatch.setattr(w, 'Binding', lambda dispatcher, name: binding)
     yield NS(d=d, ctx=ctx, slot=slot, pane=pane, binding=binding, clock=clock, owner=owner)
     d._residency.close()
@@ -547,7 +750,13 @@ def test_cold_pane_is_reported_and_never_opened_without_demand(fx):
     fx.slot.observe(IDLE)
     assert _ops(fx) == ['status']
     assert fx.slot.summary == dict(residency_state='cold', residency_reason=None)
-    assert fx.slot.due(fx.clock[0] + 10_000) is False and fx.slot.ready is None
+    assert fx.slot.ready is None and not fx.slot.path.exists()
+    # At rest it is asked again when the next probe is due, and that asks nothing but its status.
+    assert fx.slot.due(fx.clock[0] + fx.slot.probe_interval) is True
+    fx.slot.observe(IDLE)
+    assert _ops(fx) == ['status', 'status']
+    assert fx.slot.summary == dict(residency_state='cold', residency_reason=None)
+    assert fx.slot.ready is None and not fx.slot.path.exists()
 
 
 @pytest.mark.parametrize('kind', BOOTSTRAPS)
@@ -555,7 +764,7 @@ def test_first_task_opens_a_fresh_session_once_and_claims_exactly_that_job(fx, k
     _childless(fx, kind)
     job_id, obs = _head(fx)
     fx.slot.activate(obs)
-    assert _ops(fx) == ['status', 'wake', 'status', 'publish']
+    assert _ops(fx) == ['status', 'wake', 'status', 'publish', 'status']
     assert fx.pane.calls[1][1] == dict(checkpoint=None)
     assert fx.pane.calls[3][1] == dict(checkpoint=None, pid=10)
     ready = fx.slot.ready
@@ -602,7 +811,7 @@ def test_refused_wake_is_retried_by_the_next_demand(fx):
     assert fx.slot.summary['residency_state'] == 'wake_blocked' and fx.slot.ready is None
     fx.pane.fail.clear()
     fx.slot.activate(obs)
-    assert _ops(fx) == ['status', 'wake', 'status', 'wake', 'status', 'publish'] and fx.slot.ready is not None
+    assert _ops(fx) == ['status', 'wake', 'status', 'wake', 'status', 'publish', 'status'] and fx.slot.ready is not None
 
 
 def test_first_launch_that_ends_before_publish_is_opened_again(fx):
@@ -614,7 +823,7 @@ def test_first_launch_that_ends_before_publish_is_opened_again(fx):
         fx.slot.activate(obs)
     assert _ops(fx) == ['status', 'wake', 'status'] and fx.slot.ready is None
     fx.slot.activate(obs)
-    assert _ops(fx) == ['status', 'wake', 'status', 'status', 'wake', 'status', 'publish']
+    assert _ops(fx) == ['status', 'wake', 'status', 'status', 'wake', 'status', 'publish', 'status']
     assert fx.slot.ready is not None
 
 
@@ -653,6 +862,189 @@ def test_unknown_worker_answer_never_wakes_or_claims(fx, answer):
     assert fx.slot.summary['residency_state'] == 'wake_blocked'
 
 
+# --- typing at the pane: a pane keyboard -----------------------------------------------------
+
+
+KEYS = dict(interactive=True, input_epoch=0, editor_busy=False)  # what a pane keyboard's probe adds
+
+
+def _status(**fields):
+    probe = dict(residency_version=1, pid=10, runtime_instance_id='instance', session_id='native',
+                 leaf_id='leaf', session_path='/example', activity_epoch=1, branch_generation=0, state='idle')
+    probe.update(fields)
+    return dict(phase='resident', child=10, born=555, probe=probe)
+
+
+def _keys(fx, **fields):
+    """Give the scripted pane's probe a pane keyboard; ``fields`` override it."""
+    fx.pane.opened = {'state': 'idle', **KEYS, **fields}
+
+
+def _resident(fx, **fields):
+    """A resident scripted pane with a pane keyboard; ``fields`` override it."""
+    fx.pane.phase = 'resident'
+    _keys(fx, **fields)
+
+
+def test_a_whole_keyboard_probe_passes_with_its_generation():
+    assert w.keyboard(_status(**KEYS)['probe']) == (0, False)
+    assert w.native_key(_status(**KEYS))[-1] == 0
+    assert w.keyboard(_status()['probe']) == (None, False)
+    assert w.native_key(_status())[-1] is None  # a mailbox-only pane carries no generation
+
+
+@pytest.mark.parametrize('fields', [
+    dict(interactive=True), dict(interactive=True, input_epoch=0), dict(interactive=True, editor_busy=False),
+    dict(interactive=False, input_epoch=0, editor_busy=False), dict(input_epoch=0), dict(editor_busy=False),
+    dict(interactive=True, input_epoch=True, editor_busy=False), dict(interactive=True, input_epoch=-1, editor_busy=False),
+    dict(interactive=True, input_epoch='0', editor_busy=False), dict(interactive=True, input_epoch=0, editor_busy='no'),
+    dict(interactive=True, input_epoch=0, editor_busy=None),
+])
+def test_a_keyboard_probe_that_is_not_whole_never_passes(fields):
+    with pytest.raises(w.Blocked, match='native_unknown'):
+        w.native_key(_status(**fields))
+    with pytest.raises(w.Blocked, match='native_unknown'):
+        w.WorkerSlot._idle(_status(**fields))
+
+
+def test_the_keyboard_generation_belongs_to_the_idle_identity():
+    key = w.native_key(_status(**KEYS))
+    assert w.native_key(_status(**dict(KEYS, input_epoch=1))) != key
+    # The lifecycle kill gate shares this key: only the idle window and work refuse a draft.
+    assert w.native_key(_status(**dict(KEYS, editor_busy=True))) == key
+
+
+def test_a_key_typed_at_the_pane_restarts_the_idle_window(fx, monkeypatch):
+    monkeypatch.setattr(w, 'quiet', lambda *args, **kwargs: None)
+    _resident(fx)
+    fx.slot.observe(IDLE)
+    fx.clock[0] += 1700
+    # The user's own prompt and OMP's answer: the dispatcher dispatched nothing, so its idle time did not move.
+    _keys(fx, input_epoch=5)
+    fx.slot.observe(IDLE)
+    fx.clock[0] += 100  # the first sample's deadline passes
+    fx.slot.observe(IDLE)
+    fx.clock[0] += 1699
+    fx.slot.observe(IDLE)
+    assert 'sleep' not in _ops(fx)
+    fx.clock[0] += 1
+    fx.slot.observe(IDLE)
+    assert fx.pane.calls[-1] == ('sleep', dict(before=_status(**dict(KEYS, input_epoch=5))['probe'], born=555,
+                                              checkpoint=HELD))
+
+
+def test_an_unsent_draft_is_never_slept_over_and_restarts_the_window_once_gone(fx, monkeypatch):
+    monkeypatch.setattr(w, 'quiet', lambda *args, **kwargs: None)
+    _resident(fx)
+    fx.slot.observe(IDLE)
+    fx.clock[0] += 1700
+    for draft in (dict(editor_busy=True), dict(state='blocked', reason='editor_draft')):
+        _keys(fx, **draft)  # typeahead the worker still holds, then the draft sitting in the native editor
+        fx.slot.observe(IDLE)
+        assert (fx.slot.summary['residency_state'], fx.slot.summary['residency_reason']) == ('resident', 'draft_pending')
+    _keys(fx, input_epoch=7)  # sent, or cleared
+    fx.clock[0] += 100
+    fx.slot.observe(IDLE)
+    fx.clock[0] += 1799
+    fx.slot.observe(IDLE)
+    assert 'sleep' not in _ops(fx)
+    fx.clock[0] += 1
+    fx.slot.observe(IDLE)
+    assert _ops(fx)[-1] == 'sleep'
+
+
+def test_the_automatic_exit_of_an_interactive_pane_is_proved_as_a_manual_sleep_is(fx, monkeypatch):
+    proofs = []
+    monkeypatch.setattr(w, 'quiet', lambda d, name, rt, delay, *, never_routed=False: proofs.append(never_routed))
+    _resident(fx)
+    fx.slot.observe(IDLE)
+    fx.clock[0] += 1800
+    fx.slot.observe(IDLE)
+    assert _ops(fx)[-1] == 'sleep'
+    assert proofs == [True, True]  # when the exit is sealed, and again under the dispatcher lock
+    # A mailbox-only pane asks for no such proof, as before: it is held to its summary.
+    fx.slot.path.unlink()
+    fx.pane.phase, fx.pane.published, fx.pane.opened, fx.pane.calls = 'resident', False, dict(state='idle'), []
+    fresh = w.WorkerSlot(fx.owner, 'omp')
+    monkeypatch.setattr(fresh, 'guard', lambda *args: None)
+    fresh.observe(IDLE)
+    fx.clock[0] += 1800
+    fresh.observe(IDLE)
+    assert _ops(fx) == ['status', 'status', 'sleep'] and proofs == [True, True, False, False]
+
+
+def test_a_sleep_the_worker_refuses_for_typeahead_is_a_draft_and_the_instance_stays(fx, monkeypatch):
+    monkeypatch.setattr(w, 'quiet', lambda *args, **kwargs: None)
+    _resident(fx)
+    fx.slot.observe(IDLE)
+    fx.clock[0] += 1800
+    # The user typed between the probe that judged the pane idle and the exit: the same child stays.
+    fx.pane.refuse = dict(phase='resident', child=10, born=555, probe=_status(**dict(KEYS, editor_busy=True))['probe'])
+    fx.slot.observe(IDLE)
+    assert (fx.slot.summary['residency_state'], fx.slot.summary['residency_reason']) == ('resident', 'draft_pending')
+    assert json.loads(fx.slot.path.read_text(encoding='utf-8'))['phase'] == 'quiescing'  # kept for the survivor
+    _keys(fx, input_epoch=3)  # sent, or cleared
+    fx.slot.observe(IDLE)
+    assert not fx.slot.path.exists() and _ops(fx)[-1] == 'status'
+
+
+def test_readiness_is_judged_after_the_handover_never_before_it(fx):
+    _, obs = _head(fx)
+    fx.pane.phase = 'waking'  # a wake an earlier attempt left opening: waited for, never repeated
+    _keys(fx)
+    fx.pane.delivered = dict(editor_busy=True)  # the typeahead the publish delivers into the editor
+    with pytest.raises(w.NativeBusy, match='draft_pending'):
+        fx.slot.activate(obs)
+    assert _ops(fx) == ['status', 'status', 'publish', 'status']
+    assert fx.pane.calls[2][1] == dict(checkpoint=None, pid=10)
+    assert fx.slot.ready is None and not fx.slot.can_claim() and not fx.slot.path.exists()
+    assert fx.slot.summary == dict(residency_state='wake_blocked', residency_reason='draft_pending')
+    _keys(fx)  # sent, or cleared
+    fx.slot.activate(obs)
+    assert _ops(fx)[-1] == 'status' and fx.slot.ready[1] == obs.head.job_id
+
+
+@pytest.mark.parametrize('answer,reason', [
+    (dict(phase='waking', child=10, born=555), 'unconfirmed_transition'),
+    (dict(phase='resident', child=10, born=555), 'unconfirmed_transition'),  # no probe: nothing to judge
+    (dict(phase='resident', child=11, born=555, probe=dict(_status()['probe'])), 'child_conflict'),
+    (dict(phase='resident', child=10, born=555, probe=dict(_status()['probe'], runtime_instance_id='other')),
+     'child_conflict'),
+])
+def test_the_instance_read_after_publish_must_be_the_one_published(fx, answer, reason):
+    _, obs = _head(fx)
+    fx.pane.after = answer
+    with pytest.raises(w.Blocked, match=reason):
+        fx.slot.activate(obs)
+    assert _ops(fx) == ['status', 'wake', 'status', 'publish', 'status']
+    assert fx.slot.ready is None and not fx.slot.can_claim()
+
+
+@pytest.mark.parametrize('kind', BOOTSTRAPS)
+def test_a_manual_wake_succeeds_with_the_draft_its_publish_delivered(fx, monkeypatch, kind):
+    _childless(fx, kind)
+    fx.binding.rt = replace(fx.binding.rt, dispatch_idle_since='2026-01-01T00:00:00+00:00')
+    monkeypatch.setattr(w.resolve_stores(fx.d).mailbox, 'load', lambda name: NS(
+        queue_depth=0, pending_reply_count=0, active_inbound_event_id=None, head_inbound_event_id=None))
+    fx.pane.delivered = dict(KEYS, editor_busy=True)
+    fx.slot.activate(None)
+    assert _ops(fx) == ['status', 'wake', 'status', 'publish', 'status']
+    assert fx.slot.summary == dict(residency_state='resident', residency_reason=None)
+    assert fx.slot.ready is None and not fx.slot.path.exists()
+
+
+def test_a_waking_pane_is_published_with_its_typeahead_when_demand_disappears(fx, monkeypatch):
+    fx.pane.phase = 'waking'
+    fx.binding.rt = replace(fx.binding.rt, dispatch_idle_since='2026-01-01T00:00:00+00:00')
+    monkeypatch.setattr(w.resolve_stores(fx.d).mailbox, 'load', lambda name: NS(
+        queue_depth=0, pending_reply_count=0, active_inbound_event_id=None, head_inbound_event_id=None))
+    _keys(fx, editor_busy=True)
+    fx.slot.observe(IDLE)
+    assert _ops(fx) == ['status', 'publish'] and fx.pane.calls[1][1] == dict(checkpoint=None, pid=10)
+    assert fx.slot.summary == dict(residency_state='resident', residency_reason=None)
+    assert fx.slot.ready is None and not fx.slot.path.exists()
+
+
 # --- a childless pane at its first wake ------------------------------------------------------
 
 
@@ -663,7 +1055,7 @@ def test_manual_wake_opens_a_childless_pane_only_at_rest_and_claims_nothing(fx, 
     monkeypatch.setattr(w.resolve_stores(fx.d).mailbox, 'load', lambda name: NS(
         queue_depth=0, pending_reply_count=0, active_inbound_event_id=None, head_inbound_event_id=None))
     fx.slot.activate(None)
-    assert _ops(fx) == ['status', 'wake', 'status', 'publish']
+    assert _ops(fx) == ['status', 'wake', 'status', 'publish', 'status']
     assert fx.pane.calls[1][1] == dict(checkpoint=None) and fx.pane.calls[3][1] == dict(checkpoint=None, pid=10)
     assert fx.slot.summary == dict(residency_state='resident', residency_reason=None)
     assert fx.slot.ready is None and not fx.slot.path.exists()
@@ -754,7 +1146,95 @@ def test_settled_worker_is_adopted_by_an_observation_and_never_woken(fx):
     assert json.loads(record.read_text(encoding='utf-8')) == dict(
         binding=fx.binding.identity, phase='hibernated', checkpoint=HELD, previous=None)
     assert fx.slot.summary == dict(residency_state='hibernated', residency_reason=None)
-    assert fx.slot.due(fx.clock[0] + 10_000) is False and fx.slot.ready is None
+    # At rest the record is reproved at every probe, read-only: the worker still holds exactly what it names.
+    assert fx.slot.due(fx.clock[0] + 10_000) is True and fx.slot.ready is None
+    sealed = record.read_bytes()
+    fx.slot.observe(IDLE)
+    assert _ops(fx) == ['status', 'held', 'status', 'held']
+    assert fx.slot.summary == dict(residency_state='hibernated', residency_reason=None)
+    assert record.read_bytes() == sealed and fx.slot.ready is None
+
+
+def test_a_record_the_worker_no_longer_holds_ends_the_displayed_sleep(fx):
+    """Sleeping evidence is the record and the checkpoint the worker holds: once they disagree the pane is
+    not shown asleep, the record stays exactly as it was, and nothing is woken or rewritten."""
+    record = _settled(fx)
+    fx.slot.observe(IDLE)
+    fx.pane.held = dict(HELD, leaf_id='later')
+    fx.slot.observe(IDLE)
+    assert _ops(fx) == ['status', 'held', 'status', 'held']
+    assert fx.slot.summary == dict(residency_state='unknown', residency_reason='checkpoint_conflict')
+    assert json.loads(record.read_text(encoding='utf-8')) == dict(
+        binding=fx.binding.identity, phase='hibernated', checkpoint=HELD, previous=None)
+    # Judged again from nothing, the pane is still not shown asleep off that record.
+    fx.slot.observe(IDLE)
+    assert fx.slot.summary == dict(residency_state='unknown', residency_reason='checkpoint_conflict')
+    assert _ops(fx) == ['status', 'held'] * 3 and fx.slot.ready is None
+
+
+def test_a_settled_pane_whose_record_was_dropped_is_not_adopted_by_a_resting_probe(fx):
+    """A lifecycle path dropped the record while the same worker stayed asleep: the due probe asks only
+    its status and the checkpoint it holds. Adopting and writing wait for demand that needs the record."""
+    record = _settled(fx)
+    fx.slot.observe(IDLE)
+    record.unlink()
+    fx.slot.observe(IDLE)
+    assert _ops(fx) == ['status', 'held', 'status', 'held']
+    assert fx.slot.summary == dict(residency_state='hibernated', residency_reason=None)
+    assert not record.exists() and fx.slot.ready is None
+
+
+def test_a_pane_at_rest_that_answers_another_phase_is_not_shown_asleep(fx):
+    record = _settled(fx)
+    fx.slot.observe(IDLE)
+    fx.pane.phase = 'resident'  # the same supervisor, no longer asleep
+    fx.slot.observe(IDLE)
+    assert fx.slot.summary == dict(residency_state='unknown', residency_reason='phase_changed')
+    assert _ops(fx) == ['status', 'held', 'status'] and record.exists() and fx.slot.ready is None
+
+
+def _successor(fx, monkeypatch, phase):
+    """The worker a same-pane restart launched in place of the one at rest: another supervisor in the
+    same scripted pane, which answers from now on."""
+    fx.pane.phase, fx.pane.calls = phase, []
+    binding = NS(identity={'launch': 'launch-2'}, pid=4322, born=9, call=fx.binding.call, rt=fx.binding.rt,
+                 checkpoint=fx.binding.checkpoint, first_launch=lambda: fx.pane.target,
+                 cold_launch=lambda: fx.pane.target, ondemand=True, implicit_cold=False)
+    monkeypatch.setattr(w, 'Binding', lambda dispatcher, name: binding)
+    return binding
+
+
+@pytest.mark.parametrize('launched,record_kept', [('cold', False), ('resident', False), ('cold', True), ('resident', True)])
+def test_the_panel_drops_a_replaced_workers_sleep_at_the_next_probe_without_any_demand(fx, monkeypatch, launched,
+                                                                                       record_kept):
+    """A same-pane restart while the mailbox holds nothing: the predecessor slept and another worker took
+    its pane. The panel moves off the stale sleep when the due probe comes, from the successor's own answer.
+    Nothing is woken, published, adopted or written, and a record that is not the successor's stays as it is."""
+    record = _settled(fx)
+    coordinator, executor = _attach(fx.d, monotonic=lambda: fx.clock[0], host_budget=StubBudget(),
+                                    project_budget=StubBudget())
+    worker = coordinator._workers['omp']
+    monkeypatch.setattr(worker, 'guard', lambda *args: None)
+    worker.observe(IDLE)
+    assert coordinator.observation_for('omp')['residency_state'] == 'hibernated' and record.exists()
+    _successor(fx, monkeypatch, launched)
+    if not record_kept:  # what launch_past_worker drops once it settled the predecessor
+        record.unlink()
+    coordinator.schedule_due_workers()
+    assert executor.due == [] and _ops(fx) == []  # off cadence nothing is asked
+    fx.clock[0] += worker.probe_interval
+    coordinator.schedule_due_workers()
+    executor.run_all()
+    view = coordinator.observation_for('omp')
+    if record_kept:  # the predecessor's record is neither adopted nor overwritten: the sleep is simply not shown
+        assert (view['residency_state'], view['residency_reason']) == ('unknown', 'checkpoint_owner_changed')
+        assert json.loads(record.read_text(encoding='utf-8'))['checkpoint'] == HELD and _ops(fx) == []
+    else:
+        assert (view['residency_state'], view['residency_reason']) == (launched, None)
+        assert _ops(fx) == ['status'] and not record.exists()
+        # A resident successor is judged like any other: its idle window starts with this sample.
+        assert (worker.sample is not None) is (launched == 'resident')
+    assert worker.ready is None and executor.due == []
 
 
 def test_adopted_worker_wakes_for_demand_with_its_own_checkpoint(fx):
@@ -762,7 +1242,7 @@ def test_adopted_worker_wakes_for_demand_with_its_own_checkpoint(fx):
     fx.slot.observe(IDLE)
     job_id, obs = _head(fx)
     fx.slot.activate(obs)
-    assert _ops(fx) == ['status', 'held', 'status', 'wake', 'status', 'publish']
+    assert _ops(fx) == ['status', 'held', 'status', 'wake', 'status', 'publish', 'status']
     assert fx.pane.calls[3][1] == dict(checkpoint=HELD)
     assert fx.pane.calls[5][1] == dict(checkpoint=HELD, pid=10)
     assert fx.slot.ready[1] == job_id and not record.exists()
@@ -775,7 +1255,7 @@ def test_fresh_slot_takes_over_an_adopted_record(fx, monkeypatch):
     monkeypatch.setattr(fresh, 'guard', lambda *args: None)
     job_id, obs = _head(fx)
     fresh.activate(obs)
-    assert _ops(fx) == ['status', 'held', 'status', 'wake', 'status', 'publish']
+    assert _ops(fx) == ['status', 'held', 'status', 'wake', 'status', 'publish', 'status']
     assert fresh.ready[1] == job_id and not record.exists()
 
 
@@ -785,7 +1265,7 @@ def test_fresh_slot_adopts_a_record_less_worker_when_demand_arrives(fx, monkeypa
     monkeypatch.setattr(fresh, 'guard', lambda *args: None)
     job_id, obs = _head(fx)
     fresh.activate(obs)
-    assert _ops(fx) == ['status', 'held', 'wake', 'status', 'publish']
+    assert _ops(fx) == ['status', 'held', 'wake', 'status', 'publish', 'status']
     assert fresh.ready[1] == job_id and not record.exists()
 
 
@@ -899,7 +1379,7 @@ def test_coordinator_wakes_a_cold_pane_for_the_queue_head(fx, monkeypatch, kind)
     coordinator.reconcile()
     executor.run_all()
     assert isinstance(worker, w.WorkerSlot) and worker.ready[1] == job_id
-    assert _ops(fx) == ['status', 'wake', 'status', 'publish']
+    assert _ops(fx) == ['status', 'wake', 'status', 'publish', 'status']
 
 
 def test_unselected_ondemand_pane_is_never_claimed_as_an_ordinary_pane(fx):

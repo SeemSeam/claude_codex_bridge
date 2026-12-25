@@ -8,7 +8,7 @@ from pathlib import Path
 import time
 from dataclasses import replace
 from types import SimpleNamespace as NS
-
+from ccbd.services.project_namespace_pane import ProjectNamespacePaneRecord, same_tmux_socket_path
 import pytest
 
 from ccbd.models import CcbdStartupAgentResult
@@ -473,3 +473,194 @@ def test_readiness_point_prefers_failure_then_pending_then_committed_authority()
     assert readiness_point((WorkerControl('alpha', READY, 'resident'), WorkerControl('beta', FAILED, 'x')), agents) == (
         'failed_before_ready', 'ccbd_start_flow_worker_control_failed', ('alpha',),
     )
+
+
+# --- the start's own placeholder, where the pane id of a retired worker landed -------------------
+
+SESSION, EPOCH, BIRTH = 'ccb-proj-startup', 2, 169174374
+
+
+def _topology_pane(**overrides) -> ProjectNamespacePaneRecord:
+    """The agent's pane in the topology a start just created: alive, tagged for the agent, no launch, empty."""
+    fields = dict(pane_id='%5', session_name=SESSION, window_id='@0', window_name='main', ccb_window='main',
+                  role='agent', slot_key='alpha', agent_label='alpha', ccb_session_id=None, project_id=PROJECT,
+                  managed_by='ccbd', namespace_epoch=EPOCH, alive=True, pane_pid=4242, pane_current_command='sh')
+    return ProjectNamespacePaneRecord(**{**fields, **overrides})
+
+
+def _proof(monkeypatch, record, *, argv=None, births=(BIRTH, BIRTH), **overrides):
+    """The proof a start built for ``alpha``'s pane ``%5``, over a pane tmux describes and its process."""
+    from ccbd.start_flow_runtime import service
+
+    asked, starts = [], iter(births)
+
+    def inspect(backend, pane_id, *, launch_evidence=False):
+        asked.append((backend._socket_path, pane_id, launch_evidence))
+        return record
+
+    def process(pid):
+        if pid is None:
+            raise ProcessLookupError  # what /proc answers for no live process
+        return 1973, next(starts)
+
+    monkeypatch.setattr(service.transport, 'process', process)
+    monkeypatch.setattr(service, '_process_argv',
+                        lambda pid: tuple(service._PLACEHOLDER_ARGV if argv is None else argv))
+    arguments = dict(
+        tmux_backend=NS(_socket_path=SOCKET, socket_path=SOCKET), tmux_socket_path=SOCKET,
+        inspect_project_namespace_pane_fn=inspect, project_id=PROJECT, tmux_session_name=SESSION,
+        namespace_epoch=EPOCH, window_name='main', agent_name='alpha', pane_id='%5',
+    )
+    return service._fresh_placeholder_proof(**{**arguments, **overrides}), asked
+
+
+def test_the_starts_own_placeholder_is_proved_live_from_tmux_and_the_pane_process(monkeypatch):
+    proves, asked = _proof(monkeypatch, _topology_pane())
+
+    assert proves(SOCKET, '%5') is True
+    assert asked == [(SOCKET, '%5', True)]  # of the project socket, with launch evidence, settling for nothing
+
+
+@pytest.mark.parametrize('record,argv,births', [
+    (_topology_pane(ccb_session_id='launch-9'), None, (1, 1)),  # a pane with a launch of its own
+    (_topology_pane(agent_label='beta'), None, (1, 1)),
+    (_topology_pane(slot_key='beta'), None, (1, 1)),
+    (_topology_pane(session_name='ccb-other'), None, (1, 1)),
+    (_topology_pane(project_id='another-project'), None, (1, 1)),
+    (_topology_pane(managed_by=''), None, (1, 1)),
+    (_topology_pane(window_name='side', ccb_window=None), None, (1, 1)),
+    (_topology_pane(namespace_epoch=1), None, (1, 1)),  # the epoch of a namespace reused
+    (_topology_pane(alive=False), None, (1, 1)),
+    (_topology_pane(pane_pid=None), None, (1, 1)),
+    (_topology_pane(), (b'sh', b'-lc', b'exec omp'), (1, 1)),  # a shell that is not the placeholder
+    (_topology_pane(), (b'sh', b'-c', b'while :; do sleep 3600; done'), (1, 1)),  # the same loop, another argv
+    (_topology_pane(), None, (1, 2)),  # the pid was reused between the two reads
+    (None, None, (1, 1)),  # tmux could not describe the pane
+])
+def test_nothing_but_the_canonical_placeholder_of_the_current_topology_is_proved(monkeypatch, record, argv, births):
+    proves, _ = _proof(monkeypatch, record, argv=argv, births=births)
+
+    assert proves(SOCKET, '%5') is False
+
+
+@pytest.mark.parametrize('socket_path,named', [(OTHER_SOCKET, '%5'), (SOCKET, '%6')])
+def test_a_launch_record_of_another_socket_or_pane_does_not_reach_tmux(monkeypatch, socket_path, named):
+    proves, asked = _proof(monkeypatch, _topology_pane())
+
+    assert proves(socket_path, named) is False
+    assert asked == []
+
+
+@pytest.mark.parametrize('missing', ['tmux_socket_path', 'tmux_session_name', 'namespace_epoch', 'pane_id'])
+def test_without_a_socket_a_session_an_epoch_or_a_tmux_pane_there_is_no_proof_to_give(monkeypatch, missing):
+    proves, _ = _proof(monkeypatch, _topology_pane(), **{missing: None})
+
+    assert proves is None
+
+
+def _fresh_start(tmp_path: Path, **changes) -> list[dict]:
+    """One background start of ``alpha`` into the pane the topology it created assigned: what the
+    launch was handed."""
+    handed = []
+
+    def started(**kwargs):
+        handed.append(kwargs)
+        return NS(actions_taken=(), socket_name=None, runtime_pane_id=None, project_socket_active_pane_id=None,
+                  agent_result=CcbdStartupAgentResult(agent_name='alpha', provider='claude', action='launched',
+                                                       health='healthy', workspace_path='/ws', timings_ms={}))
+
+    def prepared(**kwargs):
+        return tuple(NS(agent_name=name, spec=NS(provider='claude'), plan=NS(workspace_path='/ws'), binding=None,
+                        raw_binding=None, stale_binding=False, window_name='main', provider_prepared=None,
+                        provider_prepare_ms=0.0, binding_reject_reason=None) for name in kwargs['targets'])
+
+    arguments = dict(
+        project_root=tmp_path,
+        project_id=PROJECT,
+        paths=NS(ccb_dir=tmp_path / '.ccb', ccbd_socket_path=SOCKET),
+        config=NS(agents={'alpha': NS(provider='claude')}, cmd_enabled=False),
+        runtime_service=NS(_registry=NS(spec_for=lambda name: NS(provider='claude'))),
+        requested_agents=('alpha',),
+        restore=False,
+        auto_permission=False,
+        cleanup_tmux_orphans=False,
+        interactive_tmux_layout=False,
+        tmux_socket_path=SOCKET,
+        tmux_session_name=SESSION,
+        tmux_workspace_window_name=None,
+        namespace_epoch=EPOCH,
+        workspace_window_id='@0',
+        workspace_epoch=None,
+        namespace_agent_panes={'alpha': '%5'},
+        namespace_cmd_pane=None,
+        namespace_pane_records=None,
+        namespace_active_panes=None,
+        namespace_topology_managed=True,
+        namespace_backend_family=None,
+        namespace_backend_impl='tmux',
+        fresh_namespace=True,
+        fresh_workspace=False,
+        restart_agent_panes=None,
+        clock=lambda: 'now',
+        readiness_recorder=None,
+        deps=replace(
+            start_flow_deps(),
+            build_project_layout_plan_fn=lambda config, requested_agents=(), **kwargs: NS(
+                target_agent_names=tuple(requested_agents)),
+            prepare_start_agents_fn=prepared,
+            start_agent_runtime_impl=started,
+            tmux_backend_cls=lambda *, socket_path=None: NS(_socket_path=socket_path, socket_path=socket_path),
+            inspect_project_namespace_pane_fn=_inspect,
+        ),
+    )
+    run_start_flow(**{**arguments, **changes})
+    return handed
+
+
+def test_a_start_that_created_its_namespace_hands_its_own_agent_pane_to_the_worker_gate(tmp_path, monkeypatch):
+    from ccbd.start_flow_runtime import service
+
+    proof, built = object(), {}
+
+    def build(**kwargs):
+        built.update(kwargs)
+        return proof
+
+    monkeypatch.setattr(service, '_fresh_placeholder_proof', build)
+
+    handed = _fresh_start(tmp_path)
+
+    assert [item['worker_gate_placeholder_fn']('alpha') for item in handed] == [proof]
+    assert built['tmux_backend']._socket_path == SOCKET
+    assert {key: value for key, value in built.items() if key != 'tmux_backend'} == dict(
+        tmux_socket_path=SOCKET, inspect_project_namespace_pane_fn=_inspect, project_id=PROJECT,
+        tmux_session_name=SESSION, namespace_epoch=EPOCH, window_name='main', agent_name='alpha', pane_id='%5')
+
+
+@pytest.mark.parametrize('changes', [
+    dict(fresh_namespace=False),  # a reused namespace vouches for none of its panes
+    dict(fresh_namespace=False, fresh_workspace=True),  # a recreated workspace is no new namespace
+    dict(namespace_topology_managed=False, tmux_socket_path=None, tmux_session_name=None, namespace_epoch=None),
+    dict(namespace_agent_panes=None),  # no topology pane to launch into
+    dict(restart_agent_panes={'alpha': '%5'}),  # a restart of this call replaced the pane
+    dict(namespace_backend_family='herdr-native', namespace_backend_impl='herdr'),
+])
+def test_no_proof_is_given_unless_this_start_created_the_exact_pane_it_launches_into(tmp_path, changes):
+    handed = _fresh_start(tmp_path, **changes)
+
+    assert handed or changes == dict(namespace_backend_family='herdr-native', namespace_backend_impl='herdr')
+    assert all('worker_gate_placeholder_fn' not in item for item in handed)
+
+
+def test_a_topology_pane_other_than_the_one_launched_into_is_proved_by_nothing(tmp_path, monkeypatch):
+    from cli.services.tmux_start_layout import TmuxStartLayout
+    from ccbd.start_flow_runtime import service
+
+    def never(**kwargs):
+        pytest.fail('no proof may be built for a pane the topology did not assign')
+
+    monkeypatch.setattr(service, 'tmux_layout_for_start',
+                        lambda *args, **kwargs: TmuxStartLayout(cmd_pane_id=None, agent_panes={'alpha': '%6'}))
+    monkeypatch.setattr(service, '_fresh_placeholder_proof', never)
+
+    assert all('worker_gate_placeholder_fn' not in item for item in _fresh_start(tmp_path))

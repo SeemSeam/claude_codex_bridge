@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from agents.models import AgentState
 from ccbd.services.runtime_recovery_policy import (
+    OMP_SUCCESSOR_PROOF_PENDING,
     PROVIDER_RECOVERY_BLOCKED_RUNTIME_HEALTH,
     PROVIDER_RECOVERY_BLOCKED_RUNTIME_HEALTHS,
     RUNTIME_RECOVERY_CIRCUIT_OPEN_HEALTH,
@@ -12,6 +15,9 @@ from ccbd.services.runtime_recovery_policy import (
 
 from .recovery_context import RecoveryContext
 from .recovery_events import append_recovery_event
+
+if TYPE_CHECKING:
+    from ccbd.services.runtime_runtime.refresh import OmpRecoveryProof
 
 SUCCESS_RUNTIME_HEALTHS = frozenset({'healthy', 'restored'})
 MAX_CONSECUTIVE_RECOVERY_ATTEMPTS = 6
@@ -110,7 +116,13 @@ def mark_recovery_blocked(
     occurred_at: str,
     prior_health: str,
     reason: str,
+    restart_count: int | None = None,
+    recovery_failure_count: int | None = None,
 ) -> str:
+    attempts = {
+        'restart_count': restart_count,
+        'recovery_failure_count': recovery_failure_count,
+    }
     blocked = ctx.upsert_if_changed_fn(
         runtime,
         state=AgentState.DEGRADED,
@@ -119,6 +131,7 @@ def mark_recovery_blocked(
         last_reconcile_at=occurred_at,
         last_failure_reason=reason,
         lifecycle_state='degraded',
+        **{name: count for name, count in attempts.items() if count is not None},
     )
     append_recovery_event(
         ctx,
@@ -140,6 +153,8 @@ def mark_recovery_succeeded(
     restart_count: int,
     prior_health: str,
     next_health: str,
+    recovery_failure_count: int = 0,
+    evidence: dict[str, object] | None = None,
 ) -> str:
     next_state = AgentState.IDLE if refreshed.state is AgentState.DEGRADED else refreshed.state
     stabilized = ctx.upsert_if_changed_fn(
@@ -148,7 +163,7 @@ def mark_recovery_succeeded(
         health=next_health,
         reconcile_state='steady',
         restart_count=restart_count,
-        recovery_failure_count=0,
+        recovery_failure_count=recovery_failure_count,
         last_reconcile_at=attempted_at,
         last_failure_reason=None,
         lifecycle_state=next_state.value,
@@ -162,10 +177,96 @@ def mark_recovery_succeeded(
         result_health=next_health,
         details={
             'restart_count': stabilized.restart_count,
-            'stable_after_s': RECOVERY_STABILITY_WINDOW_S,
+            **(evidence if evidence is not None else {'stable_after_s': RECOVERY_STABILITY_WINDOW_S}),
         },
     )
     return stabilized.health
+
+
+def settle_omp_recovery(
+    ctx: RecoveryContext,
+    *,
+    refreshed,
+    proof: OmpRecoveryProof,
+    attempted_at: str,
+    prior_health: str,
+    restart_count: int,
+    recovery_failure_count: int,
+    attempted: bool,
+) -> str:
+    """Settle the provisional successor of an OMP Worker pane by its proof, never by elapsed time.
+
+    Verified is the ordinary success at once: a successor authenticated over its own control endpoint,
+    holding exactly what its predecessor held, is readier than any window, so residency is asked to judge
+    the pane now. Its failure count is kept: a crash soon after is a repeat of the last one, not a first
+    attempt. A refusal, or an endpoint still absent once the stability window is over, blocks the pane:
+    nothing unverified turns healthy by time alone. A successor still starting stays as it is.
+    """
+    if proof.state == 'verified':
+        health = mark_recovery_succeeded(
+            ctx,
+            refreshed=refreshed,
+            attempted_at=attempted_at,
+            restart_count=restart_count,
+            prior_health=prior_health,
+            next_health='healthy',
+            recovery_failure_count=recovery_failure_count,
+            evidence={
+                'verified': 'omp-worker-successor',
+                'verified_after_s': round(proof.elapsed_s, 3),
+            },
+        )
+        release_omp_recovery(ctx)
+        evaluate = getattr(ctx.runtime_service, 'request_residency_evaluation', None)
+        if callable(evaluate):
+            evaluate(ctx.agent_name)
+        return health
+    if proof.state == 'refused' or proof.elapsed_s >= RECOVERY_STABILITY_WINDOW_S:
+        release_omp_recovery(ctx)
+        if proof.state == 'refused':
+            reason = f'OMP Worker successor refused: {proof.detail}'
+        else:
+            reason = f'OMP Worker successor unverified after {RECOVERY_STABILITY_WINDOW_S}s: {proof.detail}'
+            if recovery_failure_count >= recovery_circuit_threshold(
+                refreshed,
+                default=MAX_CONSECUTIVE_RECOVERY_ATTEMPTS,
+            ):
+                return mark_recovery_circuit_open(
+                    ctx,
+                    runtime=refreshed,
+                    occurred_at=attempted_at,
+                    restart_count=restart_count,
+                    recovery_failure_count=recovery_failure_count,
+                    prior_health=prior_health,
+                    reason=reason,
+                )
+        return mark_recovery_blocked(
+            ctx,
+            runtime=refreshed,
+            occurred_at=attempted_at,
+            prior_health=prior_health,
+            reason=reason,
+            restart_count=restart_count,
+            recovery_failure_count=recovery_failure_count,
+        )
+    if not attempted:
+        return refreshed.health
+    return mark_recovery_probing(
+        ctx,
+        refreshed=refreshed,
+        attempted_at=attempted_at,
+        restart_count=restart_count,
+        recovery_failure_count=recovery_failure_count,
+        prior_health=prior_health,
+        failure_reason=OMP_SUCCESSOR_PROOF_PENDING,
+    )
+
+
+def release_omp_recovery(ctx: RecoveryContext) -> None:
+    """Nothing more is verified against the intent a crashed OMP Worker pane left behind."""
+    release = getattr(ctx.runtime_service, 'release_omp_recovery', None)
+    if callable(release):
+        release(ctx.agent_name)
 
 
 def mark_recovery_probing(
@@ -308,5 +409,7 @@ __all__ = [
     'mark_recovery_missing',
     'mark_recovery_probing',
     'mark_recovery_succeeded',
+    'release_omp_recovery',
+    'settle_omp_recovery',
     'start_recovery',
 ]

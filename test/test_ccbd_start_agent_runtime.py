@@ -1666,6 +1666,25 @@ def test_worker_launch_gate_runs_the_launch_behind_launch_past_worker(monkeypatc
     assert gated and gated[0][0].marker == 'source' and gated[0][1] == 'agent1'
 
 
+def test_worker_launch_gate_hands_the_fresh_start_proof_to_launch_past_worker(monkeypatch):
+    from ccbd import worker_lifecycle as wl_module
+
+    gated = []
+    monkeypatch.setattr(wl_module, 'source_for', lambda layout, registry: 'source')
+    monkeypatch.setattr(
+        wl_module, 'launch_past_worker',
+        lambda source, agent_name, launch, **kwargs: gated.append((source, agent_name, kwargs)) or launch(),
+    )
+    gate = agent_runtime_module._worker_launch_gate(
+        SimpleNamespace(_layout=object(), _registry=object()),
+        namespace_backend_impl='tmux', assigned_pane_ref=None,
+        placeholder_fn=lambda agent_name: ('proof', agent_name),
+    )
+
+    assert gate('agent1', lambda: 'launched') == 'launched'
+    assert gated == [('source', 'agent1', {'placeholder': ('proof', 'agent1')})]
+
+
 def test_start_agent_runtime_launches_inside_the_worker_gate(monkeypatch):
     from ccbd import worker_lifecycle as wl_module
 

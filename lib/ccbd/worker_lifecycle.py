@@ -27,6 +27,7 @@ import re
 import subprocess
 from types import SimpleNamespace
 
+from agents.models import AgentState
 from ccbd.services.dispatcher_runtime.residency_runtime import managed, workers
 from storage.locks import file_lock
 from provider_core.pathing import session_filename_for_agent
@@ -122,7 +123,7 @@ def _run(dispatcher, agent_name: str, *, hibernate: bool, defer_record_drop: boo
         raise
 
 
-def launch_past_worker(dispatcher, agent_name: str, launch):
+def launch_past_worker(dispatcher, agent_name: str, launch, *, placeholder: Callable[[str, str], bool] | None = None):
     """Run ``launch``, which replaces the agent's pane, behind a settled worker.
 
     The slow part, a cooperative hibernation, runs first and outside the
@@ -130,6 +131,14 @@ def launch_past_worker(dispatcher, agent_name: str, launch):
     exists until the pane is replaced: a wake, a sleep and a new mailbox head
     each need it, so none can land on the worker in between. ``dispatcher`` is
     ``None`` for a caller without one; no worker is owned then.
+
+    ``placeholder`` is what a start that created its namespace in this call may
+    add: asked with the socket and the pane the agent's launch record names, it
+    answers live whether that pane is the start's own never-launched one. A
+    worker that cannot be proven is replaced on it only when the agent's own
+    records say a graceful stop retired that worker (:func:`_replaced_placeholder`);
+    a pane tmux does not list releases the worker as before, and every other case
+    refuses as it always did.
     """
     kind = None if dispatcher is None else _owner(dispatcher, agent_name)
     if kind is None:
@@ -139,7 +148,9 @@ def launch_past_worker(dispatcher, agent_name: str, launch):
     except WorkerUnproven:
         if _pane_absent(dispatcher, agent_name):
             return launch()
-        raise
+        if placeholder is None or not _replaced_placeholder(dispatcher, agent_name, kind, placeholder):
+            raise
+        return launch()
     with getattr(dispatcher, '_chain_transition_lock', None) or nullcontext():
         _attempt(dispatcher, agent_name, kind, hibernate=True)
         return launch()
@@ -381,6 +392,46 @@ def _pane_absent(dispatcher, agent_name: str) -> bool:
     dead, agent, _launch = state
     # A live pane is gone for this agent only when tmux says it is another agent's.
     return dead == '1' or (bool(agent) and agent != agent_name)
+
+
+# What a graceful stop clears on an agent: with any of these still set, its worker was not retired.
+_STOPPED_UNBOUND = ('pane_id', 'active_pane_id', 'tmux_socket_path', 'tmux_socket_name', 'runtime_ref', 'session_ref',
+                    'session_file', 'runtime_pid', 'pid', 'runtime_root')
+
+
+def _replaced_placeholder(dispatcher, agent_name: str, kind: str, placeholder: Callable[[str, str], bool]) -> bool:
+    """A start's own placeholder sits where the pane of the agent's retired worker was.
+
+    A graceful stop resets the agent and drops its checkpoint record once the namespace is gone,
+    but keeps the launch record the next launch restores the history from, and that record names
+    its pane by id alone. A server created since numbers its panes from the start, so the id may
+    now be the start's placeholder; the start alone proves that, live and at the boundary.
+    Nothing here trusts a pane tmux merely lists, a registry generation or a policy alone.
+    """
+    layout, registry = getattr(dispatcher, '_layout', None), getattr(dispatcher, '_registry', None)
+    if layout is None or registry is None:
+        return False
+    try:
+        provider = str(getattr(registry.spec_for(agent_name), 'provider', '') or '').strip().lower()
+        runtime = registry.get(agent_name) if provider else None
+        path = layout.ccb_dir / session_filename_for_agent(provider, agent_name) if provider else None
+        record = None if path is None or path.is_symlink() else json.loads(path.read_bytes())
+    except Exception:
+        return False
+    signature = 'omp_worker_signature' if kind == 'omp' else 'ccb_worker_signature'
+    if not (provider and runtime is not None
+            and runtime.state == AgentState.STOPPED and runtime.desired_state == 'stopped'
+            and not any(getattr(runtime, field, None) for field in _STOPPED_UNBOUND)
+            and isinstance(record, dict) and record.get('active') is not False
+            and record.get('agent_name') == agent_name
+            and str(record.get('provider') or '').strip().lower() == provider
+            and record.get('ccb_project_id') == layout.project_id
+            and isinstance(record.get('ccb_session_id'), str) and record['ccb_session_id'].strip()
+            and _is_pane(record.get('pane_id')) and record.get(signature)
+            and isinstance(record.get('tmux_socket_path'), str) and os.path.isabs(record['tmux_socket_path'])
+            and not os.path.lexists(layout.agent_dir(agent_name) / 'hibernation.json')):
+        return False
+    return bool(placeholder(record['tmux_socket_path'], record['pane_id']))
 
 
 def _reason(exc: Exception) -> str:

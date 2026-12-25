@@ -380,8 +380,9 @@ class ExecutionService(ExecutionServiceStateMixin):
 def interrupt_active_submission(submission: ProviderSubmission) -> None:
     if submission.provider == 'opencode' and submission.runtime_state.get('native_v2'):
         return  # Native cancellation must go through the adapter, never pane keys.
-    if submission.provider == 'omp' and submission.runtime_state.get('reply_receipt_transport'):
-        return  # Receipt admission never owns the provider's business turn.
+    if submission.provider == 'omp' and (submission.runtime_state.get('reply_receipt_transport')
+                                          or submission.runtime_state.get('omp_worker')):
+        return  # Receipts own no turn; managed tasks are cancelled only by the authenticated worker.
     backend = submission.runtime_state.get("backend")
     pane_target = _runtime_pane_target(submission.runtime_state)
     if backend is None or pane_target is None:

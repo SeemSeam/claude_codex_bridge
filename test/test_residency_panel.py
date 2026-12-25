@@ -10,6 +10,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from ccbd.services.dispatcher_runtime.residency import ResidencyCoordinator
+from ccbd.services.dispatcher_runtime.residency_runtime.coordinator import BackoffPolicy
 from ccbd.services.dispatcher_runtime.residency_runtime import managed as m
 from ccbd.services.dispatcher_runtime.residency_runtime import workers as w
 from ccbd.services.dispatcher_runtime.residency_runtime.models import ResidencyReason
@@ -23,6 +24,7 @@ from test_residency_managed import CP, _opening, _process, _rest, _status
 
 HELD = dict(session_id='native', session_path='/example', leaf_id='leaf')
 IDLE = NS(reason=ResidencyReason.IDLE, pending_count=0, summary_drift=False)
+KEYS = dict(interactive=True, input_epoch=0, editor_busy=False)  # what a pane keyboard's probe adds
 
 
 class Pane:
@@ -31,6 +33,8 @@ class Pane:
     def __init__(self, phase='resident'):
         self.phase, self.calls, self.fail = phase, [], {}
         self.target = {}                      # what the launch binds for a cold pane's first session
+        self.probe = {}                       # what the pane's probe adds: a keyboard, a draft, a busy state
+        self.delivered = {}                   # what the publish hands over on top of it: the typeahead the worker held
         self.entered = self.release = None    # an answer the test holds open while it looks on
 
     def answer(self):
@@ -39,6 +43,7 @@ class Pane:
             return dict(phase=self.phase, child=child, born=555 if child else None)
         probe = dict(residency_version=1, pid=10, runtime_instance_id='instance', session_id='native',
                      leaf_id='leaf', session_path='/example', activity_epoch=1, branch_generation=0, state='idle')
+        probe.update(self.probe)
         return dict(phase=self.phase, child=10, born=555, probe=probe)
 
     def checkpoint(self, cp):
@@ -63,6 +68,7 @@ class Pane:
             return dict(phase='waking', child=10, born=555)
         if op == 'publish':
             self.phase = 'resident'
+            self.probe = {**self.probe, **self.delivered}  # the keyboard opens with the typeahead the worker held
             return dict(phase='resident', child=10, born=555)
         if op == 'sleep':
             self.phase = 'hibernated'
@@ -143,7 +149,7 @@ def _omp(tmp_path, monkeypatch, *, idle_summary=True):
     control = Pane()
     binding = NS(pid=777, born=444, identity={'launch': 'launch'}, call=control.call, rt=f.rt, lease=f.lease,
                  digest=policy.signature(f.d._config.agents['omp']), checkpoint=control.checkpoint,
-                 first_launch=lambda: control.target, ondemand=True)
+                 first_launch=lambda: control.target, cold_launch=lambda: control.target, ondemand=True)
 
     def bind(dispatcher, name):
         # Like the real binding, it is built from the registry's current runtime at every operation.
@@ -238,7 +244,7 @@ def test_manual_wake_restores_the_exact_checkpoint_and_claims_nothing(omp):
     }
     assert f.control.ops() == []  # nothing ran on the caller's thread
     f.executor.run_all()
-    assert f.control.ops() == ['status', 'wake', 'status', 'publish', 'status']
+    assert f.control.ops() == ['status', 'wake', 'status', 'publish', 'status', 'status']
     assert f.control.calls[1][1] == dict(checkpoint=HELD)
     assert f.control.calls[3][1] == dict(checkpoint=HELD, pid=10)
     assert not f.slot.path.exists() and f.slot.ready is None and not f.slot.can_claim()
@@ -255,7 +261,7 @@ def test_manual_wake_opens_a_cold_pane_only_as_its_binding_allows(omp):
     f.control.phase = 'cold'
     assert f.coordinator.panel('wake', 'omp')['status'] == 'accepted'
     f.executor.run_all()
-    assert f.control.ops() == ['status', 'wake', 'status', 'publish', 'status']
+    assert f.control.ops() == ['status', 'wake', 'status', 'publish', 'status', 'status']
     assert f.control.calls[1][1] == dict(checkpoint=None) and f.control.calls[3][1] == dict(checkpoint=None, pid=10)
     assert f.slot.summary == dict(residency_state='resident', residency_reason=None)
     assert f.slot.ready is None and not f.slot.path.exists()
@@ -286,6 +292,19 @@ def test_manual_wake_answers_to_the_budgets_and_records_a_refusal(omp):
     assert (_row(f)['state'], _row(f)['reason'], _row(f)['last_result']) == ('hibernated', 'ConnectionError', 'blocked')
 
 
+def test_a_manual_wake_succeeds_with_the_draft_its_publish_delivered(omp):
+    f = omp
+    f.control.phase = 'hibernated'
+    f.slot._save(f.binding, 'hibernated', HELD, 'old')
+    f.control.delivered = dict(KEYS, editor_busy=True)  # the typeahead the worker held is delivered unsent
+    assert f.coordinator.panel('wake', 'omp')['status'] == 'accepted'
+    f.executor.run_all()
+    assert f.control.ops() == ['status', 'wake', 'status', 'publish', 'status', 'status']
+    assert _row(f) == dict(name='omp', provider='omp', mode='ondemand', state='resident', reason='draft_pending',
+                           last_action='wake', last_result='ok')  # the wake succeeded; the idle watch sees the draft
+    assert f.slot.ready is None and not f.slot.can_claim()
+
+
 # --- OMP pane: manual sleep -----------------------------------------------------------------
 
 
@@ -295,7 +314,7 @@ def test_manual_sleep_skips_the_idle_window_and_nothing_else(omp):
     assert f.control.ops() == ['status'] and f.slot.sample is not None
     assert f.coordinator.panel('sleep', 'omp')['agents'][0]['pending'] == 'sleep'
     f.executor.run_all()
-    assert f.control.ops() == ['status', 'status', 'sleep', 'status']
+    assert f.control.ops() == ['status', 'status', 'sleep', 'status', 'held']
     sent = f.control.calls[2][1]
     assert sent['checkpoint'] == HELD and sent['born'] == 555 and sent['before']['state'] == 'idle'
     assert json.loads(f.slot.path.read_text(encoding='utf-8')) == dict(
@@ -321,7 +340,7 @@ def test_manual_operations_on_a_pane_already_there_are_ok(omp):
     f.control.phase = 'hibernated'  # a lifecycle path settled it and dropped the record
     assert f.coordinator.panel('sleep', 'omp')['status'] == 'accepted'
     f.executor.run_all()
-    assert f.control.ops() == ['status', 'held', 'status']
+    assert f.control.ops() == ['status', 'held', 'status', 'held']
     assert json.loads(f.slot.path.read_text(encoding='utf-8')) == dict(
         binding=f.binding.identity, phase='hibernated', checkpoint=HELD, previous=None)
     assert _row(f)['state'] == 'hibernated' and _row(f)['last_result'] == 'ok'
@@ -330,7 +349,7 @@ def test_manual_operations_on_a_pane_already_there_are_ok(omp):
     f.control.phase = 'resident'
     assert f.coordinator.panel('wake', 'omp')['status'] == 'accepted'
     f.executor.run_all()
-    assert f.control.ops() == ['status', 'held', 'status', 'status', 'status']
+    assert f.control.ops() == ['status', 'held', 'status', 'held', 'status', 'status']
     assert f.slot.summary == dict(residency_state='resident', residency_reason=None) and f.slot.ready is None
     assert _row(f)['last_action'] == 'wake' and _row(f)['last_result'] == 'ok'
 
@@ -363,6 +382,21 @@ def test_a_refusal_never_shows_more_than_a_code(omp, monkeypatch):
     assert 'sleep' not in f.control.ops()
 
 
+def test_manual_sleep_is_refused_over_a_draft_until_it_is_gone(omp):
+    f = omp
+    for draft in (dict(KEYS, editor_busy=True), dict(KEYS, state='blocked', reason='editor_draft')):
+        f.control.probe = draft  # typeahead the worker still holds, then the draft sitting in the native editor
+        assert f.coordinator.panel('sleep', 'omp')['status'] == 'accepted'
+        f.executor.run_all()
+        assert 'sleep' not in f.control.ops()
+        assert _row(f) == dict(name='omp', provider='omp', mode='ondemand', state='resident', reason='draft_pending',
+                               last_action='sleep', last_result='blocked')
+    f.control.probe = dict(KEYS)
+    f.coordinator.panel('sleep', 'omp')
+    f.executor.run_all()
+    assert f.control.ops()[-3:] == ['sleep', 'status', 'held'] and _row(f)['last_result'] == 'ok'
+
+
 # --- serialization --------------------------------------------------------------------------
 
 
@@ -380,7 +414,7 @@ def test_a_manual_operation_runs_on_the_agents_own_key_serialized_with_hints(omp
     f.control.release.set()
     _wait_until(lambda: _row(f).get('last_result') == 'ok')
     _wait_until(lambda: not coordinator.stats()['worker_alive'])
-    assert f.control.ops() == ['status', 'sleep', 'status', 'status']
+    assert f.control.ops() == ['status', 'sleep', 'status', 'held', 'status', 'held']
     assert _row(f)['state'] == 'hibernated' and 'pending' not in _row(f)
 
 
@@ -394,7 +428,7 @@ def test_a_manual_wake_never_claims_and_leaves_queued_demand_to_the_demand_path(
     job = _queue(f)
     assert f.coordinator.panel('wake', 'omp')['status'] == 'accepted'
     f.executor.run_all()
-    assert f.control.ops() == ['status', 'status', 'wake', 'status', 'publish']
+    assert f.control.ops() == ['status', 'status', 'wake', 'status', 'publish', 'status']
     assert (_row(f)['reason'], _row(f)['last_action'], _row(f)['last_result']) == ('dispatch_busy', 'wake', 'blocked')
     assert f.slot.ready[1] == job.job_id  # claimed by the demand path alone
 
@@ -410,13 +444,52 @@ def test_demand_after_a_manual_wake_claims_the_resident_pane_without_another_wak
     assert f.slot.ready[1] == job.job_id and f.control.ops().count('wake') == 1
 
 
+def test_a_resident_draft_holds_the_queued_head_and_claims_nothing(omp):
+    f = omp
+    f.control.probe = dict(KEYS, editor_busy=True)
+    job = _queue(f)
+    f.executor.run_all()
+    assert f.control.ops() == ['status']
+    assert not f.slot.can_claim(job.job_id) and f.slot.ready is None
+    assert _row(f) == dict(name='omp', provider='omp', mode='ondemand', state='blocked', reason='draft_pending')
+    assert f.executor.delayed == {'omp': 1.0}  # waited for as a busy resident
+    f.control.probe = dict(KEYS)  # sent, or cleared
+    f.executor.release_backoff()
+    f.executor.run_all()
+    assert f.slot.ready[1] == job.job_id and f.slot.can_claim(job.job_id)
+
+
+def test_a_draft_delivered_at_publish_holds_the_queued_head_without_failing_the_launch(tmp_path, monkeypatch):
+    f = _omp(tmp_path, monkeypatch)
+    coordinator, executor = _attach(f.d, monotonic=f.clock, host_budget=StubBudget(), project_budget=StubBudget(),
+                                    backoff=BackoffPolicy(max_failures=1))
+    f.coordinator, f.executor, f.slot = coordinator, executor, coordinator._workers['omp']
+    f.control.phase = 'hibernated'
+    f.slot._save(f.binding, 'hibernated', HELD, 'old')
+    f.control.delivered = dict(KEYS, editor_busy=True)  # the user typed while the pane was waking
+    job = _queue(f)
+    executor.run_all()
+    assert f.control.ops() == ['status', 'wake', 'status', 'publish', 'status']
+    assert f.slot.ready is None and not f.slot.can_claim(job.job_id) and not f.slot.path.exists()
+    assert _row(f) == dict(name='omp', provider='omp', mode='ondemand', state='blocked', reason='draft_pending')
+    executor.release_backoff()
+    executor.run_all()  # still held: waited for as a busy resident, never parked as a failed launch
+    assert not f.slot.can_claim(job.job_id) and executor.delayed == {'omp': 2.0}
+    f.control.probe = dict(KEYS)  # sent, or cleared
+    executor.release_backoff()
+    executor.run_all()
+    assert f.slot.ready[1] == job.job_id and f.slot.can_claim(job.job_id)
+    assert f.control.ops().count('wake') == 1 and not f.slot.path.exists()
+    f.d._residency.close()
+
+
 # --- timing from [residency] ----------------------------------------------------------------
 
 
 def test_project_timing_drives_the_idle_exit_and_the_defaults_stand_without_it(omp, monkeypatch):
     f = omp
     monkeypatch.setattr(w, 'quiet', lambda *args: None)  # the dispatch window is the wall clock's; this is the slot's
-    assert (f.slot.idle_s, f.slot.min_resident_s, f.slot.probe_interval) == (1800, 600, 30)
+    assert (f.slot.idle_s, f.slot.probe_interval) == (1800, 30)
     f.slot.observe(IDLE)
     f.clock.now += 1799
     f.slot.observe(IDLE)
@@ -426,11 +499,11 @@ def test_project_timing_drives_the_idle_exit_and_the_defaults_stand_without_it(o
     assert f.control.ops()[-1] == 'sleep'  # exactly idle_s after the first idle sample
     f.slot.path.unlink()
 
-    object.__setattr__(f.d._config, 'residency', NS(idle_s=60, min_resident_s=5, probe_interval_s=7))
+    object.__setattr__(f.d._config, 'residency', NS(idle_s=60, probe_interval_s=7))
     coordinator, executor = _attach(f.d, monotonic=f.clock, host_budget=StubBudget(), project_budget=StubBudget())
     f.control.phase, f.control.calls = 'resident', []
     slot = coordinator._workers['omp']
-    assert (slot.idle_s, slot.min_resident_s, slot.probe_interval) == (60, 5, 7)
+    assert (slot.idle_s, slot.probe_interval) == (60, 7)
     slot.observe(IDLE)
     assert slot.due(f.clock.now + 6) is False and slot.due(f.clock.now + 7) is True
     f.clock.now += 59
@@ -519,11 +592,11 @@ def test_manual_wake_of_a_never_routed_pane_is_proved_empty_by_the_ledger(tmp_pa
     assert not f.d._layout.agent_mailbox_path('omp').exists()
     assert f.coordinator.panel('wake', 'omp')['status'] == 'accepted'
     f.executor.run_all()
-    assert f.control.ops() == ['status', 'wake', 'status', 'publish', 'status']
+    assert f.control.ops() == ['status', 'wake', 'status', 'publish', 'status', 'status']
     assert _row(f)['last_result'] == 'ok'
     f.coordinator.panel('sleep', 'omp')  # and back to sleep on the same proof
     f.executor.run_all()
-    assert f.control.ops()[-2] == 'sleep' and _row(f)['last_result'] == 'ok'
+    assert f.control.ops()[-3:] == ['sleep', 'status', 'held'] and _row(f)['last_result'] == 'ok'
 
 
 def test_an_absent_summary_is_quiet_only_when_the_ledger_agrees(tmp_path, monkeypatch):
@@ -544,6 +617,54 @@ def test_an_absent_summary_is_quiet_only_when_the_ledger_agrees(tmp_path, monkey
         w.quiet(f.d, 'omp', idle, 0, never_routed=True)  # an unreadable summary is never absent
     with pytest.raises(ValueError):
         w.quiet(f.d, 'omp', idle, 0)
+
+
+def _ledger_proof(monkeypatch, arrive=None):
+    """The real ``quiet`` under the slot's own name, the dispatch window left to the wall clock: the clock here
+    drives the slot's. ``arrive`` runs once the first proof has passed, before the one at commit."""
+    real, seen = w.quiet, []
+
+    def quiet(d, name, rt, delay, *, never_routed=False):
+        seen.append(never_routed)
+        real(d, name, rt, 0, never_routed=never_routed)
+        if arrive is not None and len(seen) == 1:
+            arrive()
+
+    monkeypatch.setattr(w, 'quiet', quiet)
+    return seen
+
+
+@pytest.mark.parametrize('probe,proofs,outcome', [
+    (dict(KEYS), [True, True], 'sleep'),  # a pane keyboard: what was typed routed nothing, and the ledger agrees
+    ({}, [False], 'mailbox_pending'),  # a mailbox-only pane owes its summary: refused at the seal, before any commit
+])
+def test_the_automatic_exit_of_an_interactive_pane_is_proved_against_the_ledgers_twice(tmp_path, monkeypatch, probe,
+                                                                                       proofs, outcome):
+    f = _omp(tmp_path, monkeypatch, idle_summary=False)
+    seen = _ledger_proof(monkeypatch)
+    f.control.probe = dict(probe)
+    f.slot.observe(IDLE)
+    f.clock.now += 1800
+    f.slot.observe(IDLE)
+    assert seen == proofs  # when the exit is sealed, and again under the dispatcher lock
+    if outcome == 'sleep':
+        assert f.control.ops() == ['status', 'status', 'sleep']
+        assert f.slot.summary == dict(residency_state='hibernated', residency_reason=None)
+    else:
+        assert 'sleep' not in f.control.ops()
+        assert f.slot.summary == dict(residency_state='resident', residency_reason='mailbox_pending')
+
+
+def test_an_arrival_between_the_proof_and_the_exit_revokes_it(tmp_path, monkeypatch):
+    f = _omp(tmp_path, monkeypatch, idle_summary=False)
+    seen = _ledger_proof(monkeypatch, arrive=lambda: f.d._state.enqueue('omp', 'late'))
+    f.control.probe = dict(KEYS)
+    f.slot.observe(IDLE)
+    f.clock.now += 1800
+    f.slot.observe(IDLE)
+    assert seen == [True, True] and 'sleep' not in f.control.ops()
+    assert f.slot.summary == dict(residency_state='resident', residency_reason='dispatch_busy')
+    assert not f.slot.path.exists()
 
 
 # --- a supervised opening that outlasts one attempt -----------------------------------------
@@ -600,12 +721,12 @@ def test_generic_manual_wake_gives_up_on_an_instance_that_never_becomes_ready(ge
 
 def test_project_timing_reaches_the_generic_slot_too(generic):
     f = generic
-    assert (f.slot.idle_s, f.slot.min_resident_s, f.slot.probe_interval) == (1800, 600, 30)
-    object.__setattr__(f.d._config, 'residency', NS(idle_s=60, min_resident_s=5, probe_interval_s=7))
+    assert (f.slot.idle_s, f.slot.probe_interval) == (1800, 30)
+    object.__setattr__(f.d._config, 'residency', NS(idle_s=60, probe_interval_s=7))
     coordinator, executor = _attach(f.d, monotonic=f.clock, host_budget=StubBudget(), project_budget=StubBudget())
     slot = coordinator._workers['claude']
     assert isinstance(slot, m.ManagedSlot)
-    assert (slot.idle_s, slot.min_resident_s, slot.probe_interval) == (60, 5, 7)
-    assert slot.not_before == f.clock.now + 5 and slot.next_probe == f.clock.now
+    assert (slot.idle_s, slot.probe_interval) == (60, 7)
+    assert slot.next_probe == f.clock.now
     slot.observe(IDLE)
     assert slot.next_probe == f.clock.now + 7 and slot.summary['residency_state'] == 'resident'

@@ -21,8 +21,14 @@ from .recovery_transitions import (
     mark_recovery_missing,
     mark_recovery_probing,
     mark_recovery_succeeded,
+    release_omp_recovery,
+    settle_omp_recovery,
     start_recovery,
 )
+
+# How long the first verification after a respawn waits for the successor's control endpoint. Every later
+# attempt asks once: a successor that long outlived its respawn has had its time.
+OMP_WORKER_VERIFY_WAIT_S = 5.0
 
 
 def recover_runtime(
@@ -58,6 +64,7 @@ def recover_runtime(
     prior_health = normalized_runtime_health(ctx.runtime) or ctx.runtime.health
     if should_record_recovery_capability_block(ctx.runtime):
         mode = herdr_auto_restore_mode(ctx.runtime)
+        release_omp_recovery(ctx)
         return mark_recovery_blocked(
             ctx,
             runtime=ctx.runtime,
@@ -66,6 +73,20 @@ def recover_runtime(
             reason=f'herdr-auto-restore-{mode}-not-recovery-capable',
         )
     if _recovery_probe_active(ctx.runtime):
+        proof = _omp_recovery_proof(ctx, ctx.runtime)
+        if proof is not None:
+            return settle_omp_recovery(
+                ctx,
+                refreshed=ctx.runtime,
+                proof=proof,
+                attempted_at=attempted_at,
+                prior_health=prior_health,
+                restart_count=ctx.runtime.restart_count,
+                recovery_failure_count=ctx.runtime.recovery_failure_count,
+                attempted=False,
+            )
+        if _omp_worker_provisional(ctx.runtime):
+            return _block_unverified_successor(ctx, ctx.runtime, attempted_at, prior_health)
         if _recovery_probe_stable(ctx.runtime, now=attempted_at):
             return mark_recovery_succeeded(
                 ctx,
@@ -80,11 +101,12 @@ def recover_runtime(
             *SUCCESS_RUNTIME_HEALTHS,
         }:
             return ctx.runtime.health
-    recovery_failure_count = int(getattr(ctx.runtime, 'recovery_failure_count', 0) or 0)
+    recovery_failure_count = _recovery_failure_count(ctx.runtime, now=attempted_at)
     if recovery_failure_count >= recovery_circuit_threshold(
         ctx.runtime,
         default=MAX_CONSECUTIVE_RECOVERY_ATTEMPTS,
     ):
+        release_omp_recovery(ctx)
         return mark_recovery_circuit_open(
             ctx,
             runtime=ctx.runtime,
@@ -102,7 +124,7 @@ def recover_runtime(
         prior_health=prior_health,
     )
     restart_count = recovering.restart_count + 1
-    recovery_failure_count = int(getattr(recovering, 'recovery_failure_count', 0) or 0) + 1
+    recovery_failure_count += 1
 
     try:
         refreshed, failure_reason = attempt_recovery_action(ctx, recovering=recovering)
@@ -111,6 +133,7 @@ def recover_runtime(
         failure_reason = f'{type(exc).__name__}: {exc}'
 
     if refreshed is None:
+        release_omp_recovery(ctx)
         return mark_recovery_missing(
             ctx,
             recovering=recovering,
@@ -121,6 +144,21 @@ def recover_runtime(
         )
 
     refreshed = ctx.align_runtime_authority_fn(refreshed)
+    proof = _omp_recovery_proof(ctx, refreshed, wait_s=OMP_WORKER_VERIFY_WAIT_S)
+    if proof is not None:
+        return settle_omp_recovery(
+            ctx,
+            refreshed=refreshed,
+            proof=proof,
+            attempted_at=attempted_at,
+            prior_health=prior_health,
+            restart_count=restart_count,
+            recovery_failure_count=recovery_failure_count,
+            attempted=True,
+        )
+    if _omp_worker_provisional(refreshed):
+        return _block_unverified_successor(ctx, refreshed, attempted_at, prior_health,
+                                           restart_count=restart_count, recovery_failure_count=recovery_failure_count)
     next_health = normalized_runtime_health(refreshed) or refreshed.health
     if next_health in SUCCESS_RUNTIME_HEALTHS:
         return mark_recovery_probing(
@@ -143,6 +181,62 @@ def recover_runtime(
         next_health=next_health,
         failure_reason=failure_reason,
     )
+
+
+def _block_unverified_successor(ctx, runtime, attempted_at, prior_health, **counts):
+    release_omp_recovery(ctx)
+    return mark_recovery_blocked(
+        ctx, runtime=runtime, occurred_at=attempted_at, prior_health=prior_health,
+        reason='OMP Worker successor unverified: no retained recovery covers it', **counts,
+    )
+
+
+def _omp_recovery_proof(ctx, runtime, *, wait_s: float = 0.0):
+    """The proof of this runtime's retained OMP Worker recovery, or ``None`` when nothing is retained for it."""
+    prove = getattr(ctx.runtime_service, 'omp_recovery_proof', None)
+    return prove(runtime, wait_s=wait_s) if callable(prove) else None
+
+
+def _omp_worker_provisional(runtime) -> bool:
+    from ccbd.services.runtime_runtime.refresh import is_provisional
+
+    return is_provisional(runtime)
+
+
+def _recovery_failure_count(runtime, *, now: str) -> int:
+    """Consecutive unstable attempts so far.
+
+    A success over a verified OMP Worker successor keeps its count, so a crash soon after is a repeat.
+    One that follows a runtime steady for the whole stability window is a first attempt again.
+    """
+    count = int(getattr(runtime, 'recovery_failure_count', 0) or 0)
+    if (
+        count
+        and str(getattr(runtime, 'provider', '') or '') == 'omp'
+        and _steady_for(runtime, now) >= RECOVERY_STABILITY_WINDOW_S
+    ):
+        return 0
+    return count
+
+
+def _steady_for(runtime, now: str) -> float:
+    """Seconds since this runtime's last recovery succeeded with nothing failing since; ``0.0`` otherwise.
+
+    A crash leaves the row degraded without recording a failure: supervision relabels a steady row it finds
+    degraded before recovering it. Only a success leaves attempts counted and no failure recorded.
+    """
+    if (
+        str(getattr(runtime, 'reconcile_state', '') or '').strip() not in {'steady', 'degraded'}
+        or str(getattr(runtime, 'last_failure_reason', '') or '').strip()
+    ):
+        return 0.0
+    settled_at = str(getattr(runtime, 'last_reconcile_at', '') or '').strip()
+    if not settled_at:
+        return 0.0
+    try:
+        return max(0.0, (parse_utc_timestamp(now) - parse_utc_timestamp(settled_at)).total_seconds())
+    except Exception:
+        return 0.0
 
 
 def _recovery_probe_active(runtime) -> bool:

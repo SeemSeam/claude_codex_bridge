@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import time
 
 from ccbd.models import CcbdStartupAgentResult
-from ccbd.services.project_namespace_pane import backend_socket_matches
+from ccbd.services.project_namespace_pane import backend_socket_matches, same_tmux_socket_path
+from provider_backends.residency import transport
+from terminal_runtime.placeholders import pane_placeholder_argv
 
 from .binding import launch_binding_hint, relabel_project_namespace_pane
 from .service_agents import prepare_agents
@@ -21,6 +24,9 @@ from .service_tmux import (
 from .summary import StartFlowSummary
 from .worker_readiness import readiness_point, verify_worker_startup
 from .worker_sidecar import worker_sidecars
+
+# ``argv`` of the process the namespace spawns in a pane that ran nothing yet, as ``/proc`` keeps it.
+_PLACEHOLDER_ARGV = tuple(os.fsencode(part) for part in pane_placeholder_argv())
 
 
 def run_start_flow(
@@ -202,6 +208,30 @@ def run_start_flow(
             prepared = prepared_by_agent[agent_name]
             try:
                 assigned_pane_id = tmux_layout.agent_panes.get(agent_name)
+                # Only a start that created its namespace in this call may prove a pane its own:
+                # the agent's exact topology pane, one no restart of this call replaced.
+                own_placeholder = (
+                    fresh_namespace and namespace_topology_managed and bool(assigned_pane_id)
+                    and (namespace_agent_panes or {}).get(agent_name) == assigned_pane_id
+                    and agent_name not in (restart_agent_panes or {})
+                    and not _namespace_is_herdr(namespace_backend_family=namespace_backend_family,
+                                                namespace_backend_impl=namespace_backend_impl)
+                )
+                placeholder_proof = _fresh_placeholder_proof(
+                    tmux_backend=tmux_backend,
+                    tmux_socket_path=tmux_socket_path,
+                    inspect_project_namespace_pane_fn=deps.inspect_project_namespace_pane_fn,
+                    project_id=project_id,
+                    tmux_session_name=tmux_session_name,
+                    namespace_epoch=namespace_epoch,
+                    window_name=prepared.window_name,
+                    agent_name=agent_name,
+                    pane_id=assigned_pane_id,
+                ) if own_placeholder else None
+                # The gate changes only for a launch that has a proof to hand over.
+                placeholder_kwargs = {} if placeholder_proof is None else {
+                    'worker_gate_placeholder_fn': lambda _agent_name: placeholder_proof,
+                }
                 execution = deps.start_agent_runtime_impl(
                     context=context,
                     command=command,
@@ -258,6 +288,7 @@ def run_start_flow(
                             )
                         )
                     ),
+                    **placeholder_kwargs,
                 )
             except Exception as exc:
                 if readiness_recorder is not None:
@@ -587,6 +618,76 @@ def _best_effort_query_tmux_pane_evidence(
         except Exception:
             return None
     return record
+
+
+def _fresh_placeholder_proof(
+    *,
+    tmux_backend,
+    tmux_socket_path: str | None,
+    inspect_project_namespace_pane_fn,
+    project_id: str,
+    tmux_session_name: str | None,
+    namespace_epoch: int | None,
+    window_name: str | None,
+    agent_name: str,
+    pane_id: str | None,
+):
+    """This start's own placeholder of ``agent_name``, as a proof answered live on every call.
+
+    Only a start that created its namespace in this call has one: nothing ran in that pane
+    yet. The launch record of a worker a graceful stop retired still names a pane by id, and a
+    new server numbers its panes from the start, so that id may be this one. The proof holds
+    when the record names exactly this socket and pane, tmux describes the pane as the agent's
+    in the current topology with no launch of its own, and the pane's own process is the
+    placeholder the namespace spawns, the same process before and after. Anything tmux or
+    ``/proc`` cannot say proves nothing.
+    """
+    pane = str(pane_id or '').strip()
+    if (not pane.startswith('%') or not tmux_socket_path or not str(tmux_session_name or '').strip()
+            or namespace_epoch is None):
+        return None
+    window = str(window_name or '').strip() or None
+
+    def proves(socket_path: str, named: str) -> bool:
+        if named != pane or not same_tmux_socket_path(socket_path, tmux_socket_path):
+            return False
+        record = _best_effort_query_tmux_pane_evidence(
+            tmux_backend,
+            tmux_socket_path=tmux_socket_path,
+            inspect_project_namespace_pane_fn=inspect_project_namespace_pane_fn,
+            pane_id=pane,
+            max_settle_attempts=0,
+        )
+        return bool(
+            record is not None
+            and str(getattr(record, 'pane_id', '') or '').strip() == pane
+            and str(getattr(record, 'agent_label', '') or '').strip() == agent_name
+            and not str(getattr(record, 'ccb_session_id', '') or '').strip()
+            and record.matches_authoritative_topology(
+                tmux_session_name=tmux_session_name, project_id=project_id, role='agent', slot_key=agent_name,
+                window_name=window, namespace_epoch=namespace_epoch)
+            and _runs_placeholder(getattr(record, 'pane_pid', None))
+        )
+
+    return proves
+
+
+def _runs_placeholder(pid) -> bool:
+    """``pid`` is the process the namespace spawns in an empty pane: the same live process before
+    and after its ``argv`` was read, and exactly the placeholder's ``argv``."""
+    try:
+        parent, born = transport.process(pid)
+        argv = _process_argv(pid)
+        return transport.process(pid) == (parent, born) and argv == _PLACEHOLDER_ARGV
+    except (OSError, ValueError, TypeError, ProcessLookupError):
+        return False
+
+
+def _process_argv(pid) -> tuple[bytes, ...]:
+    """``argv`` of a process as ``/proc`` keeps it: NUL-separated and ended by a NUL."""
+    with open(f'/proc/{int(pid)}/cmdline', 'rb') as stream:
+        argv = stream.read().split(b'\0')
+    return tuple(argv[:-1] if argv and argv[-1] == b'' else argv)
 
 
 def _herdr_deferred_agent_result(agent_name: str, *, prepared) -> CcbdStartupAgentResult:

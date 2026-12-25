@@ -6,7 +6,6 @@ from .maintenance import MaintenanceHeartbeatConfig
 from .project import ProjectConfig
 from .residency import (
     DEFAULT_RESIDENCY_IDLE_S,
-    DEFAULT_RESIDENCY_MIN_RESIDENT_S,
     DEFAULT_RESIDENCY_MODE,
     DEFAULT_RESIDENCY_PROBE_INTERVAL_S,
     IMPLICIT_RESIDENCY,
@@ -29,7 +28,6 @@ __all__ = [
     'AgentApiSpec',
     'AgentSpec',
     'DEFAULT_RESIDENCY_IDLE_S',
-    'DEFAULT_RESIDENCY_MIN_RESIDENT_S',
     'DEFAULT_RESIDENCY_MODE',
     'DEFAULT_RESIDENCY_PROBE_INTERVAL_S',
     'IMPLICIT_RESIDENCY',
