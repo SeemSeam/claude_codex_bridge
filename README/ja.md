@@ -246,7 +246,7 @@ CCB は [Agent Roles Spec](https://github.com/SeemSeam/agent-roles-spec) をサ�
 - WeChat: `seemseam-com`
 
 <p align="center">
-  <img src="../assets/weixin.png?v=4bf9928e" alt="WeChat group" width="240">
+  <img src="../assets/weixin.png?v=7e9d0150" alt="WeChat group" width="240">
 </p>
 
 <a id="community"></a>
