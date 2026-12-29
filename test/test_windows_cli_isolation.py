@@ -13,17 +13,15 @@ from platforms.windows.herdr import entrypoint as native
 
 EARLY_HANDLERS = (
     'maybe_handle_sidebar_click_command', 'maybe_handle_sidebar_resize_sync_command',
-    'maybe_handle_background_update_refresh_command', 'maybe_handle_background_storage_check_command',
-    'maybe_handle_mobile_host_serve_command', 'maybe_handle_post_update_command', '_handle_help',
-    '_handle_removed_commands', '_dispatch_auxiliary', '_dispatch_management', '_dispatch_rich',
-    '_dispatch_tools', '_dispatch_theme', '_dispatch_roles', 'maybe_handle_storage_reminder',
-    '_dispatch_auto_rich_start', 'maybe_handle_startup_release_update',
+    'maybe_handle_background_update_refresh_command', 'maybe_handle_mobile_host_serve_command',
+    'maybe_handle_post_update_command', '_handle_help', '_handle_removed_commands',
+    '_dispatch_auxiliary', '_dispatch_management', '_dispatch_rich', '_dispatch_tools',
+    '_dispatch_theme', '_dispatch_roles', '_dispatch_auto_rich_start',
+    'maybe_handle_startup_release_update',
 )
-# The storage reminder is a void hook: it never short-circuits the dispatch chain.
-GATING_HANDLERS = tuple(name for name in EARLY_HANDLERS if name != 'maybe_handle_storage_reminder')
 
 
-@pytest.mark.parametrize('stop_at', (*GATING_HANDLERS, None))
+@pytest.mark.parametrize('stop_at', (*EARLY_HANDLERS, None))
 def test_windows_composition_preserves_shared_early_command_priority(monkeypatch, tmp_path, stop_at):
     events = []
     for name in EARLY_HANDLERS:
