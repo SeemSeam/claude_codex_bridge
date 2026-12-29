@@ -1,14 +1,35 @@
 # Mounted Agent Hibernation and On-Demand Wake
 
 Date: 2026-10-21
-Updated: 2026-12-18
+Updated: 2026-12-29
 
-Two different things share this topic. The current feature is a Linux tmux,
-per-Agent opt-in residency policy for dedicated mailbox workers; it covers
-OMP and every Provider with a worker driver, and a Pi worker may also opt in
-to Pi's own terminal. The rest of this document is the older source-backed
-proposal and an isolated restart-style prototype. Neither is a default, and
-neither applies to ordinary interactive Agents.
+## 8.8.1 candidate
+
+On Linux tmux, the Config panel's project Auto policy can hibernate an
+existing ordinary OMP Agent in its own pane. The daemon proves native
+inactivity and the exact restorable transcript, leaves mailbox claims and
+terminal recovery fenced, and asks OMP to close cooperatively through its
+Collab admission lock. A queued request or panel Wake reopens the same
+session and verifies its transcript before dispatch. A draft, open terminal
+client, pending Collab input or background work defers sleep. The detached
+OMP service remains running.
+
+The local fixture exercises an ordinary OMP pane with OMP 19.4.11 and an
+isolated loopback model. It covers busy and draft refusal, two FIFO requests
+with context continuity and same-pane wake, automatic idle sleep, daemon
+detach and restart, and refusal of a corrupted checkpoint. Existing OMP
+processes need the updated completion extension to expose the native probes.
+
+The all-Provider release goal remains open. Ordinary Codex and Pi need
+verified cooperative exit and exact resume in their interactive routes.
+The managed worker mode is a separate execution path. Ordinary Provider
+qualification also needs interactive wake and recovery after loss of the
+tmux namespace. Storage accounting remains read-only.
+
+Dedicated workers have their own Linux tmux residency policy. It covers OMP
+and Providers with a worker driver. A Pi worker can also use Pi's native
+terminal. The later sections retain the original proposal and Codex
+restart-style prototype.
 
 ## Current Opt-In: `CCB_RESIDENCY` (Linux tmux)
 

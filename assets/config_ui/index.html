@@ -2626,6 +2626,9 @@
         residencyWhy_external_runtime: "external runtime",
         residencyWhy_interactive_agent: "interactive Agent",
         residencyWhy_existing_session: "existing session kept",
+        residencyWhy_interactive_auto: "restores the existing OMP conversation after hibernation",
+        residencyWhy_terminal_attached: "a terminal client is attached",
+        residencyWhy_collab_pending: "OMP Collab has input or a response pending",
         residencyWhy_platform_unsupported: "worker modes need Linux",
         residencyWhy_provider_unverified: "no verified worker driver",
         residencyWhy_omp_m5_worker_only: "OMP uses its M5 worker",
@@ -3469,6 +3472,9 @@
         residencyWhy_external_runtime: "外部运行时",
         residencyWhy_interactive_agent: "交互式 Agent",
         residencyWhy_existing_session: "保留现有会话",
+        residencyWhy_interactive_auto: "休眠后恢复原有 OMP 会话",
+        residencyWhy_terminal_attached: "有终端客户端正在连接",
+        residencyWhy_collab_pending: "OMP 协作仍有输入或回复待处理",
         residencyWhy_platform_unsupported: "worker 模式需要 Linux",
         residencyWhy_provider_unverified: "没有已验证的 worker 驱动",
         residencyWhy_omp_m5_worker_only: "OMP 使用 M5 worker",
@@ -4887,7 +4893,9 @@
       const lastResult = item.last_result === "ok" || item.last_result === "blocked" ? item.last_result : "";
       const canAct = actionable && RESIDENCY_WORKER_MODES.includes(mode) && !pending;
       // One live request per row, and only the one that applies to the reported state.
-      const action = canAct && state === "resident" ? "sleep" : canAct && (state === "hibernated" || state === "cold") ? "wake" : "";
+      const retryWake = actionable && !pending && item.action === "wake";
+      const action = canAct && state === "resident" ? "sleep"
+        : retryWake || (canAct && (state === "hibernated" || state === "cold")) ? "wake" : "";
       const last = [
         pending ? t(`residencyPending_${pending}`) : "",
         lastAction && lastResult ? tf(lastResult === "ok" ? "residencyLastOk" : "residencyLastBlocked", { action: t(`residencyAction_${lastAction}`) }) : ""

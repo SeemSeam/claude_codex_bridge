@@ -21,6 +21,7 @@ RESIDENCY_RPC_OP = 'project_residency'
 RESIDENCY_RPC_TIMEOUT_S = 10.0
 
 _HIBERNATION_RECORD = 'hibernation.json'
+_INTERACTIVE_HIBERNATION_RECORD = 'interactive-hibernation.json'
 _SESSION_SUFFIX = '-session'
 _UNPROVABLE_CODES = frozenset({'evidence_symlink', 'evidence_unprovable'})
 _EVIDENCE_LABELS = {
@@ -114,8 +115,8 @@ def residency_editor_payload(config) -> dict[str, object]:
 
     A project without a ``[residency]`` table runs its eligible agents under the implicit ``auto``
     default: ``project`` stays ``None`` so the editor keeps the table absent, and the rows report
-    what that default makes of each agent. An agent the loader keeps ordinary for the sake of an
-    existing session (``residency_preserved``) reports ``existing_session``.
+    what that default makes of each agent. The loader keeps ordinary Agents
+    on their existing execution route. OMP can sleep on that route.
     """
     section = residency_section(config)
     project_default = str(section['default_mode']) if section is not None else policy.AUTO
@@ -142,7 +143,11 @@ def residency_editor_payload(config) -> dict[str, object]:
                 # about this one as if it had asked for that mode.
                 reason = policy.reason(replace(spec, env={**env, policy.ENV_NAME: project_default}))
                 if not reason and str(name) in preserved:
-                    reason = 'existing_session'
+                    if project_default == policy.AUTO and spec.provider == 'omp':
+                        mode, source = policy.AUTO, 'inherited'
+                        reason = 'interactive_auto'
+                    else:
+                        reason = 'existing_session'
             if reason in {'', 'not_requested', policy.ALWAYS}:
                 reason = ''
         rows.append({
@@ -383,6 +388,8 @@ def _sanitize_agent_row(row: object) -> dict[str, object] | None:
         return None
     provider = _safe_code(row.get('provider'), _SAFE_PROVIDER) or 'unknown'
     sanitized: dict[str, object] = {'name': name, 'provider': provider, 'mode': mode, 'state': state}
+    if row.get('action') == 'wake' and state in {'blocked', 'hibernated'}:
+        sanitized['action'] = 'wake'
     reason = _safe_code(row.get('reason'), _SAFE_CODE)
     if reason is not None:
         sanitized['reason'] = reason
@@ -455,9 +462,10 @@ def _agent_worker_evidence(
         return 'evidence_unprovable'
     if stat.S_ISLNK(agent_info.st_mode) or not stat.S_ISDIR(agent_info.st_mode):
         return 'evidence_symlink'
-    code = _retained_file(agent_dir / _HIBERNATION_RECORD, 'hibernation_record')
-    if code is not None:
-        return code
+    for record in (_HIBERNATION_RECORD, _INTERACTIVE_HIBERNATION_RECORD):
+        code = _retained_file(agent_dir / record, 'hibernation_record')
+        if code is not None:
+            return code
     state_root = agent_dir / 'provider-state'
     try:
         state_info = state_root.lstat()

@@ -483,6 +483,10 @@ class RuntimeService:
         )
 
     def refresh_provider_binding(self, agent_name: str, *, recover: bool = False) -> AgentRuntime | None:
+        from ccbd.interactive_hibernation import retained
+
+        if recover and retained(self._layout, agent_name):
+            return self._registry.get(agent_name)
         return refresh_provider_binding_impl(
             layout=self._layout,
             registry=self._registry,

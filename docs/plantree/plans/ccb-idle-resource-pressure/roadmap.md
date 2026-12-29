@@ -62,6 +62,9 @@ Date: 2026-06-23
 
 ## In Progress
 
+- Qualify ordinary Agent hibernation for 8.8.1. The Linux tmux OMP round trip
+  is verified with an existing native conversation; ordinary Codex, Pi and
+  the remaining Providers still need their native lifecycle gates.
 - Review and harden PR234, now rebased cleanly onto `origin/main` `v7.6.19`.
   The PR contains five review slices: Claude callback completion capture,
   optional Rust runtime accelerator, Codex idle polling reduction, ccbd/keeper/

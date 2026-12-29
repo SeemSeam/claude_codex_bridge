@@ -68,6 +68,7 @@ class CcbdServiceGraphDependencies:
     remount_project_fn: Callable[[str], None] | None = None
     mount_missing_runtime_fn: Callable[[str], bool] | None = None
     supervision_suspended_fn: Callable[[], bool] | None = None
+    runtime_transition_lock: object | None = None
     version: int = 1
     created_at: str | None = None
 
@@ -149,6 +150,7 @@ def build_ccbd_service_graph(deps: CcbdServiceGraphDependencies) -> CcbdServiceG
         snapshot_writer=deps.snapshot_writer,
         timing_sink=deps.control_plane_metrics,
         agent_lifecycle_bridge=agent_lifecycle_bridge,
+        runtime_transition_lock=deps.runtime_transition_lock,
         clock=deps.clock,
     )
     project_view_service = ProjectViewService(

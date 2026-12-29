@@ -367,9 +367,9 @@ def test_missing_config_save_keeps_a_retained_demo_session_ordinary(
 
     with _server(tmp_path, _context(project_root, paths)) as handle:
         _, config = _call(handle, '/api/config')
-        # The draft leaves the demo to the implicit default, which keeps its retained session ordinary.
+        # Auto uses ordinary OMP residency while keeping the retained launch route.
         assert config['editor']['residency']['agents'] == [
-            {'name': 'demo', 'provider': 'omp', 'mode': 'always', 'source': 'default', 'reason': 'existing_session'},
+            {'name': 'demo', 'provider': 'omp', 'mode': 'auto', 'source': 'inherited', 'reason': 'interactive_auto'},
         ]
         # Saving the draft as written migrates nothing and writes no table.
         status, body = _apply(handle, config['text'], config['digest'], 'save')

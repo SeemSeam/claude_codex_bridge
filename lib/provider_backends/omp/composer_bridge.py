@@ -21,9 +21,10 @@ runtime, session and branch generation; appends preserve them, tree/session
 changes invalidate them. Pages carry bounded raw records or base64 JSON byte
 chunks for oversized records, including non-message metadata without omission.
 
-Residency v1 is the cooperative native sleep protocol of an opt-in exclusive
-worker: ``residency_probe``/``residency_exit``/``residency_cancel`` exist only
-when CCB_OMP_WORKER_NONCE is set and the request repeats it. A probe reports
+Residency v1 is the cooperative native sleep protocol. A worker uses
+``residency_probe``/``residency_exit``/``residency_cancel`` with its nonce.
+An ordinary launch uses ``interactive_probe``/``interactive_exit`` on its
+private editor socket with the actor and launch identity. A probe reports
 the inspect binding plus session_path, activity_epoch and ingress_ready, the
 fresh-worker claim gate that neither implies nor is implied by ``idle``; idle
 needs affirmative native evidence on every gate. A keyboard prompt counts as
@@ -438,11 +439,8 @@ BRIDGE = r'''
     return { ...base, state: attempt.failed ? "unknown" : "pending", delivery_id: id, body_sha256: hash,
       ...(attempt.failed ? { reason: "reply_processing_unknown" } : {}) };
   };
-  // Cooperative residency v1: an opt-in exclusive worker answers probe, exit
-  // and cancel on the editor socket. The wrapper gives the process a nonce and
-  // the controller repeats it on every request; without it nothing is
-  // registered and the operations stay unsupported. A worker is idle only on
-  // affirmative native evidence at every gate: anything unproven blocks.
+  // Idle requires affirmative native evidence at every gate. Worker requests
+  // also repeat the nonce given to the process by its wrapper.
   const workerNonce = process.env.CCB_OMP_WORKER_NONCE || "";
   const residencyExitAction = Symbol("residency.exit");
   let activityEpoch = 0;
@@ -620,7 +618,7 @@ BRIDGE = r'''
     try { ctx.abort(); } catch { return { ...base, state: "blocked", reason: "abort_failed" }; }
     return { ...base, state: "abort_requested" };
   };
-  if (workerNonce) {
+  if (editorPath) {
     // Every input, work, turn, tool or branch transition invalidates a probe:
     // the controller compares epochs, never its own clock, to detect activity.
     for (const event of ["input", "before_agent_start", "session_before_tree", "session_compact", "session_stop",
@@ -688,19 +686,23 @@ BRIDGE = r'''
     };
   };
   const editorReply = async (request: any) => {
-    if (workerNonce && request?.worker_nonce === workerNonce &&
-        ["residency_probe", "residency_exit", "residency_cancel"].includes(request.operation)) {
+    const operation = request?.operation;
+    const workerControl = workerNonce && request?.worker_nonce === workerNonce &&
+      ["residency_probe", "residency_exit", "residency_cancel"].includes(operation);
+    const interactiveControl = !workerNonce && ["interactive_probe", "interactive_exit"].includes(operation);
+    if (workerControl || interactiveControl) {
       // Once an exit is accepted nothing can be admitted, so reads answer at
       // once instead of waiting behind a slow flush; a repeated exit still
       // waits for the first one and reports how it ended.
-      const queued = !(residencyExiting && request.operation !== "residency_exit");
+      const exiting = operation === "residency_exit" || operation === "interactive_exit";
+      const queued = !residencyExiting || exiting;
       const result = (queued ? replyAdmission : Promise.resolve()).then(() => {
         if (request.actor !== actor || request.launch_session_id !== launchSessionId)
           return { runtime_instance_id: runtimeInstanceId,
             session_id: String(editorContext?.sessionManager?.getSessionId?.() || ""),
             state: "unknown", reason: "residency_binding_unavailable" };
-        return request.operation === "residency_exit" ? residencyExit(request)
-          : request.operation === "residency_cancel" ? residencyCancel(request) : residencyObserve();
+        return exiting ? residencyExit(request)
+          : operation === "residency_cancel" ? residencyCancel(request) : residencyObserve();
       });
       if (queued) replyAdmission = result.then(() => {}, () => {});
       return await result;

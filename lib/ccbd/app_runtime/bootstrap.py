@@ -132,6 +132,7 @@ def initialize_app(
             mount_agent_fn=app._mount_agent_from_policy,
             remount_project_fn=app._remount_project_from_policy,
             mount_missing_runtime_fn=lambda agent_name: app._mount_missing_runtime_requested(agent_name),
+            runtime_transition_lock=app.start_maintenance_lock,
             supervision_suspended_fn=lambda: lifecycle_is_stopping(_safe_load_lifecycle(app)),
             version=1,
         )

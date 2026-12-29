@@ -84,6 +84,7 @@ class JobDispatcher(DispatcherRuntimeStateMixin, DispatcherFacadeMixin):
         snapshot_writer: SnapshotWriter | None = None,
         timing_sink=None,
         agent_lifecycle_bridge=None,
+        runtime_transition_lock=None,
         clock=utc_now,
     ) -> None:
         self._runtime_state = DispatcherRuntimeState(
@@ -117,6 +118,7 @@ class JobDispatcher(DispatcherRuntimeStateMixin, DispatcherFacadeMixin):
             last_restore_generated_at=None,
         )
         self._agent_lifecycle_bridge = agent_lifecycle_bridge
+        self._runtime_transition_lock = runtime_transition_lock
         self._terminal_stack = None  # Owned only by an active transition under the chain lock.
         self._reply_projection_pending = False
         self._rebuild_state()

@@ -28,6 +28,7 @@ import subprocess
 from types import SimpleNamespace
 
 from agents.models import AgentState
+from ccbd import interactive_hibernation
 from ccbd.services.dispatcher_runtime.residency_runtime import managed, workers
 from storage.locks import file_lock
 from provider_core.pathing import session_filename_for_agent
@@ -85,7 +86,8 @@ class SettledWorker:
 
 def owned(dispatcher, agent_name: str) -> bool:
     """Whether a worker owns the agent's pane: by the policy now, or by the launch that started it."""
-    return _owner(dispatcher, agent_name) is not None
+    return (interactive_hibernation.retained(getattr(dispatcher, '_layout', None), agent_name)
+            or _owner(dispatcher, agent_name) is not None)
 
 
 def inspect(dispatcher, agent_name: str) -> SettledWorker | None:
@@ -112,6 +114,8 @@ def settle(dispatcher, agent_name: str, *, defer_record_drop: bool = False) -> S
 
 
 def _run(dispatcher, agent_name: str, *, hibernate: bool, defer_record_drop: bool = False) -> SettledWorker | None:
+    if interactive_hibernation.retained(getattr(dispatcher, '_layout', None), agent_name):
+        raise WorkerBusy('interactive_hibernation_active')
     kind = _owner(dispatcher, agent_name)
     if kind is None:
         return None
@@ -140,6 +144,8 @@ def launch_past_worker(dispatcher, agent_name: str, launch, *, placeholder: Call
     a pane tmux does not list releases the worker as before, and every other case
     refuses as it always did.
     """
+    if interactive_hibernation.retained(getattr(dispatcher, '_layout', None), agent_name):
+        raise WorkerBusy('interactive_hibernation_active')
     kind = None if dispatcher is None else _owner(dispatcher, agent_name)
     if kind is None:
         return launch()

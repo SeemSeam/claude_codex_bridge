@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ccbd.interactive_hibernation import retained
 from ccbd.system import utc_now
 
 from .cmd_slot import reconcile_cmd_slot
@@ -58,6 +59,8 @@ class RuntimeSupervisionLoop:
         return statuses
 
     def _reconcile_agent(self, agent_name: str) -> str:
+        if retained(self._ctx.layout, agent_name):
+            return 'hibernated'
         runtime = resolved_runtime(self._ctx, agent_name)
         if runtime is None:
             if not self._ctx.mount_missing_runtime_fn(agent_name):

@@ -36,6 +36,7 @@ def build_reload_service_graph(app, new_config):
             remount_project_fn=getattr(app, '_remount_project_from_policy', None),
             mount_missing_runtime_fn=_mount_missing_runtime_fn(app),
             supervision_suspended_fn=_supervision_suspended_fn(app),
+            runtime_transition_lock=getattr(app, 'start_maintenance_lock', None),
             version=_next_graph_version(current),
         )
     )

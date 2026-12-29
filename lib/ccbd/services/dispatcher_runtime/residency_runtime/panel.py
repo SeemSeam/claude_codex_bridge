@@ -50,11 +50,13 @@ def agent_payload(name: str, spec, slot, worker) -> dict[str, Any]:
     payload: dict[str, Any] = {
         'name': name,
         'provider': str(getattr(spec, 'provider', '') or ''),
-        'mode': mode_of(spec),
+        'mode': getattr(worker, 'panel_mode', None) or mode_of(spec),
         'state': _RENAMED_STATES.get(summary['residency_state'], summary['residency_state']),
     }
     if reason:
         payload['reason'] = reason
+    if summary.get('residency_action') == 'wake':
+        payload['action'] = 'wake'
     if slot.manual:
         payload['pending'] = slot.manual
     if slot.last_action:

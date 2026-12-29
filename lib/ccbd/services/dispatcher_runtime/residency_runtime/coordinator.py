@@ -109,6 +109,10 @@ class ResidencyCoordinator:
         )
 
     def can_claim(self, name, job_id=None):
+        from ccbd.interactive_hibernation import retained
+
+        if retained(getattr(self._dispatcher, '_layout', None), name):
+            return False
         worker = self._workers.get(name)
         if worker is not None:
             return not self._closed and worker.can_claim(job_id)
@@ -292,18 +296,21 @@ class ResidencyCoordinator:
             self._sync_workers_locked(configured)
 
     def _sync_workers_locked(self, configured: set[str]) -> None:
-        """Give every configured agent a slot when its residency policy hands it to a worker.
+        """Bind each Agent to its configured worker or ordinary residency driver."""
+        from ccbd.interactive_hibernation import retained as interactive_retained
 
-        The dedicated OMP pane (M5) and the non-OMP supervisor are the two kinds;
-        an explicit ``always`` policy and an unsupported provider get none.
-        """
-        from . import managed
-        from .workers import WorkerSlot, selected
+        from . import interactive, managed
+        from .workers import WorkerSlot, retained, selected
         for name in configured - self._workers.keys():
-            if selected(self._dispatcher, name):
+            if interactive_retained(getattr(self._dispatcher, '_layout', None), name):
+                if interactive.selected(self._dispatcher, name):
+                    self._workers[name] = interactive.InteractiveSlot(self, name)
+            elif selected(self._dispatcher, name):
                 self._workers[name] = WorkerSlot(self, name)
             elif managed.selected(self._dispatcher, name):
                 self._workers[name] = managed.ManagedSlot(self, name)
+            elif interactive.selected(self._dispatcher, name) and not retained(self._dispatcher, name):
+                self._workers[name] = interactive.InteractiveSlot(self, name)
         self._mode = ACTIVATING_MODE if self._workers else OBSERVE_ONLY_MODE
         if self._workers and self._activator is None:
             self._activator = lambda obs: self._workers[obs.agent_name].activate(obs)
@@ -387,8 +394,11 @@ class ResidencyCoordinator:
             return
         if not self._record(agent_name, generation, observation):
             return
-        if not observation.actionable or observation.mode == OBSERVE_ONLY_MODE:
-            if worker := self._workers.get(agent_name):
+        worker = self._workers.get(agent_name)
+        if not observation.actionable or observation.mode == OBSERVE_ONLY_MODE or (
+            worker is not None and getattr(worker, 'panel_mode', None) is not None and worker.can_claim()
+        ):
+            if worker is not None:
                 worker.observe(observation)
             self._settled(agent_name, generation)
             return
@@ -492,10 +502,12 @@ class ResidencyCoordinator:
         publishes it. The wait ends with the opening, settled or failed, or at the
         limit every supervised opening has. True means nothing is recorded yet.
         """
-        from . import managed
+        from . import interactive, managed
         from .workers import NativeBusy
 
-        if action != 'wake' or not isinstance(exc, NativeBusy):
+        if not isinstance(exc, NativeBusy):
+            return False
+        if action != 'wake' and not isinstance(self._workers.get(agent_name), interactive.InteractiveSlot):
             return False
         with self._lock:
             slot = self._slots.get(agent_name)
