@@ -6,7 +6,7 @@ on:
       tag:
         description: "Release tag to publish"
         required: true
-        default: "v8.7.26"
+        default: "v8.8.0"
   push:
     tags:
       - "v*.*.*"

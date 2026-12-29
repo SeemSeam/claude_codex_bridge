@@ -58,9 +58,9 @@ OMP 回复采用有界、绑定归属的原生 `reply_deliver` / `reply_status` 
 
 ## Android Alpha Release
 
-CCB Mobile v8.7.21 release APK:
+CCB Mobile v8.8.0 release APK:
 
-- [Download ccb-mobile-v8.7.21.apk](https://github.com/SeemSeam/claude_codex_bridge/releases/download/v8.7.21/ccb-mobile-v8.7.21.apk)
+- [Download ccb-mobile-v8.8.0.apk](https://github.com/SeemSeam/claude_codex_bridge/releases/download/v8.8.0/ccb-mobile-v8.8.0.apk)
 - Server setup entrypoint: `ccb update mobile`
 - App source: [`app/`](app/)
 

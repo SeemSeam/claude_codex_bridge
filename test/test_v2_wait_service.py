@@ -447,4 +447,3 @@ def test_wait_timeout_keeps_waiting_on_the_routes_still_running(tmp_path: Path, 
     (note,) = caught.value.notes
     assert '`ccb wait-quorum --timeout 30 2 msg_1`' in note
     assert clock.sleeps == [10.0, 10.0, 10.0]
-
