@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -55,14 +56,11 @@ void main() {
         find.byKey(const ValueKey('connection-details-panel')),
         findsOneWidget,
       );
-      expect(
-        find.byKey(const ValueKey('project-home-update-panel')),
-        findsOneWidget,
-      );
-      expect(
-        find.text('Current version: $ccbMobileDefaultVersion'),
-        findsOneWidget,
-      );
+      final apkPanel = defaultTargetPlatform == TargetPlatform.android
+          ? findsOneWidget
+          : findsNothing;
+      expect(find.byKey(const ValueKey('project-home-update-panel')), apkPanel);
+      expect(find.text('Current version: $ccbMobileDefaultVersion'), apkPanel);
       expect(find.byKey(const ValueKey('gateway-pairing-panel')), findsNothing);
       expect(find.byKey(const ValueKey('gateway-url-field')), findsNothing);
       expect(find.byKey(const ValueKey('runtime-mode-panel')), findsOneWidget);
@@ -86,6 +84,10 @@ void main() {
 
       expect(lifecycleActions, [CcbLifecycleAction.wake]);
     },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }),
   );
 
   testWidgets('shows route progress and result without reopening diagnostics', (

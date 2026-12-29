@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Ccb Mobile</string>
+	<string>CCB Mobile</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -51,6 +51,10 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>CCB Mobile uses the camera to scan gateway pairing QR codes.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>CCB Mobile connects to the CCB gateway on your computer to pair and control your projects over the local network.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Choose a pairing QR image, an image to attach to a message, or a workspace background.</string>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIMainStoryboardFile</key>

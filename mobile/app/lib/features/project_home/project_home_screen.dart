@@ -1,6 +1,7 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show SynchronousFuture;
+import 'package:flutter/foundation.dart'
+    show SynchronousFuture, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollDirection;
 
@@ -2920,6 +2921,7 @@ class _ProjectHomeViewState extends State<_ProjectHomeView>
   }
 
   bool get _shouldRunBackgroundConnectionService =>
+      defaultTargetPlatform == TargetPlatform.android &&
       widget.backgroundConnectionPreferenceLoaded &&
       widget.backgroundConnectionEnabled &&
       _mode == AppRuntimeMode.pairedGateway &&
@@ -3019,6 +3021,7 @@ class _ProjectHomeViewState extends State<_ProjectHomeView>
   }
 
   Future<void> _refreshBackgroundConnectionSystemStatus() async {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
     final generation = ++_backgroundConnectionSystemStatusGeneration;
     if (mounted) {
       setState(() {

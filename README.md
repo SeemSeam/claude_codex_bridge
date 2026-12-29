@@ -40,6 +40,20 @@
 
 </div>
 
+---
+
+<a href="https://mozhenzhen.com/go/claude-codex-bridge">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/partners/ccb-en-tile-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/partners/ccb-en-tile-light.png">
+    <img alt="CCB × Mozhenzhen" src="assets/partners/ccb-en-tile-light.png">
+  </picture>
+</a>
+
+Stop overpaying for AI — compare API & coding plan costs, verify models, claim free credits & query via zero-key MCP for free at [mozhenzhen.com](https://mozhenzhen.com/go/claude-codex-bridge)
+
+---
+
 <a id="why-ccb"></a>
 
 ## Why CCB?
