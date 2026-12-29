@@ -6,7 +6,7 @@
 **Coordene Codex, Claude, Gemini e outros agentes CLI em fluxos visíveis e controláveis que você pode assumir diretamente**
 
 <p>
-  <img src="https://img.shields.io/badge/version-8.8.0-orange.svg" alt="version">
+  <img src="https://img.shields.io/badge/version-8.8.1-orange.svg" alt="version">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL-lightgrey.svg" alt="platform">
   <img src="https://img.shields.io/badge/providers-16%20CLI%20families-0B7285.svg" alt="providers">
 </p>
@@ -184,7 +184,7 @@ Esse comando orienta a instalação e a configuração.
 
 O CCB 8.6.6 inclui o código Flutter do CCB Mobile em [`mobile/`](../mobile/) e publica o APK Android pelo GitHub Releases:
 
-- [Baixar CCB Mobile v8.8.0 APK](https://github.com/SeemSeam/claude_codex_bridge/releases/download/v8.8.0/ccb-mobile-v8.8.0.apk)
+- [Baixar CCB Mobile v8.8.1 APK](https://github.com/SeemSeam/claude_codex_bridge/releases/download/v8.8.1/ccb-mobile-v8.8.1.apk)
 - Fonte do app: [`mobile/app`](../mobile/app)
 - Fonte do gateway servidor: [`lib/mobile_gateway`](../lib/mobile_gateway)
 
@@ -260,6 +260,13 @@ Obrigado ao [tmux-agent-sidebar](https://github.com/hiroppy/tmux-agent-sidebar) 
 <a id="release-notes"></a>
 
 ## Notas de versão
+
+<details>
+<summary><b>v8.8.1</b></summary>
+
+[English / 中文](../docs/releases/v8.8.1.md)
+
+</details>
 
 <details>
 <summary><b>v8.8.0</b></summary>

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v8.8.1 candidate (2026-12-29)
+
+- Allow an existing ordinary OMP Agent to hibernate and restore its native session in the same Linux tmux pane. [English / 中文](docs/releases/v8.8.1.md)
+- 支持普通 OMP Agent 休眠，并在同一 Linux tmux 窗格恢复原生会话。[English / 中文](docs/releases/v8.8.1.md)
+
 ## v8.8.0 (2026-12-29)
 
 - Fix Codex CLI 0.175.0 delivery in narrow splits and keep quiet foreground tasks running. Refresh the WeChat group 2 QR code. [English / 中文](docs/releases/v8.8.0.md)
