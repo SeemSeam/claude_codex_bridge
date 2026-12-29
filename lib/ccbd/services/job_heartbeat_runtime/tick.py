@@ -70,7 +70,10 @@ def handle_reset_heartbeat(service, dispatcher, job, context: HeartbeatTickConte
 
 def heartbeat_timeout_due(service, context: HeartbeatTickContext) -> bool:
     limit = getattr(service, '_terminal_notice_count', None)
-    return limit is not None and int(context.decision.notice_count) >= int(limit)
+    if limit is None or int(context.decision.notice_count) < int(limit):
+        return False
+    # A tool call with no result may be running between completion events.
+    return context.snapshot is None or not context.snapshot.state.tool_active
 
 
 def record_internal_heartbeat(service, dispatcher, job, context: HeartbeatTickContext) -> bool:

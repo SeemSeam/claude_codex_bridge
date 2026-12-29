@@ -4,6 +4,15 @@ Date: 2026-06-12
 
 ## Status Summary
 
+2026-12-29: Daemon startup again uses job heartbeats for observation. The
+previous six-notice bootstrap override could end a running ask during a
+silent foreground tool call. The explicit notice-limit path now respects
+active-tool evidence in the completion snapshot. A simulated 70-minute
+silent ask stays running, then delivers the provider's final reply once.
+The focused suites passed 147 tests. The same 14 general socket tests fail
+on both the parent revision and this worktree in the local test environment.
+See [Ask Runtime Health Mechanism](../ccb-maintenance-heartbeat/topics/ask-runtime-health-mechanism.md).
+
 2026-11-09: Reverted PR #403's duplicate parser to restore the shared Claude
 polling/Stop-hook envelope rules. Existing tests retained; 759 passed, 1 skipped.
 See [revert evidence](evidence/pr403-revert-20261109.md). No installed-runtime

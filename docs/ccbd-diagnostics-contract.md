@@ -555,7 +555,12 @@ Rules:
   after apply, is not lifecycle/lease/runtime/namespace authority, is not a
   config-watch trigger, and stale or mismatched records fail closed.
 - `artifacts/text/` stores oversized CCB agent-to-agent message and reply text. Request bodies, terminal replies, notices, and callback continuations larger than 4 KiB are written there as UTF-8 text artifacts; ledgers store only the short preview plus artifact path, byte count, and sha256 metadata. These artifacts are diagnostics/evidence and transport support, not scheduling authority.
-- running-job heartbeat observations stay in diagnostics/events and must not be emitted as caller-visible mailbox replies; by default they do not terminalize running `ask` jobs while provider/runtime evidence remains active, and any `heartbeat_timeout` terminalization must be explicit opt-in or health-gated behavior
+- Running-job heartbeat observations stay in diagnostics and events. Daemon
+  startup uses the diagnostics-only policy, including when a running `ask` has
+  produced no recent completion events. An explicitly configured heartbeat
+  limit defers terminalization while the job's completion snapshot indicates an
+  active tool. Provider completion and delivery lease expiry keep their own
+  authority.
 - daemon lease heartbeat, subject/job heartbeat, and maintenance heartbeat
   schedule/status/activation state must remain separate concepts and separate
   files

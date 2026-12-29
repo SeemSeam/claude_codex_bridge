@@ -21,6 +21,7 @@ from agents.models import (
     WorkspaceMode,
 )
 from ccbd.api_models import DeliveryScope, JobStatus, MessageEnvelope, TargetKind
+from ccbd.app import CcbdApp
 from ccbd.services.dispatcher import DispatchError, JobDispatcher
 from ccbd.services.dispatcher_runtime.callbacks import repair_callback_edges
 from ccbd.services.dispatcher_runtime.cancel_flags import cancel_flag_path
@@ -4341,16 +4342,22 @@ def test_dispatcher_timeout_delivers_inspection_notice_to_caller(tmp_path: Path)
     assert 'timed out before a confirmed terminal reply' in ack['reply']
 
 
-def test_job_heartbeat_records_internal_progress_without_replying_before_terminal_message(tmp_path: Path) -> None:
+def test_ccbd_keeps_a_silent_ask_running_past_the_old_heartbeat_limit(tmp_path: Path) -> None:
     project_root = tmp_path / 'repo-job-heartbeat'
     ctx = _bootstrap_test_project(project_root)
-    layout = PathLayout(project_root)
+    (ctx.config_dir / 'ccb.config').write_text('codex:codex, claude:claude\n', encoding='utf-8')
+    now = '2026-03-30T00:00:00Z'
+    app = CcbdApp(project_root, clock=lambda: now)
+    layout = app.paths
     config = _provider_config('codex', 'claude')
     registry = AgentRegistry(layout, config)
-    registry.upsert(_runtime('codex', project_id=ctx.project_id, layout=layout, pid=101))
-    registry.upsert(_runtime('claude', project_id=ctx.project_id, layout=layout, pid=102))
+    registry.upsert(_runtime('codex', project_id=app.project_id, layout=layout, pid=101))
+    registry.upsert(_runtime('claude', project_id=app.project_id, layout=layout, pid=102))
 
     class SilentExecutionService:
+        def __init__(self) -> None:
+            self.updates: list[ExecutionUpdate] = []
+
         def start(self, job, *, runtime_context=None) -> None:
             del job, runtime_context
 
@@ -4366,48 +4373,27 @@ def test_job_heartbeat_records_internal_progress_without_replying_before_termina
         def acknowledge_item(self, job_id: str, *, event_seq: int | None) -> None:
             del job_id, event_seq
 
-        def poll(self):
-            return ()
-
-    class StepClock:
-        def __init__(self, *values: str) -> None:
-            self._values = list(values)
-            self._index = 0
-            self._last = values[-1] if values else '2026-03-30T00:00:00Z'
-
-        def __call__(self) -> str:
-            if self._index < len(self._values):
-                self._last = self._values[self._index]
-                self._index += 1
-            return self._last
+        def poll(self) -> tuple[ExecutionUpdate, ...]:
+            pending = tuple(self.updates)
+            self.updates.clear()
+            return pending
 
     provider_catalog = build_default_provider_catalog()
+    execution_service = SilentExecutionService()
     dispatcher = JobDispatcher(
         layout,
         config,
         registry,
-        execution_service=SilentExecutionService(),
+        execution_service=execution_service,
         completion_tracker=CompletionTrackerService(config, provider_catalog, request_timeout_s=0.0),
         provider_catalog=provider_catalog,
-        clock=lambda: '2026-03-30T00:00:00Z',
+        clock=lambda: now,
     )
-    heartbeat_clock = StepClock(
-        '2026-03-30T00:09:59Z',
-        '2026-03-30T00:10:00Z',
-        '2026-03-30T00:20:00Z',
-        '2026-03-30T00:30:00Z',
-        '2026-03-30T00:31:00Z',
-    )
-    heartbeats = JobHeartbeatService(
-        layout,
-        policy=HeartbeatPolicy(silence_start_after_s=600.0, repeat_interval_s=600.0),
-        store=HeartbeatStateStore(layout),
-        clock=heartbeat_clock,
-    )
+    heartbeats = app.job_heartbeat
 
     receipt = dispatcher.submit(
         MessageEnvelope(
-            project_id=ctx.project_id,
+            project_id=app.project_id,
             to_agent='codex',
             from_actor='claude',
             body='long running task',
@@ -4425,35 +4411,34 @@ def test_job_heartbeat_records_internal_progress_without_replying_before_termina
     assert len(started) == 1
     assert started[0].job_id == job_id
 
-    heartbeats.tick(dispatcher)
-    replies = ReplyStore(layout).list_message(message.message_id)
-    assert replies == []
-    assert heartbeat_path.exists() is False
-
-    heartbeats.tick(dispatcher)
-    replies = ReplyStore(layout).list_message(message.message_id)
-    assert replies == []
-    assert MessageStore(layout).list_all()[-1].message_state is MessageState.RUNNING
-    assert heartbeat_path.exists()
-
+    now = '2026-03-30T00:09:59Z'
     heartbeats.tick(dispatcher)
     assert ReplyStore(layout).list_message(message.message_id) == []
-    assert dispatcher.get(job_id).status is JobStatus.RUNNING
-    assert MessageStore(layout).list_all()[-1].message_state is MessageState.RUNNING
+    assert not heartbeat_path.exists()
 
-    heartbeats.tick(dispatcher)
-    assert ReplyStore(layout).list_message(message.message_id) == []
-    assert dispatcher.get(job_id).status is JobStatus.RUNNING
-    assert MessageStore(layout).list_all()[-1].message_state is MessageState.RUNNING
-    assert json.loads(heartbeat_path.read_text(encoding='utf-8'))['notice_count'] == 3
+    for now in (
+        '2026-03-30T00:10:00Z',
+        '2026-03-30T00:20:00Z',
+        '2026-03-30T00:30:00Z',
+        '2026-03-30T00:40:00Z',
+        '2026-03-30T00:50:00Z',
+        '2026-03-30T01:00:00Z',
+        '2026-03-30T01:10:00Z',
+    ):
+        assert dispatcher.poll_completions() == ()
+        heartbeats.tick(dispatcher)
+        assert dispatcher.get(job_id).status is JobStatus.RUNNING
+        assert MessageStore(layout).list_all()[-1].message_state is MessageState.RUNNING
+        assert ReplyStore(layout).list_message(message.message_id) == []
+    assert json.loads(heartbeat_path.read_text(encoding='utf-8'))['notice_count'] == 7
 
-    dispatcher.complete(
-        job_id,
-        replace(
-            _decision(reply='final answer'),
-            finished_at='2026-03-30T00:31:00Z',
-        ),
-    )
+    now = '2026-03-30T01:11:00Z'
+    execution_service.updates.append(ExecutionUpdate(
+        job_id=job_id,
+        items=(),
+        decision=replace(_decision(reply='final answer'), finished_at=now),
+    ))
+    assert [job.job_id for job in dispatcher.poll_completions()] == [job_id]
     heartbeats.tick(dispatcher)
 
     replies = ReplyStore(layout).list_message(message.message_id)
@@ -4464,7 +4449,8 @@ def test_job_heartbeat_records_internal_progress_without_replying_before_termina
     assert heartbeat_path.exists() is False
 
 
-def test_job_heartbeat_terminalizes_after_three_internal_no_progress_intervals_when_enabled(tmp_path: Path) -> None:
+@pytest.mark.parametrize('tool_active', [False, True], ids=['silent', 'active-tool'])
+def test_opt_in_heartbeat_timeout_defers_to_active_tool_evidence(tmp_path: Path, tool_active: bool) -> None:
     project_root = tmp_path / 'repo-job-heartbeat-timeout'
     ctx = _bootstrap_test_project(project_root)
     layout = PathLayout(project_root)
@@ -4543,6 +4529,17 @@ def test_job_heartbeat_terminalizes_after_three_internal_no_progress_intervals_w
     heartbeat_path = layout.heartbeat_subject_path('job_progress', job_id)
 
     assert dispatcher.tick()[0].job_id == job_id
+    if tool_active:
+        snapshot = dispatcher.get_snapshot(job_id)
+        assert snapshot is not None
+        dispatcher._snapshot_writer.write_completion(
+            job_id=job_id,
+            agent_name=snapshot.agent_name,
+            profile_family=snapshot.profile_family,
+            state=replace(snapshot.state, tool_active=True),
+            decision=snapshot.latest_decision,
+            updated_at=snapshot.updated_at,
+        )
 
     heartbeats.tick(dispatcher)
     heartbeats.tick(dispatcher)
@@ -4552,6 +4549,13 @@ def test_job_heartbeat_terminalizes_after_three_internal_no_progress_intervals_w
     heartbeats.tick(dispatcher)
 
     replies = ReplyStore(layout).list_message(message.message_id)
+    if tool_active:
+        assert replies == []
+        assert dispatcher.get(job_id).status is JobStatus.RUNNING
+        assert MessageStore(layout).list_all()[-1].message_state is MessageState.RUNNING
+        assert json.loads(heartbeat_path.read_text(encoding='utf-8'))['notice_count'] == 3
+        return
+
     assert len(replies) == 1
     assert replies[0].terminal_status is ReplyTerminalStatus.INCOMPLETE
     assert replies[0].diagnostics['reason'] == 'heartbeat_timeout'

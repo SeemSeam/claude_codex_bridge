@@ -7,6 +7,10 @@ wedged mailbox deliveries — the gap left open by the phase-1 job-heartbeat
 reaper. It is a **design/plan only**; no code is proposed for landing under this
 document until the plan is reviewed.
 
+The phase-1 watchdog below is historical. The daemon now records running-job
+silence as diagnostics by default. The lease sweeper still preserves leases
+owned by running jobs and expires eligible unowned deliveries.
+
 Primary trigger incident:
 
 - 2026-07-09 CCB communication stall
@@ -168,8 +172,7 @@ one layer lower.
   policy + clock) would make the behavior untestable and un-tunable, and risk a
   drift-back like the `_DEFAULT_TERMINAL_NOTICE_COUNT = None` default that caused
   this incident class. **Mitigation:** inject TTL + clock; add a regression test
-  that asserts a positive TTL is armed at bootstrap (mirroring the phase-1
-  `test_ccbd_bootstrap_arms_job_heartbeat_reaper` guard).
+  that asserts a positive lease TTL is armed at bootstrap.
 
 ### 4.5 Persisted leases with `expires_at=None` after upgrade
 
