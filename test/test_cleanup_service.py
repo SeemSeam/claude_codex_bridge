@@ -35,20 +35,6 @@ def _stopped_inspection():
     )
 
 
-@pytest.mark.parametrize('fields', [
-    {'selected_categories': ('claude_tool_cache',)},
-    {'confirm_digest': 'a' * 64},
-])
-def test_selected_cleanup_cannot_fall_back_to_full_cleanup(tmp_path, fields):
-    context = _context(tmp_path / 'repo')
-    other = context.paths.agent_provider_state_dir('second', 'gemini') / 'home/.cache/node-gyp/blob'
-    _write(other)
-    with pytest.raises(RuntimeError, match='selected cleanup'):
-        cleanup_project_storage(context, SimpleNamespace(**fields))
-    assert other.is_file()
-    assert not (context.paths.ccbd_dir / 'startup.lock').exists()
-
-
 def test_cleanup_prunes_old_claude_versions_and_gemini_caches(tmp_path: Path, monkeypatch) -> None:
     project_root = tmp_path / 'repo'
     layout = PathLayout(project_root)

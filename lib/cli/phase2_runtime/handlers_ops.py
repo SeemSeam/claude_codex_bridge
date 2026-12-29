@@ -20,10 +20,6 @@ def handle_kill(context, command, out, services) -> int:
 
 
 def handle_cleanup(context, command, out, services) -> int:
-    if getattr(command, 'dry_run', False):
-        raise ValueError('cleanup preview requires read-only dispatch')
-    if getattr(command, 'selected_categories', ()) or getattr(command, 'confirm_digest', None) is not None:
-        raise ValueError('selective cleanup requires early dispatch')
     summary = services.cleanup_project_storage(context, command)
     services.write_lines(out, services.render_cleanup(summary))
     return 0

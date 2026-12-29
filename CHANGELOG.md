@@ -26,17 +26,14 @@
 - `ask` 断线自动重连时复用原受理凭证和广播目标；守护进程在派发前恢复中断的受理记录。本次不启用 Agent 自动休眠。
 - Memory: sample authorized projects by Agent and see dispatch idle time. Managed OMP panes and project daemons can reclaim unused memory while idle without closing sessions.
 - 内存：支持按项目、Agent 查看占用和调度空闲时长；受管 OMP 窗格与项目守护进程空闲时可回收闲置内存，不关闭会话。
-- Disk management now shows usage first. Select projects or agents to open cleanup options, refine the plan by session, and confirm. Reminders never delete files.
-- 磁盘管理先展示占用，勾选项目或 Agent 后再弹出清理选项。可按天数、数量或单次会话调整计划，永久保留重要对话，确认后才执行。提醒不会自动删除。
-- Disk management now includes stopped projects when you authorize registered projects. / 修复磁盘管理授权后看不到已停止项目、无法勾选清理的问题。
-- Review project-wide cache categories on the CLI with `ccb cleanup --select` before confirming deletion.
-- 命令行可通过 `ccb cleanup --select` 按项目复核缓存类别并确认删除。
+- Keep managed Agent sleep and wake in Config UI and show current-project storage as a read-only report.
+- 配置控制面保留受管 Agent 休眠和唤醒，存储改为当前项目的只读统计。
 - Verify missing OMP and Pi process IDs on new tmux launches instead of carrying over a previous process ID from the same pane.
 - 在 tmux 中新启动 OMP、Pi 时核验缺失的进程标识，不再沿用同一窗格的旧进程标识。
 - See memory coverage gaps per project, including projects in large Mobile Host registries, and inspect rebuildable cache usage by project, Agent and provider in disk reports.
 - 支持按项目查看内存统计缺口，修复大型 Mobile Host 注册表误报。磁盘报告可按项目、Agent、Provider 查看可重建缓存占用。
-- Compare memory and allocated disk space across explicit projects, inventory verified global CCB storage, and preview project cache cleanup with `ccb cleanup --dry-run` or Config UI.
-- 支持显式多项目内存与磁盘汇总、全局 CCB 空间盘点，并可用 `ccb cleanup --dry-run` 或配置控制面只读预览项目缓存清理。
+- Compare memory and allocated disk space across explicit projects and inventory verified global CCB storage.
+- 支持显式多项目内存与磁盘汇总，以及全局 CCB 空间盘点。
 - Add on-demand project memory snapshots to `ccb doctor resources [--json]` and Config UI on Linux and macOS.
 - Linux 和 macOS 新增 `ccb doctor resources [--json]`，也可在配置控制面按需采样项目内存。
 - Add `ccb doctor storage --allocated` for read-only disk reports.

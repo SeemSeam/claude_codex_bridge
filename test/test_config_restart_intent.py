@@ -4,6 +4,8 @@ import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from agents.config_identity import project_config_identity_payload
 from agents.config_loader import load_project_config
 from ccbd.services.mount import MountManager
@@ -47,8 +49,12 @@ def _mark_mounted(
     )
 
 
+@pytest.mark.parametrize(
+    ('reason', 'restart_on_start'),
+    [('provider_launch_config_changed', True), ('active_config_saved', False)],
+)
 def test_config_restart_intent_is_bound_to_source_daemon_and_clears_after_fresh_start(
-    tmp_path: Path,
+    tmp_path: Path, reason: str, restart_on_start: bool,
 ) -> None:
     project_root = tmp_path / 'repo'
     digest = _write_config(
@@ -67,7 +73,7 @@ def test_config_restart_intent_is_bound_to_source_daemon_and_clears_after_fresh_
         project_root,
         target_config_digest=digest,
         affected_agents=('agent1',),
-        reason='provider_launch_config_changed',
+        reason=reason,
         layout=layout,
         clock=lambda: '2026-07-25T00:00:00Z',
     )
@@ -81,7 +87,7 @@ def test_config_restart_intent_is_bound_to_source_daemon_and_clears_after_fresh_
     context = SimpleNamespace(paths=layout)
     old_lease = MountManager(layout).load_state()
     old_inspection = SimpleNamespace(lease=old_lease)
-    assert config_restart_required_for_inspection(context, old_inspection) is True
+    assert config_restart_required_for_inspection(context, old_inspection) is restart_on_start
     assert clear_applied_config_restart_intent(context) is False
 
     _mark_mounted(layout, generation=8, daemon_instance_id='daemon-new')

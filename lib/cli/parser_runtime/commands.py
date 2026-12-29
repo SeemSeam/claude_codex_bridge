@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import re
 
 from cli.models import (
     ParsedAckCommand,
@@ -1052,69 +1051,12 @@ def parse_kill(tokens: list[str], *, project: str | None, error_type) -> ParsedK
 
 
 def parse_cleanup(tokens: list[str], *, project: str | None, error_type) -> ParsedCleanupCommand:
-    legacy_provider_caches = False
-    dry_run = False
-    json_output = False
-    selected: list[str] = []
-    confirm_digest: str | None = None
-
-    idx = 0
-    while idx < len(tokens):
-        token = tokens[idx]
-        if token == '--legacy-provider-caches':
-            if legacy_provider_caches:
-                raise error_type('invalid cleanup command')
-            legacy_provider_caches = True
-            idx += 1
-        elif token == '--dry-run':
-            if dry_run:
-                raise error_type('invalid cleanup command')
-            dry_run = True
-            idx += 1
-        elif token == '--json':
-            if json_output:
-                raise error_type('invalid cleanup command')
-            json_output = True
-            idx += 1
-        elif token == '--select':
-            from resource_usage.cleanup_selection import SELECTABLE_CATEGORIES
-
-            if idx + 1 >= len(tokens):
-                raise error_type('cleanup --select requires a category')
-            value = tokens[idx + 1]
-            if value not in SELECTABLE_CATEGORIES or value in selected:
-                raise error_type('invalid or repeated cleanup category')
-            selected.append(value)
-            idx += 2
-        elif token == '--confirm':
-            if confirm_digest is not None or idx + 1 >= len(tokens):
-                raise error_type('invalid cleanup command')
-            value = tokens[idx + 1]
-            if not re.fullmatch(r'[0-9a-f]{64}', value):
-                raise error_type('cleanup --confirm requires a review digest')
-            confirm_digest = value
-            idx += 2
-        else:
-            raise error_type('invalid cleanup command')
-
-    if legacy_provider_caches and (dry_run or json_output or selected or confirm_digest is not None):
-        raise error_type('invalid cleanup command')
-    if dry_run and confirm_digest is not None:
-        raise error_type('cleanup --dry-run and --confirm are mutually exclusive')
-    if selected and not dry_run and confirm_digest is None:
-        raise error_type('cleanup --select requires --dry-run or --confirm <digest>')
-    if confirm_digest is not None and not selected:
-        raise error_type('cleanup --confirm requires --select <category>')
-    if json_output and not dry_run and confirm_digest is None:
-        raise error_type('invalid cleanup command')
-
+    parser = argparse.ArgumentParser(prog='ccb cleanup', add_help=False)
+    parser.add_argument('--legacy-provider-caches', action='store_true')
+    namespace = parse_args(parser, tokens, error_message='invalid cleanup command', error_type=error_type)
     return ParsedCleanupCommand(
         project=project,
-        legacy_provider_caches=legacy_provider_caches,
-        dry_run=dry_run,
-        json_output=json_output,
-        selected_categories=tuple(selected),
-        confirm_digest=confirm_digest,
+        legacy_provider_caches=bool(namespace.legacy_provider_caches),
     )
 
 

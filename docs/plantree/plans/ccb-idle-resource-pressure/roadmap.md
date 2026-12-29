@@ -73,15 +73,15 @@ Date: 2026-06-23
 
 ## Next
 
-Resource governance track: start with [read-only accounting](topics/resource-governance.zh.md)
-and the [test gates](topics/resource-governance-tests.zh.md). Keep allocated
-space separate from cleanup eligibility. Require exact-session verification
-before enabling any sleep policy; preserve existing cleanup authority.
+Resource governance retains [read-only accounting](topics/resource-governance.zh.md)
+and the [sleep and wake gates](topics/resource-governance-tests.zh.md). The
+December 2026 online cleanup work is superseded. The Config UI worktree retains
+managed residency and uses a read-only Storage view.
 
 Owner request (2026-10-21): prioritize analysis of mounted-Agent process release
 and automatic wake. See [Agent hibernation](topics/agent-hibernation.md) for current
 source findings, eligibility, interaction/queue semantics and proposed rollout.
-Codex independent prototype passed; see [evidence](evidence/agent-hibernation-prototype-20261021.md). Production runtime support remains unimplemented.
+Codex independent prototype evidence is in [the October report](evidence/agent-hibernation-prototype-20261021.md). The managed runtime and Config UI residency controls are available in the current development branch.
 
 1. Ship the callback-ledger fix, restart the affected project only after the
    release is installed, and verify heartbeat freshness plus `/proc` CPU/read
@@ -108,9 +108,6 @@ Codex independent prototype passed; see [evidence](evidence/agent-hibernation-pr
    transient pid/socket markers.
 9. Add provider idle suspend/resume for mounted-but-unused agents, starting with
    an opt-in Codex policy.
-10. Add cleanup/compaction for provider-state:
-   WAL checkpoint, session JSONL size policy, old cache pruning, and shared
-   cache retention limits.
 
 ## Deferred
 

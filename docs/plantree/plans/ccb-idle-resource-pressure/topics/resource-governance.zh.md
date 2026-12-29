@@ -1,6 +1,6 @@
 # 多项目存储与内存治理方案
 
-状态：设计提案，未发布。验收见[隔离测试方案](resource-governance-tests.zh.md)。沿用[存储边界](../../../../ccb-provider-state-storage-boundary-plan.md)和[休眠设计](agent-hibernation.md)。不修改现有安装、Provider 原生状态或运行中的项目。
+状态：历史方案。2026-12-29 已撤掉在线清理、候选审核和提醒，当前交付保留只读统计及休眠和唤醒。验收见[隔离测试方案](resource-governance-tests.zh.md)。沿用[存储边界](../../../../ccb-provider-state-storage-boundary-plan.md)和[休眠设计](agent-hibernation.md)。不修改现有安装、Provider 原生状态或运行中的项目。
 
 ## 从什么问题开始
 
@@ -23,7 +23,7 @@
 | --- | --- | --- |
 | R1 只读盘点 | `ccb doctor storage --allocated --json`；`ccb doctor resources --json` | 前者统计实际块，后者一次采样内存；默认当前项目，不自动启动 ccbd |
 | R2 显式多项目 | 两种报告支持重复 `--project PATH`；存储另支持 `--global` | 只合并指定项目；全局安装及 CCB 缓存另列，绝不默认遍历 HOME |
-| R3 清理预览 | `ccb cleanup --dry-run` | 预览当前项目现有允许项、拒绝原因及估计值；不扩充删除范围，不执行清理 |
+| R3 清理预览 | 已撤销 | 面板和 CLI 仅保留该阶段之前的只读盘点 |
 | R4 减少新增副本 | 安装保留策略和不可变缓存分别试点 | 只对新生成、所有权可证的对象生效；旧目录先报告 |
 | R5 降低驻留 | Codex 手动休眠试点、MCP 按需启动分开试验 | 默认关闭；通过精确恢复和调度验收后，才评估自动休眠与 OMP |
 

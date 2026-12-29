@@ -1,23 +1,45 @@
 """Panel authorization, process ownership and dispatch-idle accounting."""
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
+import threading
 
 import pytest
 
 from agents.models import AgentRuntime, AgentState
 from ccbd.services.registry import AgentRegistry
+from cli.models import ParsedConfigUiCommand
+from cli.services.config_ui import prepare_config_ui
 from mobile_gateway.project_registry import publish_mobile_gateway_project
-from project.identity_store import load_project_identity
+from project.identity_store import ensure_project_identity, load_project_identity
 from resource_usage import memory
 from storage.paths import PathLayout
 from test_ccbd_registry import _config
-from test_config_ui_cleanup_selection import _http_request, _isolate_home, _json_request, _make_trusted_project
+from test_config_ui_memory import _context, _http_request, _isolate_home, _json_request
 from test_resource_multi_memory import Processes
-from test_storage_tree import _panel, _post
 
 
 _URL = '/api/resources/memory-projects'
+
+
+def _make_trusted_project(root):
+    (root / '.ccb').mkdir(parents=True, exist_ok=True)
+    ensure_project_identity(root)
+    return root
+
+
+@contextmanager
+def _panel(root, **options):
+    handle = prepare_config_ui(_context(root), ParsedConfigUiCommand(project=None, port=0), **options)
+    thread = threading.Thread(target=handle.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield handle.url
+    finally:
+        handle.close()
+        thread.join(timeout=3)
+    assert not thread.is_alive()
 
 
 @pytest.fixture
@@ -48,7 +70,7 @@ def _record(root, pid, **fields):
 
 
 def _sample(url, scope='current', status=200):
-    code, _, data = _json_request(url, _URL, payload={'scope': scope})
+    code, _, data = _json_request(url, _URL, method='POST', payload={'scope': scope})
     assert code == status, data
     return data
 
@@ -81,9 +103,9 @@ def test_registered_scope_is_one_shot_read_only_and_does_not_grant_storage_acces
             assert private not in encoded
         assert _sample(url)['pss_bytes'] == 30
         assert [p.stat().st_mtime_ns for p in (local, remote)] == stamps
-        history = _json_request(url, '/api/storage/history/projects', method='GET')[2]
-        assert [p['label'] for p in history['projects']] == ['one']
-        assert [p['label'] for p in _post(url, 'overview')['projects']] == ['one']
+        storage = _json_request(url, '/api/storage/summary', method='GET')[2]
+        assert storage['by_agent']['worker']['bytes'] == local.stat().st_size
+        assert _http_request(url, '/api/storage/summary', raw_query_suffix='project=other')[0] == 400
 
 
 def test_scope_ignores_unverified_roots_and_counts_conflicts_once(projects):
@@ -123,13 +145,13 @@ def test_scope_rejects_client_roots_cross_origin_and_duplicate_keys(projects):
     _record(current, 10)
     with _panel(current) as url:
         for body in ({}, {'scope': 'all'}, {'scope': 'registered', 'path': str(other)}):
-            assert _http_request(url, _URL, payload=body)[0] == 422
+            assert _http_request(url, _URL, method='POST', payload=body)[0] == 422
         for opts, status in (({'include_token': False}, 403), ({'token': 'wrong'}, 403),
                              ({'headers': {'Origin': 'https://other.invalid'}}, 403),
                              ({'raw_query_suffix': 'project=other'}, 400),
                              ({'include_json_content_type': False}, 415)):
-            assert _http_request(url, _URL, payload={'scope': 'registered'}, **opts)[0] == status
-        assert _http_request(url, _URL, body=b'{"scope":"current","scope":"registered"}')[0] == 400
+            assert _http_request(url, _URL, method='POST', payload={'scope': 'registered'}, **opts)[0] == status
+        assert _http_request(url, _URL, method='POST', body=b'{"scope":"current","scope":"registered"}')[0] == 400
         _sample(url, 'configured', 409)
         assert not source.sampled
 

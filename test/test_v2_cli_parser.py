@@ -326,81 +326,14 @@ def test_parse_cleanup(parser: CliParser) -> None:
         project=None,
         legacy_provider_caches=True,
     )
-    for flags in (['--dry-run', '--json'], ['--json', '--dry-run']):
-        assert parser.parse(['cleanup', *flags]) == ParsedCleanupCommand(project=None, dry_run=True, json_output=True)
-    for flags in (['--json'], ['--dry'], ['--dry-run', '--legacy-provider-caches'],
-                  ['--dry-run', '--dry-run'], ['--global'], ['--dry-run', '--project', 'other']):
+    for removed in (['--dry-run'], ['--select', 'pane_crash_log'], ['--confirm', 'abc']):
         with pytest.raises(CliUsageError):
-            parser.parse(['cleanup', *flags])
-
-
-def test_parse_cleanup_selection(parser: CliParser) -> None:
-    digest = 'a' * 64
-    assert parser.parse(['cleanup', '--select', 'pane_crash_log', '--dry-run']) == ParsedCleanupCommand(
-        project=None,
-        dry_run=True,
-        selected_categories=('pane_crash_log',),
-    )
-    assert parser.parse([
-        'cleanup', '--json', '--select', 'pane_crash_log', '--select', 'claude_tool_cache', '--dry-run',
-    ]) == ParsedCleanupCommand(
-        project=None,
-        dry_run=True,
-        json_output=True,
-        selected_categories=('pane_crash_log', 'claude_tool_cache'),
-    )
-    assert parser.parse([
-        'cleanup', '--select', 'pane_crash_log', '--confirm', digest,
-    ]) == ParsedCleanupCommand(
-        project=None,
-        selected_categories=('pane_crash_log',),
-        confirm_digest=digest,
-    )
-    assert parser.parse([
-        'cleanup', '--confirm', digest, '--select', 'pane_crash_log', '--select', 'gemini_tool_cache', '--json',
-    ]) == ParsedCleanupCommand(
-        project=None,
-        json_output=True,
-        selected_categories=('pane_crash_log', 'gemini_tool_cache'),
-        confirm_digest=digest,
-    )
-
-    invalid_cases = (
-        ['--select', 'pane_crash_log'],
-        ['--select'],
-        ['--select', ''],
-        ['--select', '   '],
-        ['--select', '--dry-run'],
-        ['--select', 'pane_crash_log', '--select', 'pane_crash_log', '--dry-run'],
-        ['--select', 'omp_tool_cache', '--dry-run'],
-        ['--select', '../agents', '--confirm', digest],
-        ['--select', '*', '--dry-run'],
-        ['--select', 'pane_crash_log', '--confirm', digest + '\n'],
-        ['--select', 'pane_crash_log', '--confirm', 'a' * 63],
-        ['--confirm', digest],
-        ['--select', 'pane_crash_log', '--confirm'],
-        ['--select', 'pane_crash_log', '--confirm', ''],
-        ['--select', 'pane_crash_log', '--confirm', '--json'],
-        ['--select', 'pane_crash_log', '--dry-run', '--confirm', digest],
-        ['--select', 'pane_crash_log', '--legacy-provider-caches', '--dry-run'],
-        ['--select', 'pane_crash_log', '--legacy-provider-caches', '--confirm', digest],
-        ['--select', 'pane_crash_log', '--dry-run', '--dry-run'],
-        ['--select', 'pane_crash_log', '--confirm', digest, '--confirm', 'b' * 64],
-        ['--select', 'pane_crash_log', '--dry-run', '--json', '--json'],
-        ['--sel', 'pane_crash_log', '--dry-run'],
-        ['--select', 'pane_crash_log', '--conf', digest],
-        ['--select=pane_crash_log', '--dry-run'],
-    )
-    for flags in invalid_cases:
-        with pytest.raises(CliUsageError):
-            parser.parse(['cleanup', *flags])
-    with pytest.raises(CliUsageError):
-        parser.parse(['--project', 'A', '--project', 'B', 'cleanup', '--select', 'pane_crash_log', '--dry-run'])
+            parser.parse(['cleanup', *removed])
 
 
 def test_multiple_projects_only_for_read_only_reports(parser: CliParser) -> None:
     prefix = ['--project', 'A', '--project', 'B']
-    for suffix in ([], ['cleanup'], ['cleanup', '--dry-run'], ['kill'], ['doctor', 'storage'], ['doctor']):
+    for suffix in ([], ['cleanup'], ['kill'], ['doctor', 'storage'], ['doctor']):
         with pytest.raises(CliUsageError):
             parser.parse(prefix + suffix)
     with pytest.raises(CliUsageError):

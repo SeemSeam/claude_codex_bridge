@@ -17,10 +17,6 @@ from cli.parser_runtime.constants import SUBCOMMANDS
 from cli.router import dispatch_auxiliary_command, dispatch_management_command, print_command_help, print_kill_help, print_start_help
 from cli.roles_runtime import cmd_roles
 from cli.services.theme import cmd_theme
-from cli.services.storage_reminders import (
-    maybe_handle_background_storage_check_command,
-    maybe_handle_storage_reminder,
-)
 from cli.services.mobile_host import maybe_handle_mobile_host_serve_command
 from cli.sidebar_click import maybe_handle_sidebar_click_command
 from cli.sidebar_resize_sync import maybe_handle_sidebar_resize_sync_command
@@ -264,9 +260,6 @@ def run_cli_entrypoint(
     internal_result = maybe_handle_background_update_refresh_command(tokens, script_root=script_root)
     if internal_result is not None:
         return internal_result
-    internal_result = maybe_handle_background_storage_check_command(tokens, cwd=cwd)
-    if internal_result is not None:
-        return internal_result
     internal_result = maybe_handle_mobile_host_serve_command(tokens, script_root=script_root)
     if internal_result is not None:
         return internal_result
@@ -307,14 +300,6 @@ def run_cli_entrypoint(
     roles_result = _dispatch_roles(tokens, script_root=script_root, cwd=cwd, stdout=stdout, stderr=stderr)
     if roles_result is not None:
         return roles_result
-
-    maybe_handle_storage_reminder(
-        tokens,
-        script_root=script_root,
-        cwd=cwd,
-        stdout=stdout,
-        stdin=sys.stdin,
-    )
 
     auto_rich_result = _dispatch_auto_rich_start(tokens, script_root=script_root, cwd=cwd, stdout=stdout, stderr=stderr)
     if auto_rich_result is not None:

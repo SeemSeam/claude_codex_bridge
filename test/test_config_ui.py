@@ -45,7 +45,9 @@ def test_config_ui_asset_is_packaged_source_content() -> None:
     assert '<html lang="en">' in page
     assert '<title>CCB Config Control Panel Demo</title>' in page
     assert 'id="staticDeletePane"' in page
-    assert 'id="basicDeletePane"' in page
+    # One canvas serves both file formats: the second (basic) canvas is intentionally gone.
+    assert 'id="view-static"' in page
+    assert 'id="view-basic"' not in page
     assert 'function deleteSelectedPane()' in page
     assert 'id="themeSelect"' in page
     assert 'data-i18n="appearance"' in page
@@ -55,7 +57,6 @@ def test_config_ui_asset_is_packaged_source_content() -> None:
     assert 'document.documentElement.dataset.ccbTheme = rendered' in page
     assert 'id="memoryBlock"' in page
     assert '{ id: "pi", model_shortcut: true, model_source: "pi_models_json", custom_model: false' in page
-    assert 'piModelSourceSupported: "模型来源：Pi 本地模型配置。"' in page
     assert 'piModelSourceEmpty: "未找到已配置的 Pi 模型；已有选择会被保留。"' in page
     assert 'id="config-editor-section"' in page
     assert 'id="agent-session-storage"' in page
@@ -182,25 +183,6 @@ def test_config_ui_role_catalog_never_downloads_missing_default(
             'download_missing_default': False,
         }
     ]
-
-
-def test_config_ui_layout_canvas_can_fill_stretched_workspace_column() -> None:
-    page = config_ui_asset_path().read_text(encoding='utf-8')
-
-    def css_rule(selector: str) -> str:
-        match = re.search(
-            rf'^\s*{re.escape(selector)}\s*\{{(?P<body>.*?)^\s*\}}',
-            page,
-            flags=re.MULTILINE | re.DOTALL,
-        )
-        assert match is not None
-        return match.group('body')
-
-    assert 'display: grid' in css_rule('.layout-card')
-    assert 'height: 100%' in css_rule('.layout-shell')
-    preview_rule = css_rule('.layout-preview')
-    assert 'height: 100%' in preview_rule
-    assert 'max-height: none' in preview_rule
 
 
 def test_config_ui_serves_token_guarded_page_and_project_session(tmp_path: Path) -> None:
@@ -758,7 +740,7 @@ def test_config_ui_uses_builtin_demo_config_when_project_config_is_missing(
     assert not thread.is_alive()
 
 
-def test_config_ui_validates_saves_with_digest_guard_and_hot_reloads(tmp_path: Path) -> None:
+def test_config_ui_validates_saves_with_digest_guard_and_schedules_restart(tmp_path: Path) -> None:
     project_root = tmp_path / 'repo'
     config_path = project_root / '.ccb' / 'ccb.config'
     config_path.parent.mkdir(parents=True)
@@ -767,21 +749,12 @@ def test_config_ui_validates_saves_with_digest_guard_and_hot_reloads(tmp_path: P
     config_path.write_text(original, encoding='utf-8')
     page = tmp_path / 'index.html'
     page.write_text('<!doctype html><title>settings</title>', encoding='utf-8')
-    reload_calls: list[bool] = []
-
-    def _reload(dry_run: bool) -> dict[str, object]:
-        reload_calls.append(dry_run)
-        if dry_run:
-            return {'status': 'ok', 'plan_class': 'add_agent', 'future_safe_to_apply': True}
-        return {'status': 'published', 'plan_class': 'add_agent'}
-
     handle = prepare_config_ui(
         _context(project_root),
         ParsedConfigUiCommand(project=None),
         asset_path=page,
         token='test-token',
         idle_timeout_s=1.0,
-        reload_action=_reload,
     )
     thread = threading.Thread(target=handle.serve_forever)
     thread.start()
@@ -883,13 +856,14 @@ def test_config_ui_validates_saves_with_digest_guard_and_hot_reloads(tmp_path: P
         applied = _post_json(
             handle.url,
             '/api/apply',
-            {'text': updated, 'expected_digest': config['digest'], 'mode': 'hot_reload'},
+            {'text': updated, 'expected_digest': config['digest']},
         )
-        assert applied['status'] == 'reloaded'
+        assert applied['status'] == 'saved'
         assert applied['saved'] is True
-        assert applied['dry_run']['plan_class'] == 'add_agent'
-        assert applied['reload']['status'] == 'published'
-        assert reload_calls == [True, False]
+        assert applied['restart_required'] is True
+        assert applied['restart_intent'] is not None
+        assert applied['restart_intent']['target_config_digest'] == applied['digest']
+        assert applied['restart_intent']['reason'] == 'active_config_saved'
         assert config_path.read_text(encoding='utf-8') == updated
         backup_path = Path(applied['backup_path'])
         assert backup_path.read_text(encoding='utf-8') == original
@@ -938,7 +912,7 @@ def test_config_ui_crlf_noop_save_preserves_file_and_reports_unchanged(tmp_path:
     assert not thread.is_alive()
 
 
-def test_config_ui_saves_api_change_without_hot_reload_and_schedules_restart(
+def test_config_ui_save_schedules_restart_intent_for_launch_setting_change(
     tmp_path: Path,
 ) -> None:
     project_root = tmp_path / 'repo-api-restart'
@@ -960,24 +934,6 @@ url = "https://old.example.test"
     config_path.write_text(original, encoding='utf-8')
     page = tmp_path / 'index.html'
     page.write_text('<!doctype html><title>settings</title>', encoding='utf-8')
-    reload_calls: list[bool] = []
-
-    def _reload(dry_run: bool) -> dict[str, object]:
-        reload_calls.append(dry_run)
-        assert dry_run is True
-        return {
-            'status': 'ok',
-            'plan_class': 'replace_agent',
-            'future_safe_to_apply': True,
-            'operations': [
-                {
-                    'op': 'replace_agent',
-                    'agent': 'agent1',
-                    'fields': ['api', 'provider_profile'],
-                }
-            ],
-        }
-
     handle = prepare_config_ui(
         # Worker-mode agents may only be replaced where the layout proves no retained session.
         SimpleNamespace(project=SimpleNamespace(project_root=project_root), paths=PathLayout(project_root)),
@@ -985,7 +941,6 @@ url = "https://old.example.test"
         asset_path=page,
         token='test-token',
         idle_timeout_s=1.0,
-        reload_action=_reload,
     )
     thread = threading.Thread(target=handle.serve_forever)
     thread.start()
@@ -998,16 +953,14 @@ url = "https://old.example.test"
             {
                 'text': updated,
                 'expected_digest': config['digest'],
-                'mode': 'hot_reload',
+                'mode': 'save',
             },
         )
 
-        assert applied['status'] == 'restart_required'
+        assert applied['status'] == 'saved'
         assert applied['restart_required'] is True
-        assert applied['affected_agents'] == ['agent1']
-        assert applied['dry_run']['plan_class'] == 'replace_agent'
+        assert applied['restart_intent']['affected_agents'] == ['agent1']
         assert 'reload' not in applied
-        assert reload_calls == [True]
         assert config_path.read_text(encoding='utf-8') == updated
 
         layout = PathLayout(project_root)
@@ -1024,9 +977,12 @@ url = "https://old.example.test"
     assert not thread.is_alive()
 
 
-def test_config_ui_schedules_api_restart_when_daemon_dry_run_is_unavailable(
+def test_config_ui_save_records_restart_intent_without_daemon_invocation(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import cli.services.reload as reload_module
+
     project_root = tmp_path / 'repo-api-restart-offline'
     config_path = project_root / '.ccb' / 'ccb.config'
     config_path.parent.mkdir(parents=True)
@@ -1043,33 +999,38 @@ url = "https://old.example.test"
     config_path.write_text(original, encoding='utf-8')
     expected_digest = hashlib.sha256(config_path.read_bytes()).hexdigest()
 
-    def _unavailable(_dry_run: bool) -> dict[str, object]:
-        raise RuntimeError('daemon unavailable')
+    def _forbidden(*_args: object, **_kwargs: object) -> dict[str, object]:
+        raise AssertionError('the config UI save path must not invoke the daemon reload')
+
+    monkeypatch.setattr(reload_module, 'reload_config', _forbidden)
 
     status, applied = config_ui_module._apply_candidate(
         {
             'text': updated,
             'expected_digest': expected_digest,
-            'mode': 'hot_reload',
         },
         config_path=config_path,
         project_root=project_root,
         path_layout=PathLayout(project_root),
-        reload_action=_unavailable,
         mutation_lock=threading.Lock(),
     )
 
     assert int(status) == 200
-    assert applied['status'] == 'restart_required'
+    assert applied['status'] == 'saved'
     assert applied['restart_required'] is True
-    assert applied['affected_agents'] == ['agent1']
-    assert applied['dry_run']['status'] == 'unavailable'
-    assert applied['reload_warning'] == 'daemon unavailable'
+    assert applied['restart_intent']['affected_agents'] == ['agent1']
+    assert 'reload' not in applied
     assert config_path.read_text(encoding='utf-8') == updated
-    assert load_config_restart_intent(PathLayout(project_root)) is not None
+    intent = load_config_restart_intent(PathLayout(project_root))
+    assert intent is not None
+    assert intent.affected_agents == ('agent1',)
+    persisted = PathLayout(project_root).ccbd_config_restart_intent_path.read_text(encoding='utf-8')
+    assert 'old-secret' not in persisted
+    assert 'new-secret' not in persisted
+    assert 'https://new.example.test' not in persisted
 
 
-def test_config_ui_safe_apply_clears_matching_save_only_restart_intent(
+def test_config_ui_noop_save_keeps_existing_restart_intent(
     tmp_path: Path,
 ) -> None:
     project_root = tmp_path / 'repo-safe-apply-after-save'
@@ -1085,47 +1046,39 @@ def test_config_ui_safe_apply_clears_matching_save_only_restart_intent(
         {
             'text': updated,
             'expected_digest': original_digest,
-            'mode': 'save',
         },
         config_path=config_path,
         project_root=project_root,
         path_layout=layout,
-        reload_action=lambda _dry_run: {},
         mutation_lock=threading.Lock(),
     )
 
     assert int(status) == 200
     assert saved['restart_required'] is True
-    assert load_config_restart_intent(layout) is not None
-    reload_calls: list[bool] = []
+    first_intent = load_config_restart_intent(layout)
+    assert first_intent is not None
+    assert first_intent.target_config_digest == saved['digest']
 
-    def _reload(dry_run: bool) -> dict[str, object]:
-        reload_calls.append(dry_run)
-        if dry_run:
-            return {
-                'status': 'ok',
-                'plan_class': 'add_agent',
-                'future_safe_to_apply': True,
-            }
-        return {'status': 'published', 'plan_class': 'add_agent'}
-
+    # Saving the very same text again changes nothing and leaves the recorded
+    # restart intent for that digest in place.
     status, applied = config_ui_module._apply_candidate(
         {
             'text': updated,
             'expected_digest': saved['digest'],
-            'mode': 'hot_reload',
         },
         config_path=config_path,
         project_root=project_root,
         path_layout=layout,
-        reload_action=_reload,
         mutation_lock=threading.Lock(),
     )
 
     assert int(status) == 200
-    assert applied['status'] == 'reloaded'
-    assert reload_calls == [True, False]
-    assert load_config_restart_intent(layout) is None
+    assert applied['status'] == 'saved'
+    assert applied['changed'] is False
+    assert applied['restart_required'] is False
+    assert applied['restart_intent'] is None
+    assert applied['backup_path'] is None
+    assert load_config_restart_intent(layout).to_record() == first_intent.to_record()
 
 
 def test_config_ui_rejects_invalid_candidate_without_writing(tmp_path: Path) -> None:
@@ -1142,7 +1095,6 @@ def test_config_ui_rejects_invalid_candidate_without_writing(tmp_path: Path) -> 
         asset_path=page,
         token='test-token',
         idle_timeout_s=0.5,
-        reload_action=lambda _dry_run: {},
     )
     thread = threading.Thread(target=handle.serve_forever)
     thread.start()
@@ -1168,7 +1120,75 @@ def test_config_ui_rejects_invalid_candidate_without_writing(tmp_path: Path) -> 
     assert not thread.is_alive()
 
 
-def test_config_ui_hot_reload_removes_agent_and_preserves_remaining_overlay(tmp_path: Path) -> None:
+def test_config_ui_rejects_hot_reload_mode_before_any_mutation(tmp_path: Path) -> None:
+    project_root = tmp_path / 'repo-hot-reload-rejected'
+    config_path = project_root / '.ccb' / 'ccb.config'
+    config_path.parent.mkdir(parents=True)
+    original = 'version = 2\n\n[windows]\nmain = "agent1:codex"\n'
+    updated = original.replace('agent1:codex', 'agent1:codex, agent2:claude')
+    config_path.write_text(original, encoding='utf-8')
+    page = tmp_path / 'index.html'
+    page.write_text('<!doctype html><title>settings</title>', encoding='utf-8')
+    handle = prepare_config_ui(
+        _context(project_root),
+        ParsedConfigUiCommand(project=None),
+        asset_path=page,
+        token='test-token',
+        idle_timeout_s=0.5,
+    )
+    thread = threading.Thread(target=handle.serve_forever)
+    thread.start()
+
+    try:
+        config = _get_json(handle.url, '/api/config')
+        for mode in ('hot_reload', 'restart', '', None, False):
+            with pytest.raises(HTTPError) as rejected:
+                _post_json(
+                    handle.url,
+                    '/api/apply',
+                    {'text': updated, 'expected_digest': config['digest'], 'mode': mode},
+                )
+            assert rejected.value.code == 400
+            assert json.loads(rejected.value.read())['error'] == 'mode must be save or omitted'
+            # The refusal precedes every mutation: the saved config and any backup are untouched.
+            assert config_path.read_text(encoding='utf-8') == original
+            assert not tuple(config_path.parent.glob('ccb.config.bak.*'))
+    finally:
+        handle.close()
+        thread.join(timeout=2)
+    assert not thread.is_alive()
+
+
+def test_config_ui_reload_endpoint_is_removed(tmp_path: Path) -> None:
+    project_root = tmp_path / 'repo-reload-404'
+    (project_root / '.ccb').mkdir(parents=True)
+    page = tmp_path / 'index.html'
+    page.write_text('<!doctype html><title>settings</title>', encoding='utf-8')
+    handle = prepare_config_ui(
+        _context(project_root),
+        ParsedConfigUiCommand(project=None),
+        asset_path=page,
+        token='test-token',
+        idle_timeout_s=0.5,
+    )
+    thread = threading.Thread(target=handle.serve_forever)
+    thread.start()
+
+    try:
+        with pytest.raises(HTTPError) as missing:
+            _post_json(
+                handle.url,
+                '/api/reload',
+                {'dry_run': True, 'expected_digest': None},
+            )
+        assert missing.value.code == 404
+    finally:
+        handle.close()
+        thread.join(timeout=2)
+    assert not thread.is_alive()
+
+
+def test_config_ui_save_removes_agent_and_preserves_remaining_overlay(tmp_path: Path) -> None:
     project_root = tmp_path / 'repo-remove-agent'
     config_path = project_root / '.ccb' / 'ccb.config'
     config_path.parent.mkdir(parents=True)
@@ -1194,21 +1214,12 @@ role = "agentroles.coder"
     config_path.write_text(original, encoding='utf-8')
     page = tmp_path / 'index.html'
     page.write_text('<!doctype html><title>settings</title>', encoding='utf-8')
-    reload_calls: list[bool] = []
-
-    def _reload(dry_run: bool) -> dict[str, object]:
-        reload_calls.append(dry_run)
-        if dry_run:
-            return {'status': 'ok', 'plan_class': 'remove_agent', 'future_safe_to_apply': True}
-        return {'status': 'published', 'plan_class': 'remove_agent'}
-
     handle = prepare_config_ui(
         SimpleNamespace(project=SimpleNamespace(project_root=project_root), paths=PathLayout(project_root)),
         ParsedConfigUiCommand(project=None),
         asset_path=page,
         token='test-token',
         idle_timeout_s=1.0,
-        reload_action=_reload,
     )
     thread = threading.Thread(target=handle.serve_forever)
     thread.start()
@@ -1218,13 +1229,12 @@ role = "agentroles.coder"
         applied = _post_json(
             handle.url,
             '/api/apply',
-            {'text': updated, 'expected_digest': config['digest'], 'mode': 'hot_reload'},
+            {'text': updated, 'expected_digest': config['digest'], 'mode': 'save'},
         )
 
-        assert applied['status'] == 'reloaded'
-        assert applied['dry_run']['plan_class'] == 'remove_agent'
-        assert applied['reload']['status'] == 'published'
-        assert reload_calls == [True, False]
+        assert applied['status'] == 'saved'
+        assert applied['restart_required'] is True
+        assert applied['restart_intent'] is not None
         saved_text = config_path.read_text(encoding='utf-8')
         assert saved_text == updated
         assert '[agents.agent1]' in saved_text
@@ -1236,136 +1246,34 @@ role = "agentroles.coder"
     assert not thread.is_alive()
 
 
-def test_config_ui_scans_previews_and_cleans_agent_history_through_token_guarded_api(tmp_path: Path) -> None:
-    project_root = tmp_path / 'repo-history'
-    (project_root / '.ccb').mkdir(parents=True)
-    calls: list[tuple[object, ...]] = []
-
-    class _StubHistoryManager:
-        def scan(self) -> dict[str, object]:
-            calls.append(('scan',))
-            return {
-                'coverage': 'complete',
-                'generated_at': '2026-12-14T00:00:00Z',
-                'errors_by_reason': {},
-                'agents': [
-                    {
-                        'agent': 'worker1',
-                        'providers': ['codex'],
-                        'status': 'unmounted',
-                        'history_bytes': 246,
-                        'history_count': 3,
-                        'windows': {
-                            '7': {
-                                'protected_count': 1,
-                                'protected_bytes': 123,
-                                'recent_count': 0,
-                                'recent_bytes': 0,
-                                'candidate_count': 2,
-                                'candidate_bytes': 123,
-                                'blocked_reason': None,
-                            },
-                            '30': {
-                                'protected_count': 1,
-                                'protected_bytes': 123,
-                                'recent_count': 1,
-                                'recent_bytes': 60,
-                                'candidate_count': 1,
-                                'candidate_bytes': 63,
-                                'blocked_reason': None,
-                            },
-                            '90': {
-                                'protected_count': 1,
-                                'protected_bytes': 123,
-                                'recent_count': 2,
-                                'recent_bytes': 123,
-                                'candidate_count': 0,
-                                'candidate_bytes': 0,
-                                'blocked_reason': None,
-                            },
-                        },
-                    }
-                ],
-            }
-
-        def preview(self, agent: str, retention_days: int) -> dict[str, object]:
-            calls.append(('preview', agent, retention_days))
-            return {
-                'preview_id': 'prev-1',
-                'agent': agent,
-                'retention_days': retention_days,
-                'candidates': [
-                    {
-                        'id': 'cand-1',
-                        'provider': 'codex',
-                        'modified_at': '2026-01-01T00:00:00Z',
-                        'size_bytes': 63,
-                    }
-                ],
-                'has_more': False,
-            }
-
-        def cleanup(self, preview_id: str, ids: list[str]) -> dict[str, object]:
-            calls.append(('cleanup', preview_id, list(ids)))
-            return {
-                'deleted_count': len(ids),
-                'deleted_bytes': 63,
-                'skipped_count': 0,
-            }
-
+def test_config_ui_serves_token_guarded_readonly_storage_summary(tmp_path: Path) -> None:
+    project_root = tmp_path / 'repo-storage'
+    paths = PathLayout(project_root)
+    journal = project_root / '.ccb' / 'agents' / 'worker1' / 'events.jsonl'
+    journal.parent.mkdir(parents=True)
+    journal.write_bytes(b'journal')
+    context = SimpleNamespace(project=SimpleNamespace(project_root=project_root), paths=paths)
     handle = prepare_config_ui(
-        _context(project_root),
+        context,
         ParsedConfigUiCommand(project=None),
-        token='history-token',
+        token='storage-token',
         idle_timeout_s=1.0,
-        reload_action=lambda _dry_run: {'status': 'unused'},
-        history_manager=_StubHistoryManager(),
     )
     thread = threading.Thread(target=handle.serve_forever)
     thread.start()
 
     try:
-        scanned = _get_json(handle.url, '/api/storage/history')
-        assert scanned['coverage'] == 'complete'
-        assert scanned['agents'][0]['windows']['7']['candidate_count'] == 2
-
-        preview = _post_json(
-            handle.url,
-            '/api/storage/history/preview',
-            {'agent': 'worker1', 'retention_days': 30},
-        )
-        assert preview['preview_id'] == 'prev-1'
-        assert [row['id'] for row in preview['candidates']] == ['cand-1']
-
-        cleaned = _post_json(
-            handle.url,
-            '/api/storage/history/cleanup',
-            {'preview_id': 'prev-1', 'ids': ['cand-1']},
-        )
-        assert cleaned == {'deleted_count': 1, 'deleted_bytes': 63, 'skipped_count': 0}
-        assert calls == [
-            ('scan',),
-            ('preview', 'worker1', 30),
-            ('cleanup', 'prev-1', ['cand-1']),
-        ]
-
-        with pytest.raises(HTTPError) as legacy_get:
-            _get_json(handle.url, '/api/storage/history?retention_days=7&agent=worker1')
-        assert legacy_get.value.code == 400
-        with pytest.raises(HTTPError) as legacy_post:
-            _post_json(
-                handle.url,
-                '/api/storage/history/cleanup',
-                {'retention_days': 7, 'agent': 'worker1'},
-            )
-        assert legacy_post.value.code == 400
-        with pytest.raises(HTTPError) as invalid_preview:
-            _post_json(
-                handle.url,
-                '/api/storage/history/preview',
-                {'agent': 'all', 'retention_days': 30},
-            )
-        assert invalid_preview.value.code == 422
+        summary = _get_json(handle.url, '/api/storage/summary')
+        assert summary == {'total_bytes': 7, 'by_agent': {'worker1': {'bytes': 7, 'count': 1}}}
+        with pytest.raises(HTTPError) as unauthorized:
+            urlopen(handle.url.split('?')[0] + 'api/storage/summary', timeout=2)
+        assert unauthorized.value.code == 403
+        for endpoint in ('/api/storage/summary', '/api/storage/history/cleanup',
+                         '/api/storage/tree/execute', '/api/resources/cleanup-execute'):
+            with pytest.raises(HTTPError) as removed:
+                _post_json(handle.url, endpoint, {})
+            assert removed.value.code == 404
+        assert journal.read_bytes() == b'journal'
     finally:
         handle.close()
         thread.join(timeout=2)

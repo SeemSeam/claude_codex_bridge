@@ -497,64 +497,6 @@ def render_doctor_resources(payload: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(lines)
 
 
-def render_cleanup_preview(payload: Mapping[str, object]) -> tuple[str, ...]:
-    def totals(row: Mapping[str, object]) -> str:
-        return ' '.join(f'{key}={_format_optional_int(row.get(key))}' for key in (
-            'candidate_count', 'logical_bytes', 'estimated_reclaimable_bytes',
-        ))
-
-    lines = [
-        'cleanup_preview: read-only; no files deleted',
-        f'coverage: {payload["coverage"]}',
-        f'blocked: {str(payload["blocked"]).lower()}',
-        f'total: {totals(payload)}',
-    ]
-    for name, row in _sorted_bucket_items(payload.get('by_category')):
-        lines.append(f'category: {_safe_reason_code(name)} {totals(row)}')
-    for key, label in (('errors_by_reason', 'error'), ('skipped_by_reason', 'skipped')):
-        for reason, count in _sorted_safe_error_items(payload.get(key)):
-            lines.append(f'{label}: reason={reason} count={_format_optional_int(count)}')
-    return tuple(lines)
-
-
-def render_cleanup_selection_review(payload: Mapping[str, object]) -> tuple[str, ...]:
-    categories = [
-        _safe_reason_code(item)
-        for item in (payload.get('categories') or ())
-        if isinstance(item, str)
-    ]
-    digest = _format_token(payload.get('digest'), default='unknown')
-    totals = ' '.join(
-        f'{key}={_format_optional_int(payload.get(key))}'
-        for key in ('candidate_count', 'logical_bytes', 'estimated_reclaimable_bytes')
-    )
-    return (
-        'cleanup_selection_review: read-only; no files deleted',
-        'scope: current_project',
-        f'categories: {",".join(categories) if categories else "none"}',
-        f'total: {totals}',
-        f'digest: {digest}',
-        'warning: confirmed deletion is irreversible and will not auto-retry on failure',
-        f'confirm: re-run with --select <category> and --confirm {digest}',
-    )
-
-
-def render_cleanup_selection_execute(payload: Mapping[str, object]) -> tuple[str, ...]:
-    categories = [
-        _safe_reason_code(item)
-        for item in (payload.get('categories') or ())
-        if isinstance(item, str)
-    ]
-    removed_count = _format_optional_int(payload.get('removed_count'))
-    return (
-        'cleanup_selection_execute: completed; deletion is irreversible',
-        'scope: current_project',
-        f'categories: {",".join(categories) if categories else "none"}',
-        f'removed_count: {removed_count}',
-        'note: no automatic retry is performed on failure',
-    )
-
-
 def _format_token(value: object, *, default: str) -> str:
     if not isinstance(value, str):
         return default
@@ -719,9 +661,6 @@ def _sorted_bucket_items(value: object) -> list[tuple[str, Mapping[str, object]]
 
 
 __all__ = [
-    'render_cleanup_preview',
-    'render_cleanup_selection_execute',
-    'render_cleanup_selection_review',
     'render_doctor',
     'render_doctor_resources',
     'render_doctor_storage',

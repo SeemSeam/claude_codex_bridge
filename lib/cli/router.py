@@ -94,11 +94,6 @@ def print_start_help(*, file=None) -> None:
                                     Run one worker/reviewer/orchestrator/round-checker round and write loop artifacts.
               ccb kill             Stop the current project's background runtime.
               ccb kill -f          Force cleanup project-owned runtime residue.
-              ccb cleanup --dry-run [--json]  Preview project cache cleanup without deleting anything.
-              ccb cleanup --select <category>... --dry-run [--json]
-                                    Review selected cache categories and emit a confirmation digest.
-              ccb cleanup --select <category>... --confirm <digest> [--json]
-                                    Irreversibly delete reviewed cache categories for the stopped project.
               ccb cleanup          Prune safe provider rebuildable caches after ccbd is stopped.
               ccb cleanup --legacy-provider-caches
                                     Also remove caches for project roots that no longer exist.
@@ -374,19 +369,8 @@ _COMMAND_HELP = {
     """,
     "cleanup": """
         usage: ccb cleanup [--legacy-provider-caches]
-               ccb cleanup --dry-run [--json]
-               ccb cleanup --select <category>... --dry-run [--json]
-               ccb cleanup --select <category>... --confirm <digest> [--json]
 
         Storage cleanup:
-          ccb cleanup --dry-run [--json]
-                        Preview candidates and blockers only. Cannot be combined with legacy cleanup.
-          ccb cleanup --select <category>... --dry-run [--json]
-                        Review selected cache categories for the stopped current project and print a confirmation digest.
-                        Repeat --select once per category: claude_tool_cache, gemini_tool_cache,
-                        claude_version_cache, pane_crash_log. Selection never includes legacy cleanup.
-          ccb cleanup --select <category>... --confirm <digest> [--json]
-                        Irreversibly delete the reviewed categories after matching the digest; no auto-retry on failure.
           ccb cleanup   Prune safe rebuildable caches for the stopped current project.
           ccb cleanup --legacy-provider-caches
                         Also remove legacy provider caches whose recorded project roots no longer exist.

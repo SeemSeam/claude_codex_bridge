@@ -249,9 +249,8 @@ def _resolve(project_root: Path) -> ResourceProject | None:
 
 
 def _runtime_identity(project: ResourceProject) -> tuple[int, int] | None:
-    from .agent_history_guards import effective_runtime_root
-
-    return _dir_identity(effective_runtime_root(project))
+    root = next((path for kind, path in project.roots if kind == 'runtime'), project.ccb_dir)
+    return _dir_identity(Path(root))
 
 
 def _project_label(name: object, fallback: str) -> str:

@@ -74,7 +74,6 @@ def _server(tmp_path: Path, context, **kwargs):
         asset_path=page,
         token=_TOKEN,
         idle_timeout_s=5.0,
-        reload_action=kwargs.pop('reload_action', lambda _dry_run: {'status': 'unused'}),
         **kwargs,
     )
     thread = threading.Thread(target=handle.serve_forever, daemon=True)
@@ -570,17 +569,16 @@ def test_apply_refuses_a_residency_switch_over_retained_worker_session_before_wr
     with _server(tmp_path, _context(project_root, paths)) as handle:
         _, config = _call(handle, '/api/config')
         for candidate in (_AUTO_CONFIG, raw_toml_switch):
-            for mode in ('save', 'hot_reload'):
-                status, body = _apply(handle, candidate, config['digest'], mode)
-                assert status == 409, body
-                assert body['status'] == 'blocked'
-                assert body['error'] == 'residency_switch_unsafe'
-                assert body['reasons'] == {'coder': reason}
-                assert 'coder' in body['detail'] and str(project_root) not in body['detail']
-                if reason not in {'evidence_symlink', 'evidence_unprovable'}:
-                    # The advice never claims a restart or a clean stop releases the session.
-                    assert 'configure a new agent' in body['detail']
-                    assert 'wake' not in body['detail']
+            status, body = _apply(handle, candidate, config['digest'], 'save')
+            assert status == 409, body
+            assert body['status'] == 'blocked'
+            assert body['error'] == 'residency_switch_unsafe'
+            assert body['reasons'] == {'coder': reason}
+            assert 'coder' in body['detail'] and str(project_root) not in body['detail']
+            if reason not in {'evidence_symlink', 'evidence_unprovable'}:
+                # The advice never claims a restart or a clean stop releases the session.
+                assert 'configure a new agent' in body['detail']
+                assert 'wake' not in body['detail']
         assert config_path.read_text(encoding='utf-8') == _ALWAYS_CONFIG
         assert not any(path.name.startswith('ccb.config.bak') for path in config_path.parent.iterdir())
 
@@ -622,7 +620,7 @@ def test_apply_without_evidence_blocks_no_mode_switch(tmp_path: Path, monkeypatc
     assert 'default_mode = "ondemand"' in config_path.read_text(encoding='utf-8')
 
 
-def test_timing_change_under_a_worker_mode_is_restart_bound_for_hot_reload(
+def test_timing_change_under_a_worker_mode_is_restart_bound_for_save(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _isolate_home(monkeypatch, tmp_path)
@@ -631,47 +629,34 @@ def test_timing_change_under_a_worker_mode_is_restart_bound_for_hot_reload(
     agent_dir.mkdir(parents=True)
     # Retained evidence only refuses a mode switch, never a threshold change.
     (agent_dir / 'hibernation.json').write_text('{}', encoding='utf-8')
-    reload_calls: list[bool] = []
 
-    def reload_action(dry_run: bool) -> dict[str, object]:
-        reload_calls.append(dry_run)
-        return {'status': 'ok', 'plan_class': 'no_change', 'future_safe_to_apply': True, 'operations': []}
-
-    with _server(tmp_path, _context(project_root, paths), reload_action=reload_action) as handle:
+    with _server(tmp_path, _context(project_root, paths)) as handle:
         _, config = _call(handle, '/api/config')
         status, body = _apply(handle, _AUTO_CONFIG.replace('[residency]\n', '[residency]\nidle_s = 60\n'),
-                              config['digest'], 'hot_reload')
+                              config['digest'], 'save')
     assert status == 200, body
-    assert body['status'] == 'restart_required'
-    assert body['affected_agents'] == ['coder']
+    assert body['status'] == 'saved'
+    assert body['restart_required'] is True
     assert body['residency_changed_agents'] == ['coder']
-    assert reload_calls == [True]
+    assert 'coder' in body['restart_intent']['affected_agents']
     assert 'idle_s = 60' in (project_root / '.ccb' / 'ccb.config').read_text(encoding='utf-8')
     assert (agent_dir / 'hibernation.json').read_text(encoding='utf-8') == '{}'
 
 
-def test_hot_reload_that_only_drops_the_retired_threshold_reloads_without_restart(
+def test_dropping_the_retired_threshold_saves_without_residency_restart_agents(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _isolate_home(monkeypatch, tmp_path)
     project_root, paths = _project(tmp_path, _AUTO_CONFIG + 'min_resident_s = 900\n')
-    reload_calls: list[bool] = []
 
-    def reload_action(dry_run: bool) -> dict[str, object]:
-        reload_calls.append(dry_run)
-        return (
-            {'status': 'ok', 'plan_class': 'no_change', 'future_safe_to_apply': True, 'operations': []}
-            if dry_run
-            else {'status': 'published'}
-        )
-
-    with _server(tmp_path, _context(project_root, paths), reload_action=reload_action) as handle:
+    with _server(tmp_path, _context(project_root, paths)) as handle:
         _, config = _call(handle, '/api/config')
-        status, body = _apply(handle, _AUTO_CONFIG, config['digest'], 'hot_reload')
+        status, body = _apply(handle, _AUTO_CONFIG, config['digest'], 'save')
     assert status == 200, body
-    assert body['status'] == 'reloaded'
+    assert body['status'] == 'saved'
+    assert body['restart_required'] is True
     assert body['residency_changed_agents'] == []
-    assert reload_calls == [True, False]
+    assert body['restart_intent']['affected_agents'] == []
     saved = (project_root / '.ccb' / 'ccb.config').read_text(encoding='utf-8')
     assert 'min_resident_s' not in saved and 'default_mode = "auto"' in saved
 
@@ -844,8 +829,42 @@ def test_apply_with_an_unreadable_current_config_treats_every_new_worker_as_a_sw
             config_path=config_path,
             project_root=project_root,
             path_layout=paths,
-            reload_action=lambda _dry_run: {'status': 'unused'},
             mutation_lock=threading.Lock(),
         )
         assert status == 409 and body['reasons'] == {'coder': 'hibernation_record'}, body
     assert config_path.read_text(encoding='utf-8') == broken
+
+
+def test_apply_fails_closed_over_a_moved_ordinary_record_when_evidence_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_home(monkeypatch, tmp_path)
+    project_root, paths = _project(
+        tmp_path, 'version = 2\nentry_window = "main"\n\n[windows]\nmain = "coder:pi, reviewer:pi"\n',
+    )
+    config_path = project_root / '.ccb' / 'ccb.config'
+    digest = hashlib.sha256(config_path.read_bytes()).hexdigest()
+    # The reviewer record moves (an env entry), while the effective mode stays: an ordinary
+    # record move. A symlink where the reviewer's session records are expected leaves the
+    # evidence unreadable, so nothing may be assumed absent and the move is refused too.
+    paths.agents_dir.mkdir(parents=True)
+    elsewhere = tmp_path / 'reviewer-session-elsewhere'
+    elsewhere.mkdir()
+    os.symlink(elsewhere, paths.agent_dir('reviewer'))
+    candidate = 'version = 2\nentry_window = "main"\n\n[windows]\nmain = "coder:pi, reviewer:pi"\n\n[agents.reviewer.env]\nFOO = "bar"\n'
+
+    status, body = config_ui_module._apply_candidate(
+        {'text': candidate, 'expected_digest': digest, 'mode': 'save'},
+        config_path=config_path,
+        project_root=project_root,
+        path_layout=paths,
+        mutation_lock=threading.Lock(),
+    )
+
+    assert status == 409, body
+    assert body['status'] == 'blocked'
+    assert body['error'] == 'residency_switch_unsafe'
+    assert body['reasons'] == {'reviewer': 'evidence_symlink'}, body
+    assert config_path.read_text(encoding='utf-8') == (
+        'version = 2\nentry_window = "main"\n\n[windows]\nmain = "coder:pi, reviewer:pi"\n'
+    )

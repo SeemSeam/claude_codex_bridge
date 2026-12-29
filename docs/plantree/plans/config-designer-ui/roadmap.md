@@ -1,6 +1,25 @@
 # Config Designer UI Roadmap
 
-Date: 2026-07-13
+Date: 2026-12-29
+
+## Current Scope
+
+- Keep the managed residency runtime, project defaults, per-Agent mode overrides,
+  and status, sleep, and wake controls in Config UI.
+- Config UI Storage reads the current project's logical file sizes and shows a
+  total and per-Agent breakdown. Read-only allocated storage and memory reports
+  remain available.
+- The December 2026 online cleanup proposal is superseded. Remove the panel
+  archive, retention, reminder, and deletion flows, and the unpublished CLI
+  cleanup review and selection routes. Keep the published maintenance contract.
+- Config UI saves the reviewed configuration for the next start. The hot-reload
+  notes below describe previous versions.
+
+The worktree passed 713 focused Config UI, resource-accounting, and residency
+tests. Chrome exercised the source wrapper, the sleep policy editor and status
+request, Storage refresh, and the configuration review and save flow.
+With a private socket root, the same Codex lifecycle test stayed at
+`accepted` on both the parent revision and this worktree.
 
 ## Done
 

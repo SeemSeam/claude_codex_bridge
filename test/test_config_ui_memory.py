@@ -49,9 +49,12 @@ def _http_request(
     *,
     method: str = 'GET',
     payload: dict[str, object] | None = None,
+    body: bytes | None = None,
     token: str | None = None,
     include_token: bool = True,
     raw_query_suffix: str = '',
+    headers: dict[str, str] | None = None,
+    include_json_content_type: bool = True,
 ) -> tuple[int, dict[str, str], bytes]:
     parsed = urlparse(base_url)
     effective_token = parse_qs(parsed.query)['token'][0] if token is None else token
@@ -64,9 +67,13 @@ def _http_request(
     if query_parts:
         separator = '&' if '?' in url else '?'
         url = f'{url}{separator}{"&".join(query_parts)}'
-    data = None if payload is None else json.dumps(payload).encode('utf-8')
-    headers = {'Content-Type': 'application/json'} if data is not None else {}
-    request = Request(url, data=data, headers=headers, method=method)
+    data = body if body is not None else (None if payload is None else json.dumps(payload).encode('utf-8'))
+    request_headers = {'Origin': f'{parsed.scheme}://{parsed.netloc}'} if method == 'POST' else {}
+    if data is not None and include_json_content_type:
+        request_headers['Content-Type'] = 'application/json'
+    if headers:
+        request_headers.update(headers)
+    request = Request(url, data=data, headers=request_headers, method=method)
     try:
         with urlopen(request, timeout=3) as response:
             return response.status, dict(response.headers.items()), response.read()
@@ -131,7 +138,6 @@ def test_config_ui_memory_no_autoscan_and_bound_project_scope(
         asset_path=page,
         token='bound-memory-token',
         idle_timeout_s=3.0,
-        reload_action=lambda _dry_run: {'status': 'unused'},
     )
     thread = threading.Thread(target=handle.serve_forever, daemon=True)
     thread.start()
@@ -216,7 +222,6 @@ def test_config_ui_memory_untrusted_and_symlink_anchors_fail_closed(
         asset_path=page,
         token='untrusted-token',
         idle_timeout_s=2.0,
-        reload_action=lambda _dry_run: {'status': 'unused'},
     )
     thread = threading.Thread(target=handle.serve_forever, daemon=True)
     thread.start()
@@ -255,7 +260,6 @@ def test_config_ui_memory_untrusted_and_symlink_anchors_fail_closed(
         asset_path=page,
         token='symlink-token',
         idle_timeout_s=2.0,
-        reload_action=lambda _dry_run: {'status': 'unused'},
     )
     thread_sym = threading.Thread(target=handle_sym.serve_forever, daemon=True)
     thread_sym.start()
@@ -290,7 +294,6 @@ def test_config_ui_memory_auth_query_and_method_guards(tmp_path: Path) -> None:
         asset_path=page,
         token='memory-secret-token',
         idle_timeout_s=2.0,
-        reload_action=lambda _dry_run: {'status': 'unused'},
         memory_scan_action=_recording_memory,
     )
     thread = threading.Thread(target=handle.serve_forever, daemon=True)
@@ -367,14 +370,10 @@ def test_config_ui_memory_dedicated_lock_blocks_reentry_and_stays_independent(
     memory_release = threading.Event()
     allocated_entered = threading.Event()
     allocated_release = threading.Event()
-    history_entered = threading.Event()
-    history_release = threading.Event()
-    reload_entered = threading.Event()
-    reload_release = threading.Event()
 
-    block_flags = {'memory': True, 'allocated': False, 'history': False, 'reload': False}
+    block_flags = {'memory': True, 'allocated': False}
     fail_next_memory = {'fail': False}
-    counts = {'memory': 0, 'allocated': 0, 'history': 0, 'reload': 0}
+    counts = {'memory': 0, 'allocated': 0}
 
     def _memory_action() -> dict[str, object]:
         counts['memory'] += 1
@@ -393,27 +392,6 @@ def test_config_ui_memory_dedicated_lock_blocks_reentry_and_stays_independent(
             assert allocated_release.wait(timeout=3.0)
         return {'schema_version': 1, 'report': 'storage_allocated'}
 
-    class _LockHistoryManager:
-        def scan(self) -> dict[str, object]:
-            counts['history'] += 1
-            if block_flags['history']:
-                history_entered.set()
-                assert history_release.wait(timeout=3.0)
-            return {'coverage': 'complete', 'generated_at': '2026-12-14T00:00:00Z', 'errors_by_reason': {}, 'agents': []}
-
-        def preview(self, agent: str, retention_days: int) -> dict[str, object]:
-            return {'preview_id': 'p1', 'agent': agent, 'retention_days': retention_days, 'candidates': [], 'has_more': False}
-
-        def cleanup(self, _preview_id: str, ids: list[str]) -> dict[str, object]:
-            return {'deleted_count': len(ids), 'deleted_bytes': 0, 'skipped_count': 0}
-
-    def _reload_action(_dry_run: bool) -> dict[str, object]:
-        counts['reload'] += 1
-        if block_flags['reload']:
-            reload_entered.set()
-            assert reload_release.wait(timeout=3.0)
-        return {'status': 'ok'}
-
     page = tmp_path / 'index.html'
     page.write_text('<!doctype html><title>memory-locks</title>', encoding='utf-8')
     handle = prepare_config_ui(
@@ -422,8 +400,6 @@ def test_config_ui_memory_dedicated_lock_blocks_reentry_and_stays_independent(
         asset_path=page,
         token='memory-lock-token',
         idle_timeout_s=3.0,
-        reload_action=_reload_action,
-        history_manager=_LockHistoryManager(),
         allocated_scan_action=_allocated_action,
         memory_scan_action=_memory_action,
     )
@@ -431,7 +407,7 @@ def test_config_ui_memory_dedicated_lock_blocks_reentry_and_stays_independent(
     server_thread.start()
 
     try:
-        # 1. In-flight memory scan blocks re-entrant memory scan (409), NOT allocated/history/reload
+        # 1. In-flight memory scan blocks re-entrant memory scan (409), while allocated storage remains available
         first_memory_result: list[tuple[int, dict[str, str], dict[str, object]]] = []
         t_mem = threading.Thread(
             target=lambda: first_memory_result.append(_json_request(handle.url, '/api/resources/memory'))
@@ -446,21 +422,19 @@ def test_config_ui_memory_dedicated_lock_blocks_reentry_and_stays_independent(
 
         status_alloc, _, _ = _json_request(handle.url, '/api/storage/allocated')
         assert status_alloc == 200
-        status_hist, _, _ = _json_request(handle.url, '/api/storage/history')
-        assert status_hist == 200
-        status_reload, _, _ = _json_request(
+        status_validate, _, _ = _json_request(
             handle.url,
-            '/api/reload',
+            '/api/validate',
             method='POST',
-            payload={'dry_run': True, 'expected_digest': None},
+            payload={'text': 'version = 2\n\n[windows]\nmain = "demo:claude"\n'},
         )
-        assert status_reload == 200
+        assert status_validate == 200
 
         memory_release.set()
         t_mem.join(timeout=2.0)
         assert first_memory_result[0][0] == 200
 
-        # 2. Reverse independence: blocked allocated, history, and reload do NOT block memory scan
+        # 2. Reverse independence: an allocated scan leaves memory sampling available
         block_flags['memory'] = False
 
         block_flags['allocated'] = True
@@ -477,41 +451,6 @@ def test_config_ui_memory_dedicated_lock_blocks_reentry_and_stays_independent(
         assert alloc_result[0][0] == 200
         block_flags['allocated'] = False
 
-        block_flags['history'] = True
-        hist_result: list[tuple[int, dict[str, str], dict[str, object]]] = []
-        t_hist = threading.Thread(
-            target=lambda: hist_result.append(_json_request(handle.url, '/api/storage/history'))
-        )
-        t_hist.start()
-        assert history_entered.wait(timeout=2.0)
-        status_mem_during_hist, _, _ = _json_request(handle.url, '/api/resources/memory')
-        assert status_mem_during_hist == 200
-        history_release.set()
-        t_hist.join(timeout=2.0)
-        assert hist_result[0][0] == 200
-        block_flags['history'] = False
-
-        block_flags['reload'] = True
-        reload_result: list[tuple[int, dict[str, str], dict[str, object]]] = []
-        t_reload = threading.Thread(
-            target=lambda: reload_result.append(
-                _json_request(
-                    handle.url,
-                    '/api/reload',
-                    method='POST',
-                    payload={'dry_run': True, 'expected_digest': None},
-                )
-            )
-        )
-        t_reload.start()
-        assert reload_entered.wait(timeout=2.0)
-        status_mem_during_reload, _, _ = _json_request(handle.url, '/api/resources/memory')
-        assert status_mem_during_reload == 200
-        reload_release.set()
-        t_reload.join(timeout=2.0)
-        assert reload_result[0][0] == 200
-        block_flags['reload'] = False
-
         # 3. Lock is cleanly released after an exception so subsequent scans succeed
         fail_next_memory['fail'] = True
         status_err, _, err_body = _json_request(handle.url, '/api/resources/memory')
@@ -523,8 +462,6 @@ def test_config_ui_memory_dedicated_lock_blocks_reentry_and_stays_independent(
     finally:
         memory_release.set()
         allocated_release.set()
-        history_release.set()
-        reload_release.set()
         handle.close()
         server_thread.join(timeout=2)
     assert not server_thread.is_alive()
@@ -563,7 +500,6 @@ def test_config_ui_memory_sanitizes_errors_and_never_leaks_sensitive_details(
         asset_path=page,
         token='sanitize-memory-token',
         idle_timeout_s=2.0,
-        reload_action=lambda _dry_run: {'status': 'unused'},
         memory_scan_action=_failing_memory,
     )
     thread = threading.Thread(target=handle.serve_forever, daemon=True)

@@ -18,9 +18,6 @@ from cli.phase2_runtime import (
 )
 from cli.phase2_services import build_phase2_dispatch_services
 from cli.render import (
-    render_cleanup_preview,
-    render_cleanup_selection_execute,
-    render_cleanup_selection_review,
     render_doctor_resources,
     render_doctor_storage_allocated,
     render_kill,
@@ -98,11 +95,6 @@ def maybe_handle_phase2(
         return _handle_doctor_storage_allocated(command, cwd=cwd, out=out, err=err)
     if _is_doctor_resources(command):
         return _handle_doctor_resources(command, cwd=cwd, out=out, err=err)
-    if command.kind == 'cleanup' and (command.selected_categories or command.confirm_digest is not None):
-        return _handle_cleanup_selection(command, cwd=cwd, out=out, err=err)
-    if command.kind == 'cleanup' and command.dry_run:
-        return _handle_cleanup_preview(command, cwd=cwd, out=out, err=err)
-
     try:
         try:
             context = _build_context(command, cwd=cwd, out=out)
@@ -134,80 +126,6 @@ def _command_requires_bootstrap_config(command) -> bool:
         'question',
         'reload',
     }
-
-
-def _handle_cleanup_preview(command, *, cwd: Path | None, out: TextIO, err: TextIO) -> int:
-    from resource_usage.cleanup_preview import preview_cleanup
-    from resource_usage.discovery import resolve_project
-
-    try:
-        payload = preview_cleanup(resolve_project(cwd or Path.cwd(), project=command.project))
-    except (ValueError, RuntimeError, OSError) as exc:
-        reason = 'invalid or unavailable project' if isinstance(exc, ValueError) else 'cleanup preview failed'
-        print(f'command_status: failed\nerror: {reason}', file=err)
-        return 1
-    if command.json_output:
-        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), file=out)
-    else:
-        write_lines(out, render_cleanup_preview(payload))
-    return 0
-
-
-_SELECTION_ERROR_CODES = frozenset({
-    'invalid_selection',
-    'blocked',
-    'stale',
-    'busy',
-    'unsupported',
-    'partial',
-    'error',
-})
-
-
-def _safe_selection_error_code(exc: Exception) -> str:
-    code = str(exc).strip()
-    return code if code in _SELECTION_ERROR_CODES else 'error'
-
-
-def _handle_cleanup_selection(command, *, cwd: Path | None, out: TextIO, err: TextIO) -> int:
-    from resource_usage.cleanup_selection import SelectionError, execute_selection, review_selection
-    from resource_usage.discovery import resolve_project
-
-    is_execute = command.confirm_digest is not None
-    try:
-        project = resolve_project(cwd or Path.cwd(), project=command.project)
-        categories = list(command.selected_categories)
-        if is_execute:
-            payload = execute_selection(project, categories, command.confirm_digest)
-        else:
-            payload = review_selection(project, categories)
-    except ValueError:
-        print('command_status: failed\nerror: invalid or unavailable project', file=err)
-        return 1
-    except SelectionError as exc:
-        reason = _safe_selection_error_code(exc)
-        lines = [
-            'command_status: failed',
-            f'error: {reason}',
-        ]
-        if reason == 'partial':
-            lines.append('note: deletion may be partially complete; do not auto-retry; re-run with --dry-run to review')
-        else:
-            lines.append('note: no automatic retry; re-run with --dry-run to review')
-        print('\n'.join(lines), file=err)
-        return 1
-    except (RuntimeError, OSError):
-        action = 'cleanup execution failed' if is_execute else 'cleanup review failed'
-        print(f'command_status: failed\nerror: {action}\nnote: no automatic retry', file=err)
-        return 1
-
-    if command.json_output:
-        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), file=out)
-    elif is_execute:
-        write_lines(out, render_cleanup_selection_execute(payload))
-    else:
-        write_lines(out, render_cleanup_selection_review(payload))
-    return 0
 
 
 def _explicit_scope(command, cwd):

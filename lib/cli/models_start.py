@@ -235,10 +235,6 @@ class ParsedCleanupCommand:
     project: str | None
     legacy_provider_caches: bool = False
     kind: str = 'cleanup'
-    dry_run: bool = False
-    json_output: bool = False
-    selected_categories: tuple[str, ...] = ()
-    confirm_digest: str | None = None
 
 
 @dataclass(frozen=True)

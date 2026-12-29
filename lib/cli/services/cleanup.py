@@ -4,20 +4,32 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import shutil
+import time
 
 from cli.services.daemon import inspect_daemon
 from provider_backends.claude.launcher_runtime.legacy_binary_cache import detach_legacy_claude_binary_cache
 from provider_execution.state_store import ExecutionStateStore
-from resource_usage.cleanup_preview import (
-    LEGACY_PROJECT_CACHE_PROVIDERS,
-    CleanupPlan,
-    plan_in_project_cleanup,
-)
 from storage.locks import file_lock
 from .legacy_provider_cache import cleanup_orphaned_legacy_provider_caches
 
 
 _PENDING_JOB_STATUSES = {'accepted', 'queued', 'running'}
+_SAFE_GEMINI_CACHE_RELS = (
+    Path('.npm') / '_cacache',
+    Path('.cache') / 'node-gyp',
+    Path('.cache') / 'vscode-ripgrep',
+)
+_SAFE_CLAUDE_CACHE_RELS = (
+    Path('.cache') / 'claude',
+    Path('.npm') / '_logs',
+    Path('.claude') / 'cache',
+    Path('.claude') / 'telemetry',
+    Path('.claude') / 'paste-cache',
+    Path('.claude') / 'plugins' / 'marketplaces',
+)
+_PANE_CRASH_LOG_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+_PANE_CRASH_LOG_MAX_KEEP_PER_RUNTIME = 50
+
 
 @dataclass(frozen=True)
 class CleanupAction:
@@ -48,33 +60,19 @@ class CleanupSummary:
 
 
 def cleanup_project_storage(context, command) -> CleanupSummary:
-    if bool(getattr(command, 'dry_run', False)):
-        raise RuntimeError('ccb cleanup --dry-run is preview-only and cannot execute')
-    if getattr(command, 'selected_categories', ()) or getattr(command, 'confirm_digest', None) is not None:
-        raise RuntimeError('selected cleanup cannot execute as full cleanup')
     with file_lock(context.paths.ccbd_dir / 'startup.lock'):
         _require_stopped_backend(context)
         _require_no_pending_jobs(context)
         actions: list[CleanupAction] = []
-        plan = _require_complete_plan(context.paths)
         skipped: list[CleanupSkipped] = []
-        _detach_legacy_claude_cache_links(
-            context.paths,
-            cache_roots=(context.paths.provider_external_cache_dir('claude'),),
-            actions=actions,
-        )
-        if actions:
-            # Detached external links no longer block retired project caches.
-            plan = _require_complete_plan(context.paths)
-        _execute_in_project_plan(context.paths, plan, actions=actions, skipped=skipped)
-        _cleanup_legacy_provider_cache_roots(
-            context.paths,
-            roots=(context.paths.external_provider_cache_root,),
-            actions=actions,
-            skipped=skipped,
-        )
+        _detach_legacy_claude_cache_links(context.paths, actions=actions)
+        _cleanup_claude_version_caches(context.paths, actions=actions, skipped=skipped)
+        _cleanup_claude_rebuildable_caches(context.paths, actions=actions, skipped=skipped)
+        _cleanup_gemini_rebuildable_caches(context.paths, actions=actions, skipped=skipped)
+        _cleanup_legacy_project_provider_caches(context.paths, actions=actions, skipped=skipped)
         if bool(getattr(command, 'legacy_provider_caches', False)):
             _cleanup_orphaned_legacy_provider_caches(context.paths, actions=actions, skipped=skipped)
+        _cleanup_pane_crash_logs(context.paths, actions=actions, skipped=skipped)
         return _cleanup_summary(
             context,
             actions=actions,
@@ -94,17 +92,9 @@ def cleanup_current_project_legacy_provider_caches(
         _require_no_pending_jobs(context)
         actions: list[CleanupAction] = []
         skipped: list[CleanupSkipped] = []
-        _detach_legacy_claude_cache_links(
+        _detach_legacy_claude_cache_links(context.paths, actions=actions)
+        _cleanup_legacy_project_provider_caches(
             context.paths,
-            cache_roots=(
-                context.paths.provider_external_cache_dir('claude'),
-                context.paths.shared_cache_dir / 'claude',
-            ),
-            actions=actions,
-        )
-        _cleanup_legacy_provider_cache_roots(
-            context.paths,
-            roots=(context.paths.external_provider_cache_root, context.paths.shared_cache_dir),
             actions=actions,
             skipped=skipped,
             measure_bytes=measure_bytes,
@@ -118,11 +108,12 @@ def cleanup_current_project_legacy_provider_caches(
 
 def current_project_legacy_provider_cache_present(layout) -> bool:
     for root in (layout.external_provider_cache_root, layout.shared_cache_dir):
-        for provider in LEGACY_PROJECT_CACHE_PROVIDERS:
+        for provider in ('claude', 'gemini'):
             candidate = root / provider
             if candidate.exists() or candidate.is_symlink():
                 return True
     return False
+
 
 def _cleanup_summary(
     context,
@@ -207,80 +198,214 @@ def _pending_job_count_in_file(path: Path) -> int:
     )
 
 
-def _require_complete_plan(layout) -> CleanupPlan:
-    plan = plan_in_project_cleanup(layout.runtime_state_root)
-    if plan.blocked or plan.errors:
-        raise RuntimeError('ccb cleanup refused: incomplete project cache inventory')
-    return plan
+def _cleanup_claude_version_caches(layout, *, actions: list[CleanupAction], skipped: list[CleanupSkipped]) -> None:
+    agents_dir = layout.agents_dir
+    if agents_dir.exists():
+        for home in sorted(agents_dir.glob('*/provider-state/claude/home')):
+            active_name = _current_claude_version_name(home)
+            versions_dir = home / '.local' / 'share' / 'claude' / 'versions'
+            _cleanup_one_claude_versions_dir(
+                versions_dir,
+                active_version_names={active_name} if active_name else set(),
+                actions=actions,
+                skipped=skipped,
+            )
 
 
-def _execute_in_project_plan(
-    layout,
-    plan: CleanupPlan,
+def _cleanup_one_claude_versions_dir(
+    versions_dir: Path,
     *,
+    active_version_names: set[str],
     actions: list[CleanupAction],
     skipped: list[CleanupSkipped],
 ) -> None:
-    for item in plan.skipped:
+    if versions_dir.is_symlink():
         skipped.append(
             CleanupSkipped(
-                provider=item.provider,
-                path=str(item.path),
-                reason=item.reason,
+                provider='claude',
+                path=str(versions_dir),
+                reason='versions_dir_is_symlink',
             )
         )
-    shared_claude_root = layout.shared_cache_dir / 'claude'
-    for candidate in plan.candidates:
-        if candidate.kind == 'legacy_cache_link':
-            if candidate.detach_home is None:
-                continue
-            result = detach_legacy_claude_binary_cache(
-                candidate.detach_home,
-                cache_roots=(shared_claude_root,),
+        return
+    if not versions_dir.is_dir():
+        return
+    version_paths = _claude_version_paths(versions_dir)
+    if not version_paths:
+        return
+    if not active_version_names:
+        skipped.append(
+            CleanupSkipped(
+                provider='claude',
+                path=str(versions_dir),
+                reason='current_version_symlink_unresolved',
             )
-            if result.get('status') != 'ok':
-                continue
-            actions.append(
-                CleanupAction(
-                    provider=candidate.provider,
-                    kind=candidate.kind,
-                    path=str(result.get('versions_dir') or candidate.path),
-                    bytes_removed=0,
-                    reason=candidate.reason,
-                )
-            )
+        )
+        return
+    _prune_claude_versions(
+        versions_dir,
+        version_paths,
+        active_version_names=active_version_names,
+        provider='claude',
+        reason='old_claude_version_cache',
+        actions=actions,
+        skipped=skipped,
+    )
+
+
+def _prune_claude_versions(
+    versions_dir: Path,
+    version_paths: list[Path],
+    *,
+    active_version_names: set[str],
+    provider: str,
+    reason: str,
+    actions: list[CleanupAction],
+    skipped: list[CleanupSkipped],
+) -> None:
+    keep = _claude_version_keep_paths(version_paths, active_version_names=active_version_names)
+    for path in version_paths:
+        if path in keep:
             continue
-        if candidate.kind == 'legacy_project_cache' and candidate.provider == 'claude':
-            if _managed_claude_cache_references(layout, candidate.path):
-                skipped.append(
-                    CleanupSkipped(
-                        provider='claude',
-                        path=str(candidate.path),
-                        reason='legacy_cache_still_referenced',
-                    )
-                )
-                continue
         _remove_tree(
-            candidate.path,
-            root=candidate.root,
-            provider=candidate.provider,
-            kind=candidate.kind,
-            reason=candidate.reason,
+            path,
+            root=versions_dir,
+            provider=provider,
+            kind='version_cache',
+            reason=reason,
             actions=actions,
             skipped=skipped,
         )
-    _remove_empty_dirs(layout.shared_cache_dir, stop_at=layout.shared_cache_dir.parent)
+
+
+def _claude_version_keep_paths(version_paths: list[Path], *, active_version_names: set[str]) -> set[Path]:
+    keep = {path for path in version_paths if path.name in active_version_names}
+    if not active_version_names:
+        return keep
+    rollback = _newest_version_path(path for path in version_paths if path not in keep)
+    if rollback is not None:
+        keep.add(rollback)
+    return keep
+
+
+def _current_claude_version_name(home: Path) -> str | None:
+    link = home / '.local' / 'bin' / 'claude'
+    try:
+        target = link.resolve(strict=True)
+    except Exception:
+        return None
+    versions_dir = home / '.local' / 'share' / 'claude' / 'versions'
+    if not _is_within(target, versions_dir):
+        return None
+    try:
+        relative = target.relative_to(versions_dir.resolve(strict=False))
+    except Exception:
+        return None
+    if not relative.parts:
+        return None
+    return relative.parts[0]
+
+
+def _claude_version_paths(versions_dir: Path) -> list[Path]:
+    try:
+        entries = sorted(versions_dir.iterdir(), key=lambda path: (_version_key(path.name), _safe_mtime(path), path.name))
+    except OSError:
+        return []
+    return [
+        path
+        for path in entries
+        if _looks_like_claude_version_name(path.name)
+        and (path.is_file() or path.is_dir())
+        and not path.is_symlink()
+        and _is_within(path, versions_dir)
+    ]
+
+
+def _looks_like_claude_version_name(value: str) -> bool:
+    if not value or not value[0].isdigit():
+        return False
+    return all(item.isalnum() or item in {'.', '_', '-'} for item in value)
+
+
+def _newest_version_path(paths) -> Path | None:
+    candidates = list(paths)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: (_version_key(path.name), _safe_mtime(path), path.name))
+
+
+def _version_key(value: str) -> tuple[tuple[int, object], ...]:
+    parts: list[tuple[int, object]] = []
+    for item in value.replace('-', '.').split('.'):
+        if item.isdigit():
+            parts.append((1, int(item)))
+        else:
+            parts.append((0, item))
+    return tuple(parts)
+
+
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _cleanup_claude_rebuildable_caches(layout, *, actions: list[CleanupAction], skipped: list[CleanupSkipped]) -> None:
+    agents_dir = layout.agents_dir
+    if not agents_dir.exists():
+        return
+    for home in sorted(agents_dir.glob('*/provider-state/claude/home')):
+        if not home.is_dir() or home.is_symlink():
+            continue
+        for relative in _SAFE_CLAUDE_CACHE_RELS:
+            path = home / relative
+            if not path.exists():
+                continue
+            _remove_tree(
+                path,
+                root=home,
+                provider='claude',
+                kind='tool_cache',
+                reason='rebuildable_claude_cache',
+                actions=actions,
+                skipped=skipped,
+            )
+
+
+def _cleanup_gemini_rebuildable_caches(layout, *, actions: list[CleanupAction], skipped: list[CleanupSkipped]) -> None:
+    agents_dir = layout.agents_dir
+    if agents_dir.exists():
+        for home in sorted(agents_dir.glob('*/provider-state/gemini/home')):
+            if not home.is_dir() or home.is_symlink():
+                continue
+            for relative in _SAFE_GEMINI_CACHE_RELS:
+                path = home / relative
+                if not path.exists():
+                    continue
+                _remove_tree(
+                    path,
+                    root=home,
+                    provider='gemini',
+                    kind='tool_cache',
+                    reason='rebuildable_gemini_cache',
+                    actions=actions,
+                    skipped=skipped,
+                )
 
 
 def _detach_legacy_claude_cache_links(
     layout,
     *,
-    cache_roots: tuple[Path, ...],
     actions: list[CleanupAction],
 ) -> None:
     agents_dir = layout.agents_dir
     if not agents_dir.exists():
         return
+    cache_roots = (
+        layout.provider_external_cache_dir('claude'),
+        layout.shared_cache_dir / 'claude',
+    )
     for home in sorted(agents_dir.glob('*/provider-state/claude/home')):
         result = detach_legacy_claude_binary_cache(home, cache_roots=cache_roots)
         if result.get('status') != 'ok':
@@ -296,16 +421,19 @@ def _detach_legacy_claude_cache_links(
         )
 
 
-def _cleanup_legacy_provider_cache_roots(
+def _cleanup_legacy_project_provider_caches(
     layout,
     *,
-    roots: tuple[Path, ...],
     actions: list[CleanupAction],
     skipped: list[CleanupSkipped],
     measure_bytes: bool = True,
 ) -> None:
+    roots = (
+        layout.external_provider_cache_root,
+        layout.shared_cache_dir,
+    )
     for root in roots:
-        for provider in LEGACY_PROJECT_CACHE_PROVIDERS:
+        for provider in ('claude', 'gemini'):
             cache_dir = root / provider
             if not cache_dir.exists() and not cache_dir.is_symlink():
                 continue
@@ -329,11 +457,11 @@ def _cleanup_legacy_provider_cache_roots(
                 measure_bytes=measure_bytes,
             )
         _remove_empty_dirs(root, stop_at=root.parent)
-    if layout.external_provider_cache_root in roots:
-        _remove_empty_dirs(
-            layout.external_provider_cache_root.parent,
-            stop_at=layout.external_provider_cache_root.parent.parent,
-        )
+    _remove_empty_dirs(
+        layout.external_provider_cache_root.parent,
+        stop_at=layout.external_provider_cache_root.parent.parent,
+    )
+
 
 def _cleanup_orphaned_legacy_provider_caches(
     layout,
@@ -392,6 +520,45 @@ def _remove_empty_dirs(path: Path, *, stop_at: Path) -> None:
         except OSError:
             return
         current = current.parent
+
+
+def _cleanup_pane_crash_logs(layout, *, actions: list[CleanupAction], skipped: list[CleanupSkipped]) -> None:
+    agents_dir = layout.agents_dir
+    if not agents_dir.exists():
+        return
+    now = time.time()
+    for runtime_dir in sorted(agents_dir.glob('*/provider-runtime/*')):
+        if not runtime_dir.is_dir() or runtime_dir.is_symlink():
+            continue
+        logs = sorted(
+            (path for path in runtime_dir.glob('pane-crash-*.log') if path.is_file() and not path.is_symlink()),
+            key=lambda path: (_safe_mtime(path), path.name),
+            reverse=True,
+        )
+        for index, path in enumerate(logs):
+            age = now - _safe_mtime(path)
+            if index < _PANE_CRASH_LOG_MAX_KEEP_PER_RUNTIME and age < _PANE_CRASH_LOG_MAX_AGE_SECONDS:
+                continue
+            _remove_tree(
+                path,
+                root=runtime_dir,
+                provider=runtime_dir.name,
+                kind='crash_log',
+                reason='old_pane_crash_log',
+                actions=actions,
+                skipped=skipped,
+            )
+            reason_path = path.with_suffix('.reason.json')
+            if reason_path.is_file() and not reason_path.is_symlink():
+                _remove_tree(
+                    reason_path,
+                    root=runtime_dir,
+                    provider=runtime_dir.name,
+                    kind='crash_reason',
+                    reason='old_pane_crash_reason',
+                    actions=actions,
+                    skipped=skipped,
+                )
 
 
 def _remove_tree(

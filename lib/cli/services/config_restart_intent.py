@@ -125,6 +125,10 @@ def config_restart_required_for_inspection(context, inspection) -> bool:
     intent = load_config_restart_intent(context.paths)
     if intent is None or not _intent_targets_active_config(context.paths, intent):
         return False
+    # A panel save tracks what will load on the next start; it does not authorize
+    # a foreground invocation to stop an already-running project.
+    if intent.reason == 'active_config_saved':
+        return False
     lease = getattr(inspection, 'lease', None)
     if lease is None:
         return False
