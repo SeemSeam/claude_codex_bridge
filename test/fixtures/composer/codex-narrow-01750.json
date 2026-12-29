@@ -1,0 +1,67 @@
+{
+  "agents_hint": {
+    "text": "  performance at a lower cost.\n\n\u001b[38;5;244m────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────\n\u001b[39m  \u001b[38;5;223mfixture-model default\u001b[39m · \u001b[38;5;151m~/wor…\n\u001b[39m  \u001b[1m←\u001b[0m for agents\n",
+    "cursor_x": 2,
+    "cursor_y": 3
+  },
+  "clipped_placeholder": {
+    "text": "  lower cost.\n\n\u001b[38;5;244m──────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anythin\u001b[0m\n\u001b[38;5;244m──────────────────────────\n\u001b[39m  \u001b[38;5;223mfixture-model default\u001b[39m ·…\n  \u001b[1m←\u001b[0m for agents\n",
+    "cursor_x": 2,
+    "cursor_y": 3
+  },
+  "unclipped_status": {
+    "text": "  lower cost.\n\n\u001b[38;5;244m──────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anythin\u001b[0m\n\u001b[38;5;244m──────────────────────────\n\u001b[39m  \u001b[38;5;223mgpt-5.4 default\u001b[39m · \u001b[38;5;151m~/w/a\u001b[39m\n  \u001b[1m←\u001b[0m for agents\n",
+    "cursor_x": 2,
+    "cursor_y": 3
+  },
+  "warning_with_agents_hint": {
+    "text": "\u001b[2m  Worked for <1s • 10:34\u001b[0m\n\n\u001b[38;5;244m───────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m───────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mfixture-model default\u001b[39m · \u001b[38;5;151m~/workspace-with-a-long-proj…\n\u001b[39m  \u001b[1m←\u001b[0m for agents                ⚠ \u001b[38;5;179m1 warning\u001b[39m · \u001b[1mf2\u001b[0m to view\n",
+    "cursor_x": 2,
+    "cursor_y": 3
+  },
+  "compact_warning_with_agents_hint": {
+    "text": "\u001b[2m  Worked for <1s • 10:34\n\u001b[0m\n\u001b[38;5;244m────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anyth\u001b[0m\n\u001b[38;5;244m────────────────────────\n\u001b[39m  \u001b[38;5;223mfixture-model default…\n\u001b[39m  \u001b[1m←\u001b[0m for agents ⚠ \u001b[38;5;179m1\u001b[39m · \u001b[1mf2\u001b[0m\n",
+    "cursor_x": 2,
+    "cursor_y": 3
+  },
+  "warning_only_hint": {
+    "text": "  • 10:34\u001b[0m\n\n\u001b[38;5;244m────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to \u001b[0m\n\u001b[38;5;244m────────────────\n\u001b[39m  \u001b[38;5;223mfixture-model…\n\u001b[39m            ⚠ \u001b[38;5;179m1\u001b[39m\n",
+    "cursor_x": 2,
+    "cursor_y": 3
+  },
+  "context_only_hint": {
+    "text": "  at a lower cost.\n\n\u001b[38;5;244m────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anyth\u001b[0m\n\u001b[38;5;244m────────────────────────\n\u001b[39m     100% context left\n",
+    "cursor_x": 2,
+    "cursor_y": 3
+  },
+  "agents_only_hint": {
+    "text": "  cost.\n\n\u001b[38;5;244m───────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to\u001b[0m\n\u001b[38;5;244m───────────────\n\u001b[39m  \u001b[1m←\u001b[0m for agents\n",
+    "cursor_x": 2,
+    "cursor_y": 3
+  },
+  "missing_hint": {
+    "text": "  cost.\n\n\u001b[38;5;244m──────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex t\u001b[0m\n\u001b[38;5;244m──────────────\n\u001b[39m  \u001b[38;5;223mgpt-5.4\u001b[39m\n  \u001b[38;5;223mdefault\u001b[39m · \u001b[38;5;151m~…\n",
+    "cursor_x": 2,
+    "cursor_y": 3
+  },
+  "draft_matching_prefix": {
+    "text": "\u001b[2m  Worked for <1s • 10:34\n\u001b[0m\n\u001b[38;5;244m────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m Ask Codex to do anyth\n\n\u001b[38;5;244m────────────────────────\n\u001b[39m  \u001b[38;5;223mfixture-model default…\n\u001b[39m               ⚠ \u001b[38;5;179m1\u001b[39m · \u001b[1mf2\u001b[0m\n",
+    "cursor_x": 2,
+    "cursor_y": 3
+  },
+  "slash_menu": {
+    "text": "                \u001b[2myour IDE\n\u001b[0m  /permissions  \u001b[2mchoose\u001b[0m\n\u001b[38;5;244m────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m /\n\u001b[38;5;244m────────────────────────\n\u001b[39m  \u001b[38;5;223mfixture-model default…\n",
+    "cursor_x": 3,
+    "cursor_y": 3
+  },
+  "model_picker": {
+    "text": "\n\u001b[38;5;244m────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m /model\n\n\u001b[38;5;244m────────────────────────\n\u001b[39m  \u001b[38;5;223mgpt-5.4 default\u001b[39m · \u001b[38;5;151m~/w/\n\u001b[39m  \u001b[38;5;151ma\u001b[39m\n",
+    "cursor_x": 2,
+    "cursor_y": 3
+  },
+  "agents_picker": {
+    "text": "\n\n\n  \u001b[1m?\u001b[0m help · \u001b[1mesc\u001b[0m back …\n",
+    "cursor_x": 21,
+    "cursor_y": 3
+  }
+}

@@ -1,4 +1,4 @@
-"""Replay Codex 0.174.0 captures from tmux without a terminal palette."""
+"""Replay bordered Codex composer captures from tmux."""
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +10,7 @@ from provider_execution.draft_observation import inspect_screen
 
 
 CAPTURE = json.loads((Path(__file__).parent / 'fixtures/composer/codex-bordered-01740.json').read_text())
+NARROW_CAPTURES = json.loads((Path(__file__).parent / 'fixtures/composer/codex-narrow-01750.json').read_text())
 
 
 def observe(screen):
@@ -60,3 +61,41 @@ def test_bordered_composer_protects_unqualified_input(change):
         rows.insert(0, '• Working (5s • esc to interrupt)')
         cursor_y += 1
     assert observe({'text': '\n'.join(rows), 'cursor_y': cursor_y, 'cursor_x': cursor_x}).state == 'unknown'
+
+
+@pytest.mark.parametrize('capture', [
+    'agents_hint', 'clipped_placeholder', 'unclipped_status', 'warning_with_agents_hint',
+    'compact_warning_with_agents_hint', 'warning_only_hint', 'context_only_hint', 'agents_only_hint',
+])
+def test_native_narrow_composer_releases_guard(capture):
+    screen = NARROW_CAPTURES[capture]
+    backend = SimpleNamespace(capture_composer=lambda _: {**screen, 'binding': 'pane'})
+    state = {'draft_guard_enabled': True, 'backend': backend, 'pane_id': '%1'}
+    assert allow_submission_send('codex', state)
+    assert state['draft_guard_reason'] == 'codex_placeholder'
+
+
+@pytest.mark.parametrize('capture', [
+    'missing_hint', 'draft_matching_prefix', 'slash_menu', 'model_picker', 'agents_picker',
+])
+def test_native_narrow_composer_holds_draft_or_unknown_input(capture):
+    assert observe(NARROW_CAPTURES[capture]).state == 'unknown'
+
+
+@pytest.mark.parametrize(('row_offset', 'replacement'), [
+    (-2, '• Working (5s • esc to interrupt)'),
+    (-1, '─' * 23),
+    (0, '› Ask Codex to do anyth'),
+    (0, '› \x1b[2mAsk Codex to do any\x1b[0m'),
+    (1, '  [Image #1]'),
+    (2, '  Choose a setting'),
+    (3, '  ← for agents · Enter to confirm'),
+    (3, '  ← for agents NORMAL'),
+    (4, '  Press Enter to confirm'),
+])
+def test_narrow_placeholder_requires_native_style_and_layout(row_offset, replacement):
+    screen = NARROW_CAPTURES['compact_warning_with_agents_hint']
+    rows = screen['text'].splitlines()
+    row = screen['cursor_y'] + row_offset
+    rows[row:row + 1] = [replacement]
+    assert observe({**screen, 'text': '\n'.join(rows)}).state == 'unknown'

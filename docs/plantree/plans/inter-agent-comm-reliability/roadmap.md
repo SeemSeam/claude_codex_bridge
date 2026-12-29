@@ -2,7 +2,17 @@
 
 Date: 2026-06-14
 
-Last updated: 2026-12-06
+Last updated: 2026-12-29
+
+## Codex 0.175.0 narrow-pane delivery
+
+2026-12-29: The draft guard recognizes the compact footer and clipped dim
+placeholder in the bordered composer. Captured fixtures cover warning and
+context hints, matching draft text, and menus. With real Codex in isolated
+tmux side splits and a loopback model, four queued asks ran once each at 32
+or 24 columns. Clearing a manual draft released the original queued ask at
+24 columns with the status line enabled and disabled. The related suite
+passed 622 tests.
 
 ## Codex 0.174.0 composer compatibility
 
