@@ -246,7 +246,7 @@ Pour la configuration courante du projet, utilisez le panneau **⚙ Paramètres*
 - WeChat: `seemseam-com`
 
 <p align="center">
-  <img src="../assets/weixin.png?v=4bf9928e" alt="Groupe WeChat" width="240">
+  <img src="../assets/weixin.png?v=7e9d0150" alt="Groupe WeChat" width="240">
 </p>
 
 <a id="community"></a>

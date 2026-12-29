@@ -246,7 +246,7 @@ Para la configuración normal del proyecto, usa el panel **⚙ Configuración**.
 - WeChat: `seemseam-com`
 
 <p align="center">
-  <img src="../assets/weixin.png?v=4bf9928e" alt="Grupo WeChat" width="240">
+  <img src="../assets/weixin.png?v=7e9d0150" alt="Grupo WeChat" width="240">
 </p>
 
 <a id="community"></a>
