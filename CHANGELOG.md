@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v8.8.2 candidate (2026-12-30)
+
+- Add native-pane hibernation and restart migration on Linux tmux for Codex, Claude, Pi, OMP and OpenCode. Preserve the original session, visible pane and unsent drafts. [English / 中文](docs/releases/v8.8.2.md)
+- 在 Linux tmux 上为 Codex、Claude、Pi、OMP 和 OpenCode 加入原生窗格休眠及旧项目重启迁移，保留原会话、窗格画面和未发送草稿。[English / 中文](docs/releases/v8.8.2.md)
+
 ## v8.8.1 candidate (2026-12-29)
 
 - Allow an existing ordinary OMP Agent to hibernate and restore its native session in the same Linux tmux pane. [English / 中文](docs/releases/v8.8.1.md)

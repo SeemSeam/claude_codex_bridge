@@ -7,7 +7,7 @@ import 'package:open_filex/open_filex.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
-const ccbMobileDefaultVersion = '8.8.1+8080100';
+const ccbMobileDefaultVersion = '8.8.2+8080200';
 const ccbMobileDefaultApkDownloadUrl =
     'https://github.com/SeemSeam/claude_codex_bridge/releases/latest';
 const ccbMobileReleaseApiUrl =

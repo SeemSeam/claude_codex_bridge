@@ -1,7 +1,7 @@
 name: ccb_mobile
 description: Native mobile controller for server-side CCB tmux projects.
 publish_to: "none"
-version: 8.8.1+8080100
+version: 8.8.2+8080200
 
 environment:
   sdk: ">=3.9.0 <4.0.0"
