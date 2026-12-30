@@ -109,16 +109,13 @@ class ExecutionService(ExecutionServiceStateMixin):
         return allowed
 
     def draft_wait_snapshot(self, agent_name: str, job_id: str) -> dict:
-        """Cached pre-claim evidence only: observers must never inspect/clear input."""
-        from .draft_guard import WAIT_SECONDS
+        """Return the last pre-claim observation without touching the editor."""
         record = self._draft_guards.get(agent_name)
         if record is None or record[0] != job_id:
             return {}
         guard = record[1]
         return {'job_id': job_id, 'reason': guard.reason,
-                'wait_seconds': WAIT_SECONDS,
-                'elapsed_seconds': max(0.0, guard.clock() - guard.since) if guard.since is not None else None,
-                'clear_attempted': guard.clear_attempted}
+                'elapsed_seconds': max(0.0, guard.clock() - guard.since) if guard.since is not None else None}
 
     def delivery_wait_snapshot(self, agent_name: str, *, active_job_id: str | None,
                                queued_job_id: str | None) -> dict:

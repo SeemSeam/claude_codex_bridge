@@ -28,7 +28,7 @@ import subprocess
 from types import SimpleNamespace
 
 from agents.models import AgentState
-from ccbd import interactive_hibernation
+from ccbd import interactive_hibernation, interactive_hibernation_restart
 from ccbd.services.dispatcher_runtime.residency_runtime import managed, workers
 from storage.locks import file_lock
 from provider_core.pathing import session_filename_for_agent
@@ -90,7 +90,7 @@ def owned(dispatcher, agent_name: str) -> bool:
             or _owner(dispatcher, agent_name) is not None)
 
 
-def inspect(dispatcher, agent_name: str) -> SettledWorker | None:
+def inspect(dispatcher, agent_name: str, *, project_stop: bool = False) -> SettledWorker | None:
     """What ``settle`` would find, with nothing changed; ``None`` when no worker owns the agent's pane.
 
     Raises ``WorkerBusy`` wherever ``settle`` would and for the same reasons: the identity proof,
@@ -98,10 +98,11 @@ def inspect(dispatcher, agent_name: str) -> SettledWorker | None:
     checked here, before any worker is asked to close. Only ``status`` is sent, so a caller that
     must learn about every worker first can refuse without having touched any of them.
     """
-    return _run(dispatcher, agent_name, hibernate=False)
+    return _run(dispatcher, agent_name, hibernate=False, project_stop=project_stop)
 
 
-def settle(dispatcher, agent_name: str, *, defer_record_drop: bool = False) -> SettledWorker | None:
+def settle(dispatcher, agent_name: str, *, defer_record_drop: bool = False,
+           project_stop: bool = False) -> SettledWorker | None:
     """``None`` when no worker owns the agent's pane; otherwise the worker once it holds no child.
 
     Raises ``WorkerBusy`` for anything in between: a resident still processing, a
@@ -110,24 +111,33 @@ def settle(dispatcher, agent_name: str, *, defer_record_drop: bool = False) -> S
     With ``defer_record_drop`` the daemon record of the binding is kept and returned as
     ``SettledWorker.drop_record``, for a caller that destroys panes only once every worker settled.
     """
-    return _run(dispatcher, agent_name, hibernate=True, defer_record_drop=defer_record_drop)
+    return _run(dispatcher, agent_name, hibernate=True, defer_record_drop=defer_record_drop, project_stop=project_stop)
 
 
-def _run(dispatcher, agent_name: str, *, hibernate: bool, defer_record_drop: bool = False) -> SettledWorker | None:
+def _run(dispatcher, agent_name: str, *, hibernate: bool, defer_record_drop: bool = False,
+         project_stop: bool = False) -> SettledWorker | None:
     if interactive_hibernation.retained(getattr(dispatcher, '_layout', None), agent_name):
-        raise WorkerBusy('interactive_hibernation_active')
+        if not project_stop:
+            raise WorkerBusy('interactive_hibernation_active')
+        try:
+            checkpoint = interactive_hibernation_restart.inspect_sleep(dispatcher, agent_name)
+        except Exception as exc:
+            raise WorkerBusy(_reason(exc)) from exc
+        return SettledWorker(agent_name, 'interactive', 'hibernated', 0, 0, checkpoint, True)
     kind = _owner(dispatcher, agent_name)
     if kind is None:
         return None
     try:
-        return _attempt(dispatcher, agent_name, kind, hibernate=hibernate, defer_record_drop=defer_record_drop)
+        return _attempt(dispatcher, agent_name, kind, hibernate=hibernate, defer_record_drop=defer_record_drop,
+                        project_stop=project_stop)
     except WorkerUnproven:
         if _pane_absent(dispatcher, agent_name):
             return None
         raise
 
 
-def launch_past_worker(dispatcher, agent_name: str, launch, *, placeholder: Callable[[str, str], bool] | None = None):
+def launch_past_worker(dispatcher, agent_name: str, launch, *, placeholder: Callable[[str, str], bool] | None = None,
+                       retained_pane=None, native_launch=None):
     """Run ``launch``, which replaces the agent's pane, behind a settled worker.
 
     The slow part, a cooperative hibernation, runs first and outside the
@@ -143,9 +153,41 @@ def launch_past_worker(dispatcher, agent_name: str, launch, *, placeholder: Call
     records say a graceful stop retired that worker (:func:`_replaced_placeholder`);
     a pane tmux does not list releases the worker as before, and every other case
     refuses as it always did.
+
+    ``retained_pane`` supplies the destination and slot proof when a sealed
+    interactive pane must be reattached without starting its provider.
     """
+    if native_launch is not None:
+        from provider_backends.residency.native_pane import WORKER_HANDOFF_PROVIDERS
+        from provider_backends.residency.worker_handoff import handoff_path
+
+        provider = dispatcher._registry.spec_for(agent_name).provider
+        if provider in WORKER_HANDOFF_PROVIDERS and os.path.lexists(
+                handoff_path(dispatcher._layout, agent_name, provider)):
+            if retained_pane is None:
+                raise WorkerBusy('placeholder_unproven')
+            socket, pane, namespace_ref, prove = retained_pane
+            context, command, plan = native_launch
+            try:
+                migrated = interactive_hibernation_restart.restore_worker_sleep(
+                    dispatcher, agent_name, context=context, command=command, plan=plan,
+                    socket=socket, pane=pane, proves_pane=prove, namespace_ref=namespace_ref, list_panes=_panes,
+                )
+            except Exception as exc:
+                raise WorkerBusy(_reason(exc)) from exc
+            if migrated is not None:
+                return migrated
     if interactive_hibernation.retained(getattr(dispatcher, '_layout', None), agent_name):
-        raise WorkerBusy('interactive_hibernation_active')
+        if retained_pane is None:
+            raise WorkerBusy('interactive_hibernation_active')
+        socket, pane, namespace_ref, prove = retained_pane
+        try:
+            return interactive_hibernation_restart.restore_sleep(
+                dispatcher, agent_name, socket=socket, pane=pane,
+                proves_pane=prove, namespace_ref=namespace_ref, list_panes=_panes,
+            )
+        except Exception as exc:
+            raise WorkerBusy(_reason(exc)) from exc
     kind = None if dispatcher is None else _owner(dispatcher, agent_name)
     if kind is None:
         return launch()
@@ -154,7 +196,8 @@ def launch_past_worker(dispatcher, agent_name: str, launch, *, placeholder: Call
     except WorkerUnproven:
         if _pane_absent(dispatcher, agent_name):
             return launch()
-        if placeholder is None or not _replaced_placeholder(dispatcher, agent_name, kind, placeholder):
+        if placeholder is None or not _replaced_placeholder(
+                dispatcher, agent_name, kind, placeholder, native_takeover=native_launch is not None):
             raise
         return launch()
     with getattr(dispatcher, '_chain_transition_lock', None) or nullcontext():
@@ -189,7 +232,8 @@ def _owner(dispatcher, agent_name: str) -> str | None:
     return None
 
 
-def _attempt(dispatcher, agent_name: str, kind: str, *, hibernate: bool, defer_record_drop: bool = False) -> SettledWorker:
+def _attempt(dispatcher, agent_name: str, kind: str, *, hibernate: bool, defer_record_drop: bool = False,
+             project_stop: bool = False) -> SettledWorker:
     bind = workers.Binding if kind == 'omp' else managed.Binding
     try:
         b = bind(dispatcher, agent_name)
@@ -197,15 +241,20 @@ def _attempt(dispatcher, agent_name: str, kind: str, *, hibernate: bool, defer_r
         # Only a worker that could not be authenticated may turn out to have no pane at all.
         raise WorkerUnproven(_reason(exc)) from exc
     try:
-        settle_worker = _settle_omp if kind == 'omp' else _settle_managed
-        return settle_worker(dispatcher, agent_name, b, hibernate=hibernate, defer_record_drop=defer_record_drop)
+        if kind == 'omp':
+            return _settle_omp(dispatcher, agent_name, b, hibernate=hibernate,
+                               defer_record_drop=defer_record_drop, project_stop=project_stop)
+        return _settle_managed(dispatcher, agent_name, b, hibernate=hibernate,
+                               defer_record_drop=defer_record_drop, project_stop=project_stop)
     except WorkerBusy:
         raise
     except Exception as exc:
         raise WorkerBusy(_reason(exc)) from exc
 
 
-def _settle_managed(dispatcher, agent_name, b, *, hibernate: bool, defer_record_drop: bool) -> SettledWorker:
+def _settle_managed(dispatcher, agent_name, b, *, hibernate: bool, defer_record_drop: bool,
+                    project_stop: bool) -> SettledWorker:
+    provider = dispatcher._registry.spec_for(agent_name).provider
     status = managed.status_of(b, b.call('status'))
     checkpoint, hibernated = status['checkpoint'], False
     if status['child'] is not None:
@@ -221,16 +270,72 @@ def _settle_managed(dispatcher, agent_name, b, *, hibernate: bool, defer_record_
         raise workers.Blocked(status['phase'])
     _checkpoint, record = _owned_record(dispatcher, agent_name, b)  # proven this binding's before anything is closed
     if status['child'] is not None and hibernate:
-        b.call('sleep', before=status['probe'], born=status['born'], checkpoint=checkpoint)
+        slept = b.call('sleep', before=status['probe'], born=status['born'], checkpoint=checkpoint)
+        if project_stop and provider in {'pi', 'opencode', 'codex', 'claude'}:
+            workers.require(not slept.get('detail'), 'worker_processes_left')
         status = managed.status_of(b, b.call('status'))
         if status['child'] is not None or status['phase'] != 'hibernated' or status['checkpoint'] != checkpoint:
             raise workers.Blocked('sleep_not_confirmed')
         hibernated = True
-    return SettledWorker(agent_name, 'managed', status['phase'], b.pid, b.born, checkpoint, hibernated,
-                         _release_record(record if hibernate else None, deferred=defer_record_drop, identity=b.identity))
+    finish = None
+    if project_stop and provider in {'pi', 'opencode', 'codex', 'claude'} and status['phase'] == 'hibernated':
+        workers.require(status.get('detail') != 'processes_left', 'worker_processes_left')
+    if project_stop and defer_record_drop and hibernate and status['phase'] == 'hibernated':
+        finish = _managed_handoff(b, provider, status, record)
+    if finish is None:
+        finish = _release_record(record if hibernate else None, deferred=defer_record_drop, identity=b.identity)
+    return SettledWorker(agent_name, 'managed', status['phase'], b.pid, b.born, checkpoint, hibernated, finish)
 
 
-def _settle_omp(dispatcher, agent_name, b, *, hibernate: bool, defer_record_drop: bool) -> SettledWorker:
+def _managed_handoff(b, provider, status, record):
+    native_frame = provider == 'pi' and status.get('native_frame_retained') is True
+    mailbox_only = provider in {'pi', 'opencode', 'codex', 'claude'} and status.get('mailbox_only') is True
+    if not (native_frame or mailbox_only):
+        return None
+
+    from provider_backends.residency.worker_handoff import managed_guard
+
+    guarded = status['checkpoint']
+    managed_guard(b.state_dir, b.identity, guarded)
+    sealed = guarded
+    if provider == 'opencode':
+        from provider_backends.opencode.interactive_residency import checkpoint, terminal_supported
+        from provider_backends.residency.native_pane import NativeConflict
+
+        if not terminal_supported(b.d._registry.spec_for(b.name), workers._read(b.session)):
+            return None
+        workers.require(guarded.get('opencode_work_dir') == str(b.cwd), 'checkpoint_owner_changed')
+        try:
+            sealed = checkpoint(b.state_dir / 'data', b.cwd, guarded['session_id'])
+        except NativeConflict as exc:
+            if exc.reason == 'not_durable':
+                return None  # a fresh worker has no conversation to transfer
+            raise
+    if provider in {'codex', 'claude'}:
+        from provider_backends.residency.native_pane import NativeConflict
+
+        try:
+            if provider == 'codex':
+                from provider_backends.codex.interactive_residency import checkpoint
+
+                sealed = checkpoint(b.state_dir / 'home' / 'sessions', b.cwd, guarded['session_id'], guarded.get('path'))
+            else:
+                from provider_backends.claude.interactive_residency import checkpoint
+
+                sealed = checkpoint(b.state_dir / 'home' / '.claude' / 'projects', b.cwd,
+                                    guarded['session_id'], guarded['session_path'])
+                workers.require(sealed['revision'] == guarded['revision'], 'history_changed')
+        except NativeConflict as exc:
+            if exc.reason == 'not_durable':
+                return None
+            raise
+    finish = _seal_worker_handoff(b, provider, b.rt.workspace_path, sealed, record,
+                                  retain_screen=native_frame, guard_checkpoint=guarded)
+    workers.require(managed.status_of(b, b.call('status')) == status, 'checkpoint_conflict')
+    return finish
+
+
+def _settle_omp(dispatcher, agent_name, b, *, hibernate: bool, defer_record_drop: bool, project_stop: bool) -> SettledWorker:
     status = b.call('status')
     checkpoint, hibernated = None, False
     if status['phase'] == 'resident':
@@ -251,9 +356,53 @@ def _settle_omp(dispatcher, agent_name, b, *, hibernate: bool, defer_record_drop
     # transaction. The record of a binding whose pane is replaced is dropped instead: left behind, it
     # blocks the next launch.
     # What was merely inspected neither loses its record nor is handed a way to drop it.
-    return SettledWorker(agent_name, 'omp', 'hibernated' if hibernated else status['phase'], b.pid, b.born,
-                         checkpoint if hibernated else saved, hibernated,
-                         _release_record(record if hibernate else None, deferred=defer_record_drop, identity=b.identity))
+    phase = 'hibernated' if hibernated else status['phase']
+    sealed = checkpoint if hibernated else saved
+    if project_stop and defer_record_drop and hibernate and phase == 'hibernated':
+        sealed, finish = _seal_omp_handoff(b, sealed, record)
+    else:
+        finish = _release_record(record if hibernate else None, deferred=defer_record_drop, identity=b.identity)
+    return SettledWorker(agent_name, 'omp', phase, b.pid, b.born, sealed, hibernated, finish)
+
+
+def _seal_omp_handoff(b, checkpoint, record):
+    held = b.call('held')
+    sealed = held.get('checkpoint')
+    workers.require(held.get('phase') == 'hibernated' and isinstance(sealed, dict)
+                    and (checkpoint is None or checkpoint == sealed) and b.checkpoint(sealed) == sealed,
+                    'checkpoint_conflict')
+    finish = _seal_worker_handoff(b, 'omp', b.workspace, sealed, record)
+    workers.require(b.call('held') == held, 'checkpoint_conflict')
+    return sealed, finish
+
+
+def _seal_worker_handoff(b, provider, workspace, checkpoint, record, *, retain_screen=True,
+                         guard_checkpoint=None):
+    from provider_backends.residency.worker_handoff import handoff_path
+    from storage.atomic import atomic_write_json
+    from terminal_runtime.retained_frame import capture
+
+    path = handoff_path(b.layout, b.name, provider)
+    drop = _release_record(record, deferred=True, identity=b.identity)
+
+    def tmux(*args, strip=True):
+        answer = subprocess.check_output(
+            ['tmux', '-S', b.rt.tmux_socket_path, *args], timeout=PANE_QUERY_S, stderr=subprocess.DEVNULL,
+        ).decode('utf-8')
+        return answer.strip() if strip else answer
+
+    payload = dict(binding=b.identity, checkpoint=checkpoint, workspace=workspace,
+                   frame=capture(tmux, b.rt.pane_id, retain_screen=retain_screen), schema_version=1)
+    if guard_checkpoint is not None and guard_checkpoint != checkpoint:
+        payload['guard_checkpoint'] = guard_checkpoint
+
+    def finish():
+        # Only the completed namespace teardown retires the old worker binding.
+        atomic_write_json(path, payload)
+        if drop is not None:
+            drop()
+
+    return finish
 
 
 def _owned_record(dispatcher, agent_name: str, b) -> tuple[dict | None, Path | None]:
@@ -400,12 +549,8 @@ def _pane_absent(dispatcher, agent_name: str) -> bool:
     return dead == '1' or (bool(agent) and agent != agent_name)
 
 
-# What a graceful stop clears on an agent: with any of these still set, its worker was not retired.
-_STOPPED_UNBOUND = ('pane_id', 'active_pane_id', 'tmux_socket_path', 'tmux_socket_name', 'runtime_ref', 'session_ref',
-                    'session_file', 'runtime_pid', 'pid', 'runtime_root')
-
-
-def _replaced_placeholder(dispatcher, agent_name: str, kind: str, placeholder: Callable[[str, str], bool]) -> bool:
+def _replaced_placeholder(dispatcher, agent_name: str, kind: str, placeholder: Callable[[str, str], bool],
+                          *, native_takeover=False) -> bool:
     """A start's own placeholder sits where the pane of the agent's retired worker was.
 
     A graceful stop resets the agent and drops its checkpoint record once the namespace is gone,
@@ -425,10 +570,7 @@ def _replaced_placeholder(dispatcher, agent_name: str, kind: str, placeholder: C
     except Exception:
         return False
     signature = 'omp_worker_signature' if kind == 'omp' else 'ccb_worker_signature'
-    if not (provider and runtime is not None
-            and runtime.state == AgentState.STOPPED and runtime.desired_state == 'stopped'
-            and not any(getattr(runtime, field, None) for field in _STOPPED_UNBOUND)
-            and isinstance(record, dict) and record.get('active') is not False
+    if not (provider and runtime is not None and isinstance(record, dict) and record.get('active') is not False
             and record.get('agent_name') == agent_name
             and str(record.get('provider') or '').strip().lower() == provider
             and record.get('ccb_project_id') == layout.project_id
@@ -437,7 +579,13 @@ def _replaced_placeholder(dispatcher, agent_name: str, kind: str, placeholder: C
             and isinstance(record.get('tmux_socket_path'), str) and os.path.isabs(record['tmux_socket_path'])
             and not os.path.lexists(layout.agent_dir(agent_name) / 'hibernation.json')):
         return False
-    return bool(placeholder(record['tmux_socket_path'], record['pane_id']))
+    retired = (runtime.state == AgentState.STOPPED and runtime.desired_state == 'stopped'
+               and not any(getattr(runtime, field, None) for field in interactive_hibernation_restart.STOPPED_UNBOUND))
+    if not retired and native_takeover and provider == 'omp':
+        from agents.config_loader_runtime.residency_history import retired_omp_worker_stop
+
+        retired = retired_omp_worker_stop(layout, agent_name, record, runtime.to_record())
+    return retired and bool(placeholder(record['tmux_socket_path'], record['pane_id']))
 
 
 def _reason(exc: Exception) -> str:

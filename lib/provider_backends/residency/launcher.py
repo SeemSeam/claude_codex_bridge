@@ -192,8 +192,8 @@ def split_command(command: str, executable: list[str]) -> tuple[dict[str, str], 
 
 def _worker_mode(spec, prepared_state) -> str | None:
     """The worker mode this launch asks for once policy and terminal backend are known, or None."""
-    want = policy.requested(spec)
-    if want not in policy.WORKER_MODES or policy.reason(spec):
+    want = policy.mode(spec)
+    if want not in policy.WORKER_MODES:
         return None
     if not isinstance(prepared_state, dict):
         raise Refused('prepared_state_required')

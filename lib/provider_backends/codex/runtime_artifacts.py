@@ -5,6 +5,7 @@ import os
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
+import sys
 
 from provider_core.runtime_lock import ProviderLock
 from storage.path_helpers import SocketPlacement, choose_socket_placement
@@ -183,12 +184,20 @@ def _read_recorded_app_server_pid(pid_path: Path) -> int | None:
 
 
 def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    if sys.platform == 'linux':
+        try:
+            state = Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')', 1)[-1].split(maxsplit=1)[0]
+        except (OSError, IndexError):
+            return True  # Keep the generation fenced if procfs cannot prove exit.
+        return state not in {b'Z', b'X', b'x'}
     return True
 
 

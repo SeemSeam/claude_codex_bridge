@@ -58,9 +58,13 @@ For multi-project disk accounting, cleanup preview and process memory, see
 [isolated test matrix (中文)](topics/resource-governance-tests.zh.md).
 These are proposals, not shipped CLI options.
 
-For the owner's 2026-10-21 request to release unused mounted Agents and wake
-them on demand, start with [Agent hibernation](topics/agent-hibernation.md).
-This is a source-backed proposal; automatic hibernation is not claimed implemented.
+For native-pane hibernation and automatic migration on project restart, start
+with [the current design](topics/native-pane-hibernation.zh.md) and
+[its acceptance matrix](topics/native-pane-hibernation-tests.zh.md).
+[Implementation status](implementation-status.md) tracks completed tests and
+the next OMP changes.
+[Agent hibernation](topics/agent-hibernation.md) records the 8.8.1 baseline
+and the earlier Codex prototype.
 
 1. [roadmap.md](roadmap.md)
 2. [topics/idle-resource-pressure-solution.md](topics/idle-resource-pressure-solution.md)

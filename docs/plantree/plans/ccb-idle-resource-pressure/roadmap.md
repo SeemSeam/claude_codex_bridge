@@ -62,9 +62,15 @@ Date: 2026-06-23
 
 ## In Progress
 
-- Qualify ordinary Agent hibernation for 8.8.1. The Linux tmux OMP round trip
-  is verified with an existing native conversation; ordinary Codex, Pi and
-  the remaining Providers still need their native lifecycle gates.
+- Native-pane hibernation starts with an isolated restart fixture and the
+  already-supported ordinary OMP lifecycle. The first implementation slice
+  adds restart adoption, foreground wake and frame retention through one
+  native terminal. See [design](topics/native-pane-hibernation.zh.md) and
+  [acceptance matrix](topics/native-pane-hibernation-tests.zh.md).
+- Qualify native Agent hibernation on Linux tmux. OMP, Pi, OpenCode,
+  Codex and Claude have real CLI evidence for ordinary and legacy-worker
+  migration. OMP also covers workers stopped by the 8.8.0 release and
+  8.8.1 candidate. See [implementation status](implementation-status.md).
 - Review and harden PR234, now rebased cleanly onto `origin/main` `v7.6.19`.
   The PR contains five review slices: Claude callback completion capture,
   optional Rust runtime accelerator, Codex idle polling reduction, ccbd/keeper/

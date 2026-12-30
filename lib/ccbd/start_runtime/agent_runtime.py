@@ -3,7 +3,9 @@ from __future__ import annotations
 import math
 import sys
 from time import monotonic_ns, time
+
 from ccbd import worker_lifecycle
+from ccbd.interactive_hibernation import retained as retains_native_pane
 from ccbd.models import CcbdStartupAgentResult
 from terminal_runtime.tmux_identity import pane_visual
 
@@ -33,7 +35,9 @@ _TMUX_PROVIDER_PROCESS_NAMES = {
 }
 
 
-def _worker_launch_gate(runtime_service, *, namespace_backend_impl, assigned_pane_ref, placeholder_fn=None):
+def _worker_launch_gate(runtime_service, *, namespace_backend_impl, assigned_pane_ref,
+                        placeholder_fn=None, retained_pane_proof=None, assigned_pane_id=None,
+                        tmux_socket_path=None, namespace_ref=None, native_launch=None):
     """The settled-worker gate for a start-flow launch that replaces the assigned pane.
 
     Only a tmux-family pane can host a proven worker: herdr panes are not tmux, so no
@@ -52,6 +56,13 @@ def _worker_launch_gate(runtime_service, *, namespace_backend_impl, assigned_pan
         return None
 
     def gate(agent_name, launch):
+        if retained_pane_proof is not None or native_launch is not None:
+            pane = ((tmux_socket_path, assigned_pane_id, namespace_ref, retained_pane_proof)
+                    if retained_pane_proof is not None else None)
+            return worker_lifecycle.launch_past_worker(
+                worker_lifecycle.source_for(layout, registry), agent_name, launch,
+                placeholder=placeholder_fn(agent_name) if placeholder_fn is not None else None,
+                retained_pane=pane, native_launch=native_launch)
         if placeholder_fn is None:
             return worker_lifecycle.launch_past_worker(
                 worker_lifecycle.source_for(layout, registry), agent_name, launch)
@@ -308,6 +319,7 @@ def start_agent_runtime(
     pane_runtime_pid_resolver=None,
     tmux_pane_evidence_resolver=None,
     worker_gate_placeholder_fn=None,
+    retained_pane_proof=None,
     process_source=None,
 ) -> StartAgentExecution:
     started_ns = monotonic_ns()
@@ -352,11 +364,20 @@ def start_agent_runtime(
             provider_prepared=provider_prepared,
             effective_command=effective_command,
             reused_pane_identity_current=reused_pane_identity_current,
+            reconcile_retained=retained_pane_proof is not None and retains_native_pane(
+                getattr(runtime_service, '_layout', None), agent_name,
+            ),
             worker_gate_fn=_worker_launch_gate(
                 runtime_service,
                 namespace_backend_impl=namespace_backend_impl,
                 assigned_pane_ref=assigned_pane_ref,
                 placeholder_fn=worker_gate_placeholder_fn,
+                retained_pane_proof=retained_pane_proof,
+                assigned_pane_id=assigned_pane_id,
+                tmux_socket_path=tmux_socket_path,
+                namespace_ref=namespace_ref,
+                native_launch=((context, effective_command or command, plan)
+                               if getattr(spec, 'native_residency', False) else None),
             ),
             timings_ms=timings_ms,
         )
@@ -506,6 +527,12 @@ def start_agent_runtime(
                 )
         else:
             runtime = runtime_service.attach(**attach_kwargs)
+        layout = getattr(runtime_service, '_layout', None)
+        registry = getattr(runtime_service, '_registry', None)
+        if binding_state.agent_action == 'attached' and retains_native_pane(layout, agent_name):
+            from ccbd.interactive_hibernation_restart import finalize_published_sleep
+
+            finalize_published_sleep(worker_lifecycle.source_for(layout, registry), agent_name)
     except Exception as exc:
         _record_elapsed_ms(timings_ms, 'authority_commit', attach_started_ns)
         _record_failed_agent_result(

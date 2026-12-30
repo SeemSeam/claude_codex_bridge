@@ -94,6 +94,21 @@ def on_terminal(test):
 
 
 @on_terminal
+def test_observe_codex_title_across_terminal_reads(rig, monkeypatch):
+    tty, outer, attach, _, _, _ = rig
+    monkeypatch.setattr(tty, '_observe_title', True)
+    child = attach()
+    os.write(child, b'\x1b]2;exact-')
+    receive(outer, pi_tty.BRACKET + pi_tty.CLEAR + b'\x1b]2;exact-')
+    assert tty.child_title is None
+    os.write(child, b'session\x1b\\')
+    eventually(lambda: tty.child_title == 'exact-session')
+    tty.detach()
+    attach()
+    assert tty.child_title is None
+
+
+@on_terminal
 def test_unicode_wakes_before_enter_and_paste_crosses_publication(rig, monkeypatch):
     tty, outer, attach, calls, path, _ = rig
     char = '你'.encode()
@@ -299,6 +314,33 @@ def test_exhausted_wake_rearms_and_does_not_leak_a_failed_draft(rig, monkeypatch
     slave = attach()
     tty.publish()
     receive(slave, b'\x1b[200~retry\x1b[201~')
+
+
+@on_terminal
+def test_retry_retains_draft_and_sleeping_frame(rig, monkeypatch):
+    tty, outer, attach, calls, _, _ = rig
+    monkeypatch.setattr(tty, '_retain_draft_on_failed_wake', True)
+    replies = iter([{'status': 'blocked'}, {'status': 'accepted'}])
+
+    def wake():
+        calls.append('wake')
+        return next(replies)
+
+    monkeypatch.setattr(tty, '_wake_once', wake)
+    tty.restore_frame(b'previous screen')
+    receive(outer, pi_tty.BRACKET + b'previous screen')
+    os.write(outer, b'\x1b[12;25R\x1b[I\r')
+    eventually(lambda: tty.input_epoch > 0)
+    assert not tty.pending and not calls
+    os.write(outer, b'first ')
+    eventually(lambda: len(calls) == 1 and tty._wake is None)
+    assert tty.pending and tty.frame_ready
+    os.write(outer, b'second\r')
+    eventually(lambda: len(calls) == 2)
+    attach()
+    drafts = []
+    assert tty.publish_frontend_draft(lambda draft: drafts.append(draft) or True)
+    assert drafts == ['first second']
 
 
 def test_unpaired_terminal_drains_without_reading_keyboard(tmp_path):

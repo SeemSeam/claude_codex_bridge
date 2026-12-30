@@ -25,14 +25,16 @@ class Refused(ConnectionError):
         self.reason = reason
 
 
-def process(pid: int) -> tuple[int, int]:
-    """``(ppid, starttime)`` of a live process; a zombie or a gone pid raises ``ProcessLookupError``."""
+def process(pid: int, *, strict: bool = False) -> tuple[int, int]:
+    """Return a live process identity. In strict mode propagate unreadable or invalid stat records."""
     try:
         with open(f"/proc/{int(pid)}/stat", "rb") as stream:
             fields = stream.read().rsplit(b")", 1)[1].split()
     except (OSError, IndexError) as exc:
+        if strict and not isinstance(exc, (FileNotFoundError, ProcessLookupError)):
+            raise
         raise ProcessLookupError from exc
-    if fields[0] in (b"Z", b"X"):
+    if fields[0] in (b"Z", b"X", b"x"):
         raise ProcessLookupError
     return int(fields[1]), int(fields[19])
 
@@ -51,6 +53,30 @@ def children(pid: int) -> set[int]:
         except (OSError, IndexError, ValueError):
             continue
     return found
+
+
+
+def live_group(group: int) -> bool:
+    """A zombie retains its process group ID but cannot perform any work."""
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    for entry in os.scandir('/proc'):
+        if not entry.name.isdigit():
+            continue
+        try:
+            with open(f'/proc/{entry.name}/stat', 'rb') as stream:
+                fields = stream.read().rsplit(b')', 1)[1].split()
+            if int(fields[2]) == group and fields[0] not in (b'Z', b'X', b'x'):
+                return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except (OSError, ValueError, IndexError):
+            return True
+    return False
 
 
 def peer(conn: socket.socket) -> int:

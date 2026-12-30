@@ -170,6 +170,7 @@ class PiPaneExecutionAdapter:
         state: dict[str, object] = {
             **(initial_guard_state('omp', prepared.backend, session_data) if self.provider == 'omp' else {}),
             **({'omp_worker': True} if self.provider == 'omp' and session_data.get('omp_worker_signature') else {}),
+            **({'pi_native_submit': True} if self.provider == 'pi' and session_data.get('pi_residency_socket') else {}),
             "mode": self.pane_mode,
             "provider": self.provider,
             "session_field_prefix": self.session_field_prefix,
@@ -728,6 +729,8 @@ def _dispatch_if_ready(
             return native
         if state.get('omp_worker'):
             return replace(submission, runtime_state=state)
+    if state.get('pi_native_submit'):
+        return _dispatch_pi_native(submission, state, observation, prompt=prompt, now=now)
     if state.get('draft_guard_enabled'):
         if not allow_submission_send('omp', state):
             return replace(submission, runtime_state=state)
@@ -760,6 +763,42 @@ def _dispatch_if_ready(
     state["prompt_sent"] = True
     state["prompt_sent_at"] = now
     state.pop("pending_prompt", None)
+    return replace(submission, runtime_state=state)
+
+
+def _dispatch_pi_native(submission, state, observation, *, prompt, now):
+    from types import SimpleNamespace
+
+    from provider_backends.pi.interactive_residency import InteractivePi
+    from provider_backends.residency.native_pane import NativeConflict
+    from provider_core.pathing import session_filename_for_agent
+    from provider_backends.pane_log_support.session import read_session_json
+    from storage.paths import PathLayout
+
+    def commit():
+        _append_dispatch(state, prompt=prompt, now=now)
+        # The provider may receive the request before the control response is lost.
+        state.update(prompt_sent=True, prompt_sent_at=now)
+
+    try:
+        path = Path(_text(state.get('session_file')))
+        launch = read_session_json(path)
+        layout = PathLayout(Path(launch['project_root']))
+        rt = SimpleNamespace(
+            provider='pi', project_id=_text(state.get('project_id')), agent_name=_text(state.get('actor')),
+            pane_id=_text(state.get('pane_id')), workspace_path=_text(state.get('work_dir')),
+            tmux_socket_path=getattr(state.get('backend'), '_socket_path', None),
+        )
+        if (path != layout.ccb_dir / session_filename_for_agent('pi', rt.agent_name)
+                or layout.project_id != rt.project_id or launch.get('ccb_session_id') != state.get('launch_session_id')):
+            raise NativeConflict('session_conflict')
+        binding = InteractivePi(rt, launch, layout)
+        if not binding.submit(prompt, session_id=observation.native_session_id, commit=commit):
+            state.update(prompt_sent=False, prompt_sent_at='')
+    except (KeyError, OSError, ValueError, NativeConflict):
+        pass
+    if state['prompt_sent']:
+        state.pop('pending_prompt', None)
     return replace(submission, runtime_state=state)
 
 

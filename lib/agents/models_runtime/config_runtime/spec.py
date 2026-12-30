@@ -77,6 +77,8 @@ class AgentSpec:
     # The project's implicit ``auto`` (no table, or one that names no mode) made this Agent a
     # worker. Provenance for the runtime only: never in a record or a signature.
     implicit_residency: bool = field(default=False, compare=False, repr=False)
+    # Selected from CCB-owned session evidence. The user's residency setting stays in env.
+    native_residency: bool = field(default=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'name', normalize_agent_name(self.name))

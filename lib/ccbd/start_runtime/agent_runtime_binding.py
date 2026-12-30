@@ -39,6 +39,7 @@ def resolve_runtime_binding_state(
     effective_command=None,
     reused_pane_identity_current: bool = False,
     worker_gate_fn=None,
+    reconcile_retained: bool = False,
     timings_ms: dict[str, float] | None = None,
 ) -> RuntimeBindingState:
     stage_started_ns = monotonic_ns()
@@ -62,6 +63,7 @@ def resolve_runtime_binding_state(
             provider_prepared=provider_prepared,
             effective_command=effective_command,
             worker_gate_fn=worker_gate_fn,
+            reconcile_retained=reconcile_retained,
         )
     except Exception as exc:
         _merge_launch_timings(
@@ -140,8 +142,9 @@ def launch_or_reuse_binding(
     provider_prepared: bool = False,
     effective_command=None,
     worker_gate_fn=None,
+    reconcile_retained: bool = False,
 ):
-    if binding is not None and not _is_herdr_assigned_pane_ref(assigned_pane_ref):
+    if binding is not None and not reconcile_retained and not _is_herdr_assigned_pane_ref(assigned_pane_ref):
         return binding, 'attached', {}
 
     launch_kwargs = dict(

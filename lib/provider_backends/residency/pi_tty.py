@@ -16,6 +16,7 @@ import codecs
 import fcntl
 import os
 from pathlib import Path
+import re
 import select
 import termios
 import threading
@@ -40,6 +41,8 @@ RESET = b"\x1b[?2026l\x1b[?1049l\x1b[<u\x1b[>4;0m\x1b[0m\x1b[?25h"
 # exit may touch the visible frame, and the cursor is left exactly as Pi drew it.
 RETAIN = b"\x1b[?2026l\x1b[<u\x1b[>4;0m\x1b[0m"
 BRACKET = b"\x1b[?2004h"
+_OSC_TITLE = re.compile(rb"\x1b\](?:0|2);([^\x00-\x1f]{0,128})(?:\x07|\x1b\\)")
+_TITLE_TAIL = 136
 
 
 class _Draft:
@@ -141,6 +144,11 @@ def _write(fd, queue):
 class NativeTerminal:
     def __init__(self, opts: dict):
         self._actor, self._project = opts['actor'], opts['project_id']
+        self._wake_on_input = opts.get('wake_on_input', True)
+        self._retain_draft_on_failed_wake = opts.get('retain_draft_on_failed_wake', False)
+        self._observe_title = opts.get('observe_title', False)
+        self._child_title = None
+        self._title_tail = b''
         self._lease = Path(opts['lease'])
         if not self._lease.is_absolute():
             raise ValueError('absolute supervisor lease required')
@@ -149,7 +157,7 @@ class NativeTerminal:
         self._master = self._writer = self._saved = self._pump = None
         self._closed = self._eof = False
         self._keyboard = self.enabled
-        self._epoch = 0
+        self._epoch = self._input_epoch = 0
         self._wake = None
         self._draft = _Draft()
         self._published = self._live = self._frozen = False
@@ -201,6 +209,8 @@ class NativeTerminal:
             tty.setraw(master_fd, termios.TCSANOW)
             os.set_blocking(master_fd, False)
             self._master = master_fd
+            self._child_title = None
+            self._title_tail = b''
             self._epoch += 1
             self._wake = None
             self._eof = False
@@ -212,6 +222,18 @@ class NativeTerminal:
                     self._screen.extend(CLEAR)
                 self._frame = False
             self._kick()
+
+    @property
+    def child_title(self):
+        with self._lock:
+            return self._child_title
+
+    def _observe_child_title(self, data):
+        combined = self._title_tail + data
+        for match in _OSC_TITLE.finditer(combined):
+            if match.end() > len(self._title_tail):
+                self._child_title = match[1].decode('utf-8', errors='replace')
+        self._title_tail = combined[-_TITLE_TAIL:]
 
     def publish(self):
         with self._lock:
@@ -233,11 +255,104 @@ class NativeTerminal:
         self._draft = _Draft()
         self._live = True
 
-    def freeze(self) -> bool:
+    @property
+    def input_epoch(self):
         with self._lock:
-            if (not self._live or self._out or self._live_paste or time.monotonic() - self._last_key < RECENT_S
-                    or (self._keyboard and select.select([0], [], [], 0)[0])):
+            return self._input_epoch
+
+    def publish_draft(self, install) -> bool:
+        """Open keyboard input after the verified editor acknowledges its buffered draft."""
+        with self._lock:
+            if self._master is None or self._eof:
                 return False
+            if self._live:
+                return True
+            # The relay is paused while the native editor is updated. Keep
+            # absorbing input as draft until a clean boundary is reached.
+            if self._keyboard and select.select([0], [], [], 0)[0]:
+                data = self._read(0)
+                if data:
+                    self._input(data)
+                else:
+                    return False
+            if self._draft.incomplete():
+                return False
+            if not install(''.join(self._draft.text).rstrip('\n')):
+                return False
+            if self._keyboard and select.select([0], [], [], 0)[0]:
+                return False
+            self._draft = _Draft()
+            self._published = self._live = True
+            self._kick()
+            return True
+
+    def drain_exit(self):
+        deadline = time.monotonic() + .25
+        with self._lock:
+            while (not self._eof or self._screen) and time.monotonic() < deadline:
+                self._lock.wait(timeout=.02)
+
+    def control_input(self, data):
+        """Inject a native editor key while the ordinary keyboard is fenced."""
+        with self._lock:
+            if self._master is None or self._eof or (self._live and not self._frozen):
+                return False
+            self._out.extend(data)
+            self._kick()
+            return True
+
+    def publish_frontend_draft(self, install):
+        """Use the native external editor without holding the PTY pump lock."""
+        with self._lock:
+            if self._master is None or self._eof:
+                return False
+            if self._live:
+                return True
+            if self._draft.incomplete() or (self._keyboard and select.select([0], [], [], 0)[0]):
+                return False
+            epoch = self._input_epoch
+            text = ''.join(self._draft.text).rstrip('\n')
+        if not install(text):
+            return False
+        with self._lock:
+            if epoch != self._input_epoch or (self._keyboard and select.select([0], [], [], 0)[0]):
+                return False
+            self._draft = _Draft()
+            self._published = self._live = True
+            self._kick()
+            return True
+
+    @property
+    def frame_ready(self):
+        with self._lock:
+            return self._frame and not self._screen
+
+    def restore_frame(self, screen: bytes):
+        with self._lock:
+            self._frame = True
+            self._screen.extend(screen)
+            self._flush_screen()
+            self._kick()
+
+    @property
+    def input_quiet(self):
+        with self._lock:
+            return self._input_quiet()
+
+    def _input_quiet(self):
+        return (self._live and self._master is not None and not self._eof
+                and not self._out and not self._live_paste
+                and time.monotonic() - self._last_key >= RECENT_S
+                and not (self._keyboard and select.select([0], [], [], 0)[0]))
+
+    def freeze(self, *, input_epoch=None) -> bool:
+        with self._lock:
+            if not self._input_quiet() or (input_epoch is not None and input_epoch != self._input_epoch):
+                return False
+            if input_epoch is not None:
+                self._flush_screen()
+                if self._screen:
+                    return False
             self._frozen = True
             self._preserve = True
             return True
@@ -263,18 +378,19 @@ class NativeTerminal:
         with self._lock:
             self._frame = False
 
-    def detach(self):
+    def detach(self, *, preserve_draft=False):
         with self._lock:
             if self._master is None:
                 return
             sleeping = self._frozen  # the supervisor's confirmed cooperative close, not a teardown
             os.close(self._master)
-            if not self._published:
+            if not self._published and not preserve_draft:
                 # A failed startup is not a hibernation. Its unsent text
                 # must not appear on some later, unrelated activation.
                 self._draft = _Draft()
             self._master = None
             self._epoch += 1
+            self._wake = None
             self._published = self._live = self._frozen = self._eof = False
             self._out.clear()
             self._last_key = 0.0
@@ -382,6 +498,8 @@ class NativeTerminal:
                             if data == b'':
                                 self._eof = True
                             elif data:
+                                if self._observe_title:
+                                    self._observe_child_title(data)
                                 if self._frozen and self._preserve and self.enabled:
                                     # The sleeping display is held, not forwarded; output queued
                                     # before the boundary keeps flushing in front of it.
@@ -411,6 +529,7 @@ class NativeTerminal:
             return b''  # Linux PTY EOF is EIO
 
     def _input(self, data):
+        self._input_epoch += 1
         if self._live:
             self._last_key = time.monotonic()
             if self._frozen or self._eof:
@@ -424,7 +543,7 @@ class NativeTerminal:
                 self._live_paste = start > end
             self._tail = bytes(block[1 - len(PASTE):])
             self._out.extend(data)
-        elif self._draft.feed(data) and self._master is None and self._wake is None:
+        elif self._draft.feed(data) and self._wake_on_input and self._master is None and self._wake is None:
             self._wake = threading.Thread(target=self._request, args=(self._epoch,), daemon=True,
                                           name='pi-wake')
             self._wake.start()
@@ -454,9 +573,10 @@ class NativeTerminal:
                 break
         with self._lock:
             if not obsolete():
-                self._draft = _Draft()
                 self._wake = None
-                self._screen.extend(b'\r\nWake failed; draft discarded. Type to retry.\r\n')
+                if not self._retain_draft_on_failed_wake:
+                    self._draft = _Draft()
+                    self._screen.extend(b'\r\nWake failed; draft discarded. Type to retry.\r\n')
                 self._kick()
 
     def _wake_once(self):

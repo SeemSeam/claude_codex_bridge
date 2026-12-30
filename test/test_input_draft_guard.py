@@ -65,39 +65,30 @@ def test_claude_plain_and_titled_borders_allow_terminal_padding(border, padding,
 
 
 class Target:
-    def __init__(self, *, clears=True):
+    def __init__(self):
         self.state = 'nonempty'
         self.binding = 'pane-1'
         self.clear_count = 0
-        self.clears = clears
 
     def observe(self):
         return Observation(self.state, self.binding, self.state)
 
     def clear(self, observation):
-        self.clear_count += 1
-        if self.clears:
-            self.state = 'empty'
+        pytest.fail('waiting for a draft must never clear the editor')
 
 
-def test_fixed_180_seconds_no_edit_reset_and_early_empty():
+def test_draft_wait_remains_read_only_after_the_previous_timeout():
     now = [0.0]
     guard = DraftGuard(clock=lambda: now[0])
     target = Target()
-    assert not guard.allows(target)
-    for instant in (1, 100, 179.999):
+    for instant in (0, 179.999, 180, 10000):
         now[0] = instant
         assert not guard.allows(target)
-        assert target.clear_count == 0
-    now[0] = 180
-    assert guard.allows(target)
-    assert target.clear_count == 1
-    target.state = 'nonempty'
-    assert not guard.allows(target)
-    now[0] = 181
+        assert guard.reason == 'waiting_for_draft'
+        assert guard.since == 0
     target.state = 'empty'
     assert guard.allows(target)
-    assert target.clear_count == 1
+    assert guard.since is None
 
 
 @pytest.mark.parametrize('interruption', ['unknown', 'new-binding'])
@@ -115,33 +106,7 @@ def test_unknown_or_binding_change_starts_fresh_wait(interruption):
     target.state = 'nonempty'
     now[0] = 200
     assert not guard.allows(target)
-    assert target.clear_count == 0
-
-
-def test_failed_clear_is_not_repeated_and_manual_clear_releases():
-    now = [0.0]
-    guard = DraftGuard(clock=lambda: now[0])
-    target = Target(clears=False)
-    assert not guard.allows(target)
-    now[0] = 180
-    assert not guard.allows(target)
-    target.state = 'unknown'
-    assert not guard.allows(target)
-    target.state = 'nonempty'
-    now[0] = 10000
-    assert not guard.allows(target)
-    assert target.clear_count == 1
-    target.state = 'empty'
-    assert guard.allows(target)
-
-
-def test_change_at_clear_boundary_never_sends_clear():
-    guard = DraftGuard(clock=lambda: 180, binding='pane-1', since=0)
-    target = Target()
-    observations = iter([Observation('nonempty', 'pane-1', ''), Observation('unknown', 'pane-1', 'busy')])
-    target.observe = lambda: next(observations)
-    assert not guard.allows(target)
-    assert target.clear_count == 0
+    assert guard.since == (200 if interruption == 'unknown' else 179)
 
 
 def test_send_error_is_not_an_unsent_prompt():
@@ -235,7 +200,7 @@ def test_persistence_drops_timer_and_preserves_unsent_guard(tmp_path, provider):
     adapter = adapters[provider]()
     state = {'mode': 'active', 'draft_guard_enabled': True, 'prompt_sent': False,
              'pending_prompt': 'CCB_TASK', 'prompt_text': 'CCB_TASK',
-             '_draft_guard': DraftGuard(since=0, clear_attempted=True)}
+             '_draft_guard': DraftGuard(since=0)}
     submission = _submission(provider, state)
     store = ExecutionStateStore(PathLayout(tmp_path))
     service = SimpleNamespace(_state_store=store, _active={submission.job_id: submission},
@@ -260,7 +225,6 @@ def test_persistence_drops_timer_and_preserves_unsent_guard(tmp_path, provider):
         assert result is not None
         assert not allow_submission_send(provider, result.runtime_state)
         assert result.runtime_state['_draft_guard'].since is not None
-        assert not result.runtime_state['_draft_guard'].clear_attempted
         assert not backend.sent and not backend.keys
 
 

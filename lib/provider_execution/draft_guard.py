@@ -11,15 +11,11 @@ from typing import Callable
 
 from .draft_observation import Observation, inspect_screen
 
-WAIT_SECONDS = 180.0
-
-
 @dataclass
 class DraftGuard:
     clock: Callable[[], float] = time.monotonic
     binding: str = ''
     since: float | None = None
-    clear_attempted: bool = False
     reason: str = 'unobserved'
 
     def reset(self, reason: str) -> None:
@@ -34,43 +30,12 @@ class DraftGuard:
         if self.binding != observation.binding:
             self.binding = observation.binding
             self.since = None
-            self.clear_attempted = False
-        self.reason = observation.reason
         if observation.state == 'empty':
-            self.since = None
-            self.clear_attempted = False
-            return True
-        if observation.state != 'nonempty':
             self.reset(observation.reason)
-            return False
-        if self.clear_attempted:
-            self.reason = 'clear_unconfirmed'
-            return False
+            return True
         if self.since is None:
             self.since = self.clock()
-        if self.clock() - self.since < WAIT_SECONDS:
-            self.reason = 'waiting_for_draft'
-            return False
-        # Recheck at the destructive boundary, including pane generation/busy.
-        fresh = target.observe()
-        if fresh.binding != self.binding or fresh.state != 'nonempty':
-            self.reset('draft_changed_before_clear')
-            return False
-        self.clear_attempted = True
-        try:
-            target.clear(fresh)
-        except Exception:
-            self.reason = 'clear_failed'
-            return False
-        # Rendering is asynchronous. Subsequent normal polls may confirm empty;
-        # never send another clear just because the first readback is delayed.
-        after = target.observe()
-        if after.binding == self.binding and after.state == 'empty':
-            self.since = None
-            self.clear_attempted = False
-            self.reason = 'cleared'
-            return True
-        self.reason = 'clear_unconfirmed'
+        self.reason = 'waiting_for_draft'
         return False
 
 
@@ -136,14 +101,6 @@ class DraftTarget:
                     break
                 response += part
             return json.loads(response)
-
-    def clear(self, observation: Observation) -> None:
-        if self.provider == 'omp':
-            self._editor_request('clear', runtime_instance_id=self._native.get('runtime_instance_id'),
-                                 session_id=self._native.get('session_id'))
-        elif self.backend.send_key(self.pane_id, 'C-c') is False:
-            raise RuntimeError('clear key failed')
-
 
 def guarded_backend(backend: object) -> bool:
     return callable(getattr(backend, 'capture_composer', None))

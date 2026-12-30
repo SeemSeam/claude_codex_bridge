@@ -135,7 +135,9 @@ def residency_editor_payload(config) -> dict[str, object]:
         else:
             source = 'default'
         reason = ''
-        if mode == policy.ALWAYS:
+        if project_default == policy.AUTO and getattr(spec, 'native_residency', False):
+            mode, source, reason = policy.AUTO, 'inherited', 'interactive_auto'
+        elif mode == policy.ALWAYS:
             if explicit:
                 reason = policy.reason(spec)
             elif project_default in policy.WORKER_MODES:
@@ -161,7 +163,7 @@ def residency_editor_payload(config) -> dict[str, object]:
 
 
 def residency_switch_suspects(
-    current_config, candidate_config,
+    current_config, candidate_config, *, path_layout=None,
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...] | None, tuple[tuple[str, bool], ...]]:
     """Agents whose save must be guarded: ``(changed, to_worker, deleted, others)``.
 
@@ -189,6 +191,8 @@ def residency_switch_suspects(
             continue
         before, after = policy.mode(current), policy.mode(spec)
         if before != after:
+            if _retired_native_handoff(path_layout, current, spec, before, candidate_config):
+                continue
             changed.append(name)
             if before == policy.ALWAYS and after in policy.WORKER_MODES:
                 to_worker.append(name)
@@ -205,6 +209,39 @@ def residency_switch_suspects(
         else:
             others.append((name, True))
     return tuple(changed), tuple(sorted(to_worker)), tuple(deleted), tuple(others)
+
+
+def _retired_native_handoff(layout, current, candidate, current_mode, config) -> bool:
+    """Allow the panel to select Auto for an unchanged Agent with a retired worker."""
+    if (layout is None or current_mode not in policy.WORKER_MODES or not candidate.native_residency
+            or (residency_section(config) or {}).get('default_mode') != policy.AUTO):
+        return False
+    if dict(current.to_record(), env=current.explicit_env()) != dict(
+            candidate.to_record(), env=candidate.explicit_env()):
+        return False
+
+    from agents.models import AgentState
+    from ccbd.interactive_hibernation_restart import STOPPED_UNBOUND
+    from provider_backends.residency.worker_handoff import handoff_path
+    from provider_core.pathing import session_filename_for_agent
+    from terminal_runtime.retained_frame import read_record
+
+    name, provider = current.name, current.provider
+    try:
+        retired = read_record(handoff_path(layout, name, provider))
+        old = retired['binding']
+        launch = read_record(layout.ccb_dir / session_filename_for_agent(provider, name))
+        runtime = read_record(layout.agent_runtime_path(name))
+        signature_key = 'omp_worker_signature' if provider == 'omp' else 'ccb_worker_signature'
+        return (retired.get('schema_version') == 1 and old['actor'] == launch['agent_name'] == name
+                and old['project_id'] == launch['ccb_project_id'] == layout.project_id
+                and old['launch'] == launch['ccb_session_id']
+                and old['signature'] == launch[signature_key] == policy.signature(current)
+                and launch['provider'] == provider and launch.get('active') is not False
+                and runtime.get('state') == AgentState.STOPPED.value and runtime.get('desired_state') == 'stopped'
+                and not any(runtime.get(field) for field in STOPPED_UNBOUND))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def residency_switch_blockers(

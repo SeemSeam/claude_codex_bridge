@@ -29,6 +29,23 @@ def write_session_file(
     *,
     context,
     spec,
+    **fields,
+) -> Path:
+    session_path = context.paths.ccb_dir / session_filename(spec)
+    payload = build_session_file_payload(context=context, spec=spec, **fields)
+    _merge_existing_session_binding(
+        payload, _read_existing_session_payload(session_path), provider=str(spec.provider or '').strip().lower(),
+    )
+    ok, error = safe_write_session(session_path, json.dumps(payload, ensure_ascii=False, indent=2))
+    if not ok:
+        raise RuntimeError(error or f"failed to write session file: {session_path}")
+    return session_path
+
+
+def build_session_file_payload(
+    *,
+    context,
+    spec,
     plan,
     runtime_dir: Path,
     run_cwd: Path,
@@ -43,9 +60,7 @@ def write_session_file(
     backend_impl: str = 'tmux',
     namespace_ref: dict[str, object] | None = None,
     pane_ref: dict[str, object] | None = None,
-) -> Path:
-    session_path = context.paths.ccb_dir / session_filename(spec)
-    existing_payload = _read_existing_session_payload(session_path)
+) -> dict[str, object]:
     backend_impl_value = str(backend_impl or 'tmux').strip() or 'tmux'
     backend_family_value = str(backend_family or 'tmux-family').strip() or 'tmux-family'
     completion_source_kind = _completion_source_kind_for_provider(str(spec.provider or ''))
@@ -103,11 +118,7 @@ def write_session_file(
     if public_pane_ref is not None:
         payload["pane_ref"] = public_pane_ref
     merge_provider_payload(payload, provider_payload)
-    _merge_existing_session_binding(payload, existing_payload, provider=str(spec.provider or '').strip().lower())
-    ok, error = safe_write_session(session_path, json.dumps(payload, ensure_ascii=False, indent=2))
-    if not ok:
-        raise RuntimeError(error or f"failed to write session file: {session_path}")
-    return session_path
+    return payload
 
 
 def launch_session_id(agent_name: str) -> str:

@@ -274,15 +274,11 @@ or accidental submission of your text together with a returned result. CCB first
 waits for the target agent's current turn to end, then checks the input box for
 the message at the front of the queue.
 
-- Empty input: deliver the next eligible message in queue order.
-- Nonempty input: wait up to **180 seconds**. Clearing or submitting your draft
-  releases the message once the agent is idle again.
-- Still nonempty after 180 seconds: clear the draft once, confirm the box is
-  empty, then deliver. Continuing to type does **not** reset this timer; this
-  mode does not preserve a draft indefinitely.
-- Busy, modal or unrecognized input state: keep waiting without clearing or
-  sending. Closing the modal or restoring the normal input surface allows
-  checks to continue.
+- When the input box is empty, CCB delivers the next eligible message in queue order.
+- While a draft is present, CCB keeps it in the editor and waits. Clear or submit
+  the draft to release the next message once the agent is idle again.
+- CCB waits while the agent is busy, a dialog is open, or the input state is
+  unknown. Delivery resumes when the agent is idle and the editor is empty.
 
 ### Agent / agent queue mode
 

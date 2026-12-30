@@ -8,6 +8,8 @@ from provider_execution.active import prepare_active_poll, prepare_active_poll_w
 from provider_execution.base import ProviderPollResult, ProviderSubmission
 from provider_execution.common import build_item, request_anchor_from_runtime_state
 
+from .helpers import state_session_path
+
 
 def poll_submission(
     submission: ProviderSubmission,
@@ -23,6 +25,9 @@ def poll_submission(
     if submission.runtime_state.get('native_v2'):
         from .native_v2 import poll
         return poll(submission, prepared, now=now)
+
+    if submission.runtime_state.get('native_pending_prompt'):
+        return _dispatch_native_prompt(submission, prepared.reader)
 
     previous_submission = submission
     state = submission.runtime_state.get("state") or {}
@@ -91,6 +96,38 @@ def poll_submission(
             and updated.diagnostics == previous_submission.diagnostics):
         return None
     return ProviderPollResult(submission=updated, items=tuple(items))
+
+
+
+def _dispatch_native_prompt(submission, reader):
+    from provider_backends.residency.native_pane import NativeConflict
+
+    state = submission.runtime_state
+    terminal = state['native_terminal']
+    try:
+        probe, ancestry = terminal.native('interactive_probe')
+    except (OSError, NativeConflict):
+        return None
+    expected_session = terminal.launch.get('opencode_session_id')
+    if probe.get('state') != 'idle' or (expected_session and expected_session != probe['session_id']):
+        return None
+    snapshot = reader.capture_state()
+    if snapshot.get('session_id') != probe['session_id']:
+        return None
+    dispatch_state = 'submitted'
+    try:
+        if not terminal.submit(state['native_pending_prompt'], probe=probe, ancestry=ancestry):
+            return None
+    except (OSError, ValueError, NativeConflict):
+        # The provider may have received the prompt already. Continue watching
+        # for the exact request in native history and never repeat the send.
+        dispatch_state = 'unknown'
+    updated = {**state, 'state': snapshot, 'session_path': state_session_path(snapshot)}
+    updated.pop('native_pending_prompt')
+    return ProviderPollResult(submission=replace(
+        submission, runtime_state=updated,
+        diagnostics={**(submission.diagnostics or {}), 'native_dispatch': dispatch_state},
+    ))
 
 
 def _poll_runtime_state(submission: ProviderSubmission) -> dict[str, object]:

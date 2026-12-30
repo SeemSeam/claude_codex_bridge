@@ -1854,7 +1854,9 @@ def _apply_candidate(
         if changed:
             # Refused before anything is written: retained sessions are bound to the exact agent
             # record that created them, so a moved record, mode or a dropped agent cannot restore them.
-            suspects, to_worker, deleted, others = residency_switch_suspects(current_config, candidate_config)
+            suspects, to_worker, deleted, others = residency_switch_suspects(
+                current_config, candidate_config, path_layout=path_layout,
+            )
             blockers, doubt = residency_switch_blockers(
                 suspects, path_layout=path_layout, to_worker=to_worker, deleted=deleted, others=others,
             )

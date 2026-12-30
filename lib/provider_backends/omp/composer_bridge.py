@@ -685,11 +685,13 @@ BRIDGE = r'''
         name: String(item.name || item.id), reasoning_levels: efforts(item) })),
     };
   };
+  let installedDraft = "";
   const editorReply = async (request: any) => {
     const operation = request?.operation;
     const workerControl = workerNonce && request?.worker_nonce === workerNonce &&
       ["residency_probe", "residency_exit", "residency_cancel"].includes(operation);
-    const interactiveControl = !workerNonce && ["interactive_probe", "interactive_exit"].includes(operation);
+    const interactiveControl = !workerNonce &&
+      ["interactive_probe", "interactive_exit", "interactive_install_draft"].includes(operation);
     if (workerControl || interactiveControl) {
       // Once an exit is accepted nothing can be admitted, so reads answer at
       // once instead of waiting behind a slow flush; a repeated exit still
@@ -701,6 +703,22 @@ BRIDGE = r'''
           return { runtime_instance_id: runtimeInstanceId,
             session_id: String(editorContext?.sessionManager?.getSessionId?.() || ""),
             state: "unknown", reason: "residency_binding_unavailable" };
+        if (operation === "interactive_install_draft") {
+          const current = residencyObserve();
+          const ctx = editorContext;
+          if (current.session_id !== request.session_id || current.runtime_instance_id !== request.runtime_instance_id ||
+              current.leaf_id !== request.leaf_id || (current.reason && current.reason !== "editor_draft") ||
+              typeof request.draft !== "string" || ctx?.ui?.getEditorText() !== installedDraft ||
+              typeof ctx.ui.setEditorText !== "function") {
+            return { ...current, state: "blocked", reason: current.reason ?? "draft_conflict" };
+          }
+          if (request.draft !== installedDraft) {
+            ctx.ui.setEditorText(request.draft);
+            installedDraft = request.draft;
+            residencyBump();
+          }
+          return { ...current, state: "draft_installed" };
+        }
         return exiting ? residencyExit(request)
           : operation === "residency_cancel" ? residencyCancel(request) : residencyObserve();
       });

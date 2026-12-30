@@ -11,6 +11,7 @@ import pytest
 
 from ccbd.services.dispatcher_runtime.residency import ResidencyCoordinator
 from ccbd.services.dispatcher_runtime.residency_runtime.coordinator import BackoffPolicy
+from ccbd.services.dispatcher_runtime.residency_runtime.interactive import InteractiveSlot
 from ccbd.services.dispatcher_runtime.residency_runtime import managed as m
 from ccbd.services.dispatcher_runtime.residency_runtime import workers as w
 from ccbd.services.dispatcher_runtime.residency_runtime.models import ResidencyReason
@@ -730,3 +731,62 @@ def test_project_timing_reaches_the_generic_slot_too(generic):
     assert slot.next_probe == f.clock.now
     slot.observe(IDLE)
     assert slot.next_probe == f.clock.now + 7 and slot.summary['residency_state'] == 'resident'
+
+
+def test_native_idle_deadline_precedes_the_periodic_probe(omp, monkeypatch):
+    f = omp
+    f.d._config.agents['omp'] = replace(f.d._config.agents['omp'], env={})
+    slot = InteractiveSlot(f.coordinator, 'omp')
+    slot.idle_s, slot.probe_interval = 10, 30
+    probe = dict(runtime_instance_id='one', session_id='native', leaf_id='leaf',
+                 branch_generation=0, activity_epoch=0, terminal_input_epoch=0)
+    monkeypatch.setattr(slot, '_guard', lambda: None)
+    monkeypatch.setattr(slot, '_binding', lambda: None)
+    monkeypatch.setattr(slot, '_load', lambda binding: None)
+    monkeypatch.setattr(slot, '_idle', lambda binding: (probe, []))
+    calls = []
+    monkeypatch.setattr(slot, '_sleep', lambda *args: calls.append(f.clock.now))
+
+    first_idle = f.clock.now
+    slot.observe(IDLE)
+    assert slot.next_probe == first_idle + 10
+    f.clock.now += 10
+    probe['terminal_input_epoch'] += 1
+    slot.observe(IDLE)
+    assert not calls and slot.next_probe == first_idle + 20
+    f.clock.now += 10
+    slot.observe(IDLE)
+    assert calls == [first_idle + 20]
+
+
+def test_native_manual_wake_expedites_old_backoff_and_confirms_promptly(omp, monkeypatch):
+    f = omp
+    slot = InteractiveSlot(f.coordinator, 'omp')
+    f.coordinator._workers['omp'] = slot
+    observed = []
+
+    def activate(_observation):
+        observed.append(f.clock.now)
+        if len(observed) == 1:
+            slot._save({}, 'waking')
+        if len(observed) < 4:
+            raise w.NativeBusy('wake_in_progress')
+
+    monkeypatch.setattr(slot, 'activate', activate)
+    monkeypatch.setattr(slot, 'observe', lambda _observation: None)
+    assert f.executor.submit('omp', delay_s=30)
+    assert f.coordinator.panel('wake', 'omp')['status'] == 'accepted'
+    assert f.executor.due == ['omp'] and not f.executor.delayed
+    f.executor.run_all()
+    assert _row(f)['pending'] == 'wake' and f.executor.delayed == {'omp': 0.25}
+    f.clock.now += 0.25
+    f.executor.release_backoff()
+    f.executor.run_all()
+    assert len(observed) == 2 and f.executor.delayed == {'omp': 0.25}
+    f.clock.now += 5
+    f.executor.release_backoff()
+    f.executor.run_all()
+    assert f.executor.delayed == {'omp': 1.0}
+    f.executor.release_backoff()
+    f.executor.run_all()
+    assert len(observed) == 4 and _row(f)['last_result'] == 'ok'

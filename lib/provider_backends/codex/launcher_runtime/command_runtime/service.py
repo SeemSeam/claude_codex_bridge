@@ -8,7 +8,7 @@ from typing import Callable
 
 from agents.policy import should_restore_provider_history
 from cli.services.role_command_policy import role_command_policy_for_spec, role_command_policy_requires_enforcement
-from provider_core.caller_env import caller_context_env, provider_user_session_env
+from provider_core.caller_env import caller_context_env, export_env_clause, provider_user_session_env
 from provider_core.runtime_shared import apply_provider_command_template
 from provider_backends.codex.runtime_artifacts import codex_runtime_artifact_layout
 from provider_backends.codex.session_authority import (
@@ -119,6 +119,35 @@ def build_start_cmd(
         launch_context['codex_app_server_enabled'] = False
         cmd = ' '.join(shlex.quote(str(part)) for part in codex_args)
         cmd = apply_provider_command_template(cmd, spec.provider_command_template)
+    if (launch_context.get('codex_pane_lease') and command.restore
+            and not getattr(command, 'reset_context', False) and backend_impl == 'tmux'
+            and not launch_context.get('ccb_continuation_launch_mode')
+            and (managed_enabled or _remote_resume_blocked_by_permission_overrides(codex_args))
+            and not any(key in env_map for key in ('VISUAL', 'EDITOR'))):
+        from .managed_app_server import build_native_pane_command
+        from provider_backends.residency.local_editor import control_socket
+        from provider_backends.residency.pane_terminal import terminal_command
+
+        native, session_id = build_native_pane_command(codex_args, runtime_dir, launch_context,
+                                                       managed=managed_enabled)
+        if native:
+            from provider_backends.codex.native_pane_process import with_profile_api
+
+            editor = control_socket(runtime_dir, launch_session_id, 'codex')
+            public_env = {key: value for key, value in env_map.items() if key != 'OPENAI_API_KEY'}
+            unsets = [part[6:] for part in prefix_parts if part.startswith('unset ')]
+            child = '; '.join([*prefix_parts, native])
+            wrapper = dict(editor=editor, lease=launch_context['codex_pane_lease'],
+                           record=launch_context['codex_pane_record'], actor=spec.name,
+                           project=launch_context['codex_pane_project'], launch=launch_session_id, frontend='codex')
+            persisted_child = '; '.join([*(f'unset {key}' for key in unsets if key != 'OPENAI_API_KEY'),
+                                         export_env_clause(public_env), with_profile_api(runtime_dir, native)])
+            launch_context.update(codex_pane_terminal=True, codex_resume_id=session_id,
+                                  codex_native_app_server=managed_enabled,
+                                  codex_residency_socket=str(editor), codex_native_invocation=native,
+                                  codex_native_env=public_env, codex_native_unsets=unsets,
+                                  codex_persisted_start_cmd=terminal_command(persisted_child, **wrapper))
+            return terminal_command(child, **wrapper)
     if prefix_parts:
         return f"{'; '.join(prefix_parts)}; {cmd}"
     return cmd
@@ -270,13 +299,17 @@ def _codex_args(
     # options must precede the terminal resume/fork subcommand.
     codex_args.extend(caller_config_args or [])
     if should_restore_provider_history(spec.restore_default, cli_restore=command.restore):
-        session_id = load_resume_session_id_fn(
-            spec,
-            runtime_dir,
-            profile,
-            current_fingerprint=current_provider_authority_fingerprint(profile, runtime_dir=runtime_dir),
-            current_memory_fingerprint=current_memory_projection_fingerprint(runtime_dir),
-        )
+        handoff = (launch_context or {}).get('codex_resume_binding_source') == 'retired_worker'
+        if handoff:
+            session_id = launch_context['codex_resume_session_id']
+        else:
+            session_id = load_resume_session_id_fn(
+                spec,
+                runtime_dir,
+                profile,
+                current_fingerprint=current_provider_authority_fingerprint(profile, runtime_dir=runtime_dir),
+                current_memory_fingerprint=current_memory_projection_fingerprint(runtime_dir),
+            )
         if session_id:
             codex_args.extend(['resume', session_id])
             if launch_context is not None:

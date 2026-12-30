@@ -105,12 +105,15 @@ def test_guard_holds_fifo_head_before_running_and_keeps_ask_back_order(tmp_path,
     now[0] = 179.999
     dispatcher.tick()
     assert target.clear_count == 0
-    now[0] = 180
+    now[0] = 3600
+    dispatcher.tick()
+    assert _active_delivery_job(dispatcher, 'codex') is None
+    target.state = 'empty'
     dispatcher.tick()
     first = _active_delivery_job(dispatcher, 'codex')
     assert first is not None
     assert (first.request.message_type == 'reply_delivery') == reply_first
-    assert target.clear_count == 1
+    assert target.clear_count == 0
     for _ in range(3):
         dispatcher.tick()
     assert execution.started == [source.job_id, first.job_id]
@@ -122,7 +125,7 @@ def test_guard_holds_fifo_head_before_running_and_keeps_ask_back_order(tmp_path,
     assert (second.request.message_type == 'reply_delivery') != reply_first
 
 
-def test_cancel_waiting_head_does_not_clear_and_next_head_gets_new_timer(tmp_path, monkeypatch):
+def test_cancel_waiting_head_keeps_draft_and_next_head_waits_for_empty_editor(tmp_path, monkeypatch):
     ctx, dispatcher, execution, target, now = _guarded_dispatcher(tmp_path, monkeypatch)
     first = dispatcher.submit(_ask('codex', 'claude', 'first', project_id=ctx.project_id, task_id='1')).jobs[0]
     second = dispatcher.submit(_ask('codex', 'claude', 'second', project_id=ctx.project_id, task_id='2')).jobs[0]
@@ -134,7 +137,11 @@ def test_cancel_waiting_head_does_not_clear_and_next_head_gets_new_timer(tmp_pat
     dispatcher.tick()
     assert not execution.started and target.clear_count == 0
     assert dispatcher.get(second.job_id).status is JobStatus.QUEUED
-    now[0] = 359
+    now[0] = 3600
     dispatcher.tick()
-    assert execution.started[0] == second.job_id
-    assert target.clear_count == 1
+    assert not execution.started
+    assert dispatcher.queue('codex')['agent']['delivery_wait']['elapsed_seconds'] == 3600 - 179
+    target.state = 'empty'
+    dispatcher.tick()
+    assert execution.started == [second.job_id]
+    assert target.clear_count == 0

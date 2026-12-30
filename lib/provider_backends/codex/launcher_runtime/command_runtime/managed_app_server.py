@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import json
 from pathlib import Path
+import sys
 import shlex
 import shutil
 import subprocess
@@ -129,6 +131,24 @@ def build_managed_app_server_command(
         'codex_app_server_remote_marker': str(artifacts.app_server_remote_marker),
         'codex_app_server_command': [executable, 'app-server', '--listen', socket_url],
     }
+
+
+def build_native_pane_command(args, runtime_dir, launch, *, managed=True):
+    from provider_backends.codex import native_pane_process
+
+    base, mode, sid = _split_continuation(args)
+    if mode != 'resume' or not sid:
+        return None, None
+    # The pane relay observes this native title directly from each TUI child.
+    base = [*base, '-c', 'tui.terminal_title=["session-id"]']
+    if not managed:
+        return 'exec ' + shlex.join([*base, mode, sid]), sid
+    socket = str(launch['codex_app_server_socket'])
+    server = shlex.quote(json.dumps(launch['codex_app_server_command']))
+    tui = [base[0], '--remote', f'unix://{socket}', *base[1:], mode, sid]
+    process = shlex.join([sys.executable, '-I', native_pane_process.__file__, str(runtime_dir), *tui])
+    return (f'export CCB_CODEX_APP_SERVER_COMMAND_JSON={server} '
+            f'CCB_CODEX_APP_SERVER_SOCKET={shlex.quote(socket)}; exec {process}'), sid
 
 
 def _split_continuation(codex_args: list[str]) -> tuple[list[str], str, str]:

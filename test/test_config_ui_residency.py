@@ -375,11 +375,11 @@ def test_missing_config_save_keeps_a_retained_demo_session_ordinary(
         status, body = _apply(handle, config['text'], config['digest'], 'save')
         assert status == 200 and body['residency_changed_agents'] == [], body
         assert '[residency]' not in config_path.read_text(encoding='utf-8')
-        # An explicit project default would hand the session to a worker: the guard refuses it.
+        # The panel can pin Auto while preserving the ordinary native route.
         _, config = _call(handle, '/api/config')
         status, body = _apply(handle, config['text'] + '\n[residency]\ndefault_mode = "auto"\n', config['digest'], 'save')
-        assert status == 409 and body['reasons'] == {'demo': 'ordinary_session'}, body
-        assert '[residency]' not in config_path.read_text(encoding='utf-8')
+        assert status == 200 and body['residency_changed_agents'] == [], body
+        assert 'default_mode = "auto"' in config_path.read_text(encoding='utf-8')
 
 
 def test_existing_config_is_served_verbatim_without_residency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

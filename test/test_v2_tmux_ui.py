@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import cli.services.tmux_ui as tmux_ui
 import cli.services.tmux_ui_runtime.helpers as tmux_helpers
+from cli.services.tmux_ui_runtime import wake
 
 
 def test_keeper_import_does_not_cycle_through_tmux_ui() -> None:
@@ -26,6 +27,48 @@ def test_keeper_import_does_not_cycle_through_tmux_ui() -> None:
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_wake_key_uses_the_matching_project_and_only_wakes_an_asleep_agent(monkeypatch, tmp_path: Path) -> None:
+    from ccbd import socket_client
+
+    tmux_socket = str(tmp_path / 'tmux.sock')
+    daemon_socket = str(tmp_path / 'ccbd.sock')
+    identity = dict(project_id='project', tmux_socket_path=tmux_socket)
+    pane = ['%9|ccbd|project|coder']
+    state = ['hibernated']
+    wakes = []
+
+    class Client:
+        def __init__(self, path, *, timeout_s):
+            assert path == daemon_socket
+
+        def ping(self, target):
+            assert target == 'ccbd'
+            return identity
+
+        def request(self, operation, payload):
+            assert operation == 'project_residency'
+            if payload == {'action': 'status'}:
+                return {'agents': [{'name': 'coder', 'state': state[0]}]}
+            wakes.append(payload)
+            return {'status': 'accepted'}
+
+    monkeypatch.setattr(wake.subprocess, 'check_output', lambda *args, **kwargs: pane[0])
+    monkeypatch.setattr(socket_client, 'CcbdClient', Client)
+    assert wake.wake_pane(tmux_socket, daemon_socket, '%9')
+    state[0] = 'resident'
+    assert not wake.wake_pane(tmux_socket, daemon_socket, '%9')
+    state[0] = 'hibernated'
+    identity['project_id'] = 'another-project'
+    assert not wake.wake_pane(tmux_socket, daemon_socket, '%9')
+    identity['project_id'] = 'project'
+    identity['tmux_socket_path'] = str(tmp_path / 'another.sock')
+    assert not wake.wake_pane(tmux_socket, daemon_socket, '%9')
+    identity['tmux_socket_path'] = tmux_socket
+    pane[0] = '%9||project|coder'
+    assert not wake.wake_pane(tmux_socket, daemon_socket, '%9')
+    assert wakes == [{'action': 'wake', 'agent': 'coder'}]
 
 
 def test_set_tmux_ui_active_runs_expected_script_from_current_install_root(monkeypatch, tmp_path: Path) -> None:

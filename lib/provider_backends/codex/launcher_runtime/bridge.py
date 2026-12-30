@@ -80,7 +80,7 @@ def bridge_runtime_env(runtime_dir: Path, *, prepared_state: dict[str, object] |
         )
     )
     state = prepared_state or {}
-    if bool(state.get('codex_app_server_enabled')):
+    if bool(state.get('codex_app_server_enabled')) and not state.get('codex_pane_terminal'):
         env.update({str(key): str(value) for key, value in dict(state.get('codex_app_server_env') or {}).items()})
         env['CCB_CODEX_APP_SERVER_COMMAND_JSON'] = json.dumps(
             list(state.get('codex_app_server_command') or ()),

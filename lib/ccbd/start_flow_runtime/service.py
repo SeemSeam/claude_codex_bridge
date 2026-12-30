@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import time
 
+from ccbd.interactive_hibernation import retained as retains_native_pane
 from ccbd.models import CcbdStartupAgentResult
 from ccbd.services.project_namespace_pane import backend_socket_matches, same_tmux_socket_path
 from provider_backends.residency import transport
@@ -208,14 +209,15 @@ def run_start_flow(
             prepared = prepared_by_agent[agent_name]
             try:
                 assigned_pane_id = tmux_layout.agent_panes.get(agent_name)
-                # Only a start that created its namespace in this call may prove a pane its own:
-                # the agent's exact topology pane, one no restart of this call replaced.
-                own_placeholder = (
-                    fresh_namespace and namespace_topology_managed and bool(assigned_pane_id)
+                topology_pane = (
+                    namespace_topology_managed and bool(assigned_pane_id)
                     and (namespace_agent_panes or {}).get(agent_name) == assigned_pane_id
                     and agent_name not in (restart_agent_panes or {})
                     and not _namespace_is_herdr(namespace_backend_family=namespace_backend_family,
                                                 namespace_backend_impl=namespace_backend_impl)
+                )
+                retained_pane = topology_pane and (
+                    retains_native_pane(paths, agent_name) or getattr(prepared.spec, 'native_residency', False)
                 )
                 placeholder_proof = _fresh_placeholder_proof(
                     tmux_backend=tmux_backend,
@@ -227,11 +229,14 @@ def run_start_flow(
                     window_name=prepared.window_name,
                     agent_name=agent_name,
                     pane_id=assigned_pane_id,
-                ) if own_placeholder else None
-                # The gate changes only for a launch that has a proof to hand over.
-                placeholder_kwargs = {} if placeholder_proof is None else {
+                ) if topology_pane and (fresh_namespace or retained_pane) else None
+                # The legacy worker gate trusts only a placeholder created in this start.
+                # A sealed native pane may also retry in the same namespace after interruption.
+                placeholder_kwargs = {} if not fresh_namespace or placeholder_proof is None else {
                     'worker_gate_placeholder_fn': lambda _agent_name: placeholder_proof,
                 }
+                if retained_pane and placeholder_proof is not None:
+                    placeholder_kwargs['retained_pane_proof'] = placeholder_proof
                 execution = deps.start_agent_runtime_impl(
                     context=context,
                     command=command,
@@ -632,15 +637,15 @@ def _fresh_placeholder_proof(
     agent_name: str,
     pane_id: str | None,
 ):
-    """This start's own placeholder of ``agent_name``, as a proof answered live on every call.
+    """Prove the topology slot's placeholder or a retained pane's launch identity.
 
     Only a start that created its namespace in this call has one: nothing ran in that pane
     yet. The launch record of a worker a graceful stop retired still names a pane by id, and a
     new server numbers its panes from the start, so that id may be this one. The proof holds
     when the record names exactly this socket and pane, tmux describes the pane as the agent's
     in the current topology with no launch of its own, and the pane's own process is the
-    placeholder the namespace spawns, the same process before and after. Anything tmux or
-    ``/proc`` cannot say proves nothing.
+    placeholder the namespace spawns, the same process before and after. The retained
+    pane path can ask for an already published launch and separately verify its painter.
     """
     pane = str(pane_id or '').strip()
     if (not pane.startswith('%') or not tmux_socket_path or not str(tmux_session_name or '').strip()
@@ -648,25 +653,33 @@ def _fresh_placeholder_proof(
         return None
     window = str(window_name or '').strip() or None
 
-    def proves(socket_path: str, named: str) -> bool:
+    def proves(socket_path: str, named: str, launch_id: str = '') -> bool:
         if named != pane or not same_tmux_socket_path(socket_path, tmux_socket_path):
             return False
-        record = _best_effort_query_tmux_pane_evidence(
-            tmux_backend,
-            tmux_socket_path=tmux_socket_path,
-            inspect_project_namespace_pane_fn=inspect_project_namespace_pane_fn,
-            pane_id=pane,
-            max_settle_attempts=0,
-        )
+        if launch_id:
+            if not backend_socket_matches(tmux_backend, tmux_socket_path):
+                return False
+            try:
+                record = inspect_project_namespace_pane_fn(tmux_backend, pane)
+            except Exception:
+                return False
+        else:
+            record = _best_effort_query_tmux_pane_evidence(
+                tmux_backend,
+                tmux_socket_path=tmux_socket_path,
+                inspect_project_namespace_pane_fn=inspect_project_namespace_pane_fn,
+                pane_id=pane,
+                max_settle_attempts=0,
+            )
         return bool(
             record is not None
             and str(getattr(record, 'pane_id', '') or '').strip() == pane
             and str(getattr(record, 'agent_label', '') or '').strip() == agent_name
-            and not str(getattr(record, 'ccb_session_id', '') or '').strip()
+            and str(getattr(record, 'ccb_session_id', '') or '').strip() == launch_id
             and record.matches_authoritative_topology(
                 tmux_session_name=tmux_session_name, project_id=project_id, role='agent', slot_key=agent_name,
-                window_name=window, namespace_epoch=namespace_epoch)
-            and _runs_placeholder(getattr(record, 'pane_pid', None))
+                window_name=window, namespace_epoch=namespace_epoch, require_alive=not launch_id)
+            and (bool(launch_id) or _runs_placeholder(getattr(record, 'pane_pid', None)))
         )
 
     return proves

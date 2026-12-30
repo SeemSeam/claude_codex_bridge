@@ -73,6 +73,10 @@ def mode(spec) -> str:
     ValueError.
     """
     provider = _provider_of(spec)
+    if getattr(spec, 'native_residency', False):
+        from .native_pane import PROVIDERS
+        if provider in PROVIDERS:
+            return ALWAYS
     want = _requested_worker(spec, provider)
     if (want in WORKER_MODES and sys.platform == 'linux' and not _protected(spec)
             and (provider == LEGACY_OMP_PROVIDER or supported(provider))):

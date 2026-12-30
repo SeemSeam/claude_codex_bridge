@@ -59,7 +59,23 @@ def start_submission(
     request_anchor = request_anchor_fn(job.job_id)
     no_wrap = no_wrap_requested(job)
     prompt = job.request.body if no_wrap else wrap_prompt_fn(job.request.body, request_anchor)
-    send_prompt_to_runtime_target(prepared.backend, prepared.pane_id, prompt)
+    native_dispatch = {}
+    if binding.get('opencode_native_residency') is True:
+        from types import SimpleNamespace
+
+        from provider_backends.opencode.interactive_residency import InteractiveOpenCode
+        from storage.paths import PathLayout
+
+        layout = PathLayout(Path(binding['start_dir']))
+        runtime = SimpleNamespace(
+            project_id=layout.project_id, agent_name=job.agent_name, provider=provider,
+            workspace_path=str(prepared.work_dir), pane_id=prepared.pane_id,
+            tmux_socket_path=binding['tmux_socket_path'],
+        )
+        terminal = InteractiveOpenCode(runtime, binding, layout)
+        native_dispatch = {'native_terminal': terminal, 'native_pending_prompt': prompt}
+    else:
+        send_prompt_to_runtime_target(prepared.backend, prepared.pane_id, prompt)
 
     return ProviderSubmission(
         job_id=job.job_id,
@@ -72,6 +88,7 @@ def start_submission(
         diagnostics={"provider": provider, "mode": "active", "workspace_path": str(prepared.work_dir)},
         runtime_state={
             "mode": "active",
+            **native_dispatch,
             "reader": reader,
             "state": state,
             "backend": prepared.backend,

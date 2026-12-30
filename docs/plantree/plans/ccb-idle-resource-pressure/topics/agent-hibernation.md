@@ -3,28 +3,27 @@
 Date: 2026-10-21
 Updated: 2026-12-29
 
+For the current restart migration and native-pane design, see
+[native-pane hibernation](native-pane-hibernation.zh.md).
+
 ## 8.8.1 candidate
 
-On Linux tmux, the Config panel's project Auto policy can hibernate an
-existing ordinary OMP Agent in its own pane. The daemon proves native
-inactivity and the exact restorable transcript, leaves mailbox claims and
-terminal recovery fenced, and asks OMP to close cooperatively through its
-Collab admission lock. A queued request or panel Wake reopens the same
-session and verifies its transcript before dispatch. A draft, open terminal
-client, pending Collab input or background work defers sleep. The detached
-OMP service remains running.
+On Linux tmux, project Auto hibernates verified native OMP, Pi and
+OpenCode sessions in their original panes. The terminal relay freezes input
+while the daemon confirms inactivity and seals the restorable history.
+OMP additionally exits through the Collab admission lock. An attached
+tmux client can stay open. A draft, pending Collab input or background
+work defers sleep. OMP's separate upstream service can outlive the TUI.
 
-The local fixture exercises an ordinary OMP pane with OMP 19.4.11 and an
-isolated loopback model. It covers busy and draft refusal, two FIFO requests
-with context continuity and same-pane wake, automatic idle sleep, daemon
-detach and restart, and refusal of a corrupted checkpoint. Existing OMP
-processes need the updated completion extension to expose the native probes.
-
-The all-Provider release goal remains open. Ordinary Codex and Pi need
-verified cooperative exit and exact resume in their interactive routes.
-The managed worker mode is a separate execution path. Ordinary Provider
-qualification also needs interactive wake and recovery after loss of the
-tmux namespace. Storage accounting remains read-only.
+A queued request, panel Wake or the tmux prefix followed by uppercase
+`W` restores the same session. The daemon verifies history and editor
+readiness before allowing dispatch. Text typed while parked returns as an
+unsent draft. The real CLI fixtures exercise project restart, tmux rebuild,
+FIFO, process exit and private source state. The
+[implementation status](../implementation-status.md) records provider-specific
+results. Codex and Claude have native recovery probes and still need
+production sleep gates. The full 21-provider acceptance remains open.
+Storage accounting remains read-only.
 
 Dedicated workers have their own Linux tmux residency policy. It covers OMP
 and Providers with a worker driver. A Pi worker can also use Pi's native

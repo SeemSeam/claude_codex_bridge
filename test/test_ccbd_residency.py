@@ -57,11 +57,15 @@ class ManualExecutor:
         self.submissions: list[tuple[str, float]] = []
         self.closed = False
 
-    def submit(self, key: str, *, delay_s: float = 0.0) -> bool:
+    def submit(self, key: str, *, delay_s: float = 0.0, expedite: bool = False) -> bool:
         self.submissions.append((key, delay_s))
-        if self.closed or key in self.due or key in self.delayed:
+        if self.closed or key in self.due:
             return False
-        if delay_s > 0:
+        if key in self.delayed:
+            if not expedite:
+                return False
+            del self.delayed[key]
+        if delay_s > 0 and not expedite:
             self.delayed[key] = delay_s
         else:
             self.due.append(key)
@@ -320,6 +324,25 @@ def test_executor_drops_hints_for_covered_keys_and_close_drops_queued_work() -> 
     _wait_until(lambda: not executor.stats()['worker_alive'])
     assert runs == ['a']
     assert executor.submit('b') is False
+
+
+def test_explicit_wake_advances_a_delayed_key() -> None:
+    completed = threading.Event()
+    runs = []
+
+    def run(key):
+        runs.append(key)
+        completed.set()
+
+    executor = ResidencyExecutor(run)
+    try:
+        assert executor.submit('agent', delay_s=30)
+        assert not executor.submit('agent')
+        assert executor.submit('agent', expedite=True)
+        assert completed.wait(2)
+        assert runs == ['agent'] and executor.stats()['delayed'] == 0
+    finally:
+        executor.close()
 
 
 def test_executor_keeps_the_worker_alive_after_a_failing_attempt() -> None:

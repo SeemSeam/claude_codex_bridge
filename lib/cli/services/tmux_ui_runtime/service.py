@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import shlex
+import sys
 
 from terminal_runtime.tmux_theme import render_tmux_session_theme
 
+from . import wake
 from .helpers import build_tmux_backend, detect_ccb_version, script_path
 from .tmux import active_session_pane_id, pane_option_value, tmux_run
 
@@ -39,6 +41,11 @@ def apply_project_tmux_ui(
         tmux_socket_path=socket_path,
         session_name=session_name,
     )
+    if sys.platform == 'linux' and ccbd_socket_path:
+        tmux_run(
+            resolved_backend,
+            ['bind-key', 'W', 'run-shell', '-b', wake.tmux_command(socket_path, ccbd_socket_path)],
+        )
     _apply_pane_theme(
         resolved_backend,
         session_name=session_name,

@@ -8,7 +8,7 @@ import subprocess
 import time
 import uuid
 
-from provider_backends.codex.runtime_artifacts import GenerationLock, codex_runtime_artifact_layout
+from provider_backends.codex.runtime_artifacts import GenerationLock, _pid_alive, codex_runtime_artifact_layout
 
 
 class ManagedCodexAppServer:
@@ -263,14 +263,6 @@ class _PidOwner:
         self.generation = generation
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
 def _socket_inode(path: Path) -> int | None:
     """Inode of a Unix socket node at [path], or None when absent/other type."""
     try:

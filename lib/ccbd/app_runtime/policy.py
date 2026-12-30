@@ -26,20 +26,20 @@ def persist_start_policy(
 
 
 def recovery_start_options(app) -> tuple[bool, bool]:
+    return recovery_start_options_impl(_load_start_policy(app))
+
+
+def _load_start_policy(app) -> CcbdStartPolicy | None:
     try:
-        policy = app.start_policy_store.load()
+        return app.start_policy_store.load()
     except Exception:
-        policy = None
-    return recovery_start_options_impl(policy)
+        return None
 
 
 def mount_agent_from_policy(app, agent_name: str) -> None:
     if _background_recovery_suspended(app):
         return
-    try:
-        policy = app.start_policy_store.load()
-    except Exception:
-        policy = None
+    policy = _load_start_policy(app)
     if policy is None:
         return
     restore, auto_permission = recovery_start_options_impl(policy)
@@ -61,7 +61,12 @@ def mount_agent_from_policy(app, agent_name: str) -> None:
 def remount_project_from_policy(app, reason: str) -> None:
     if _background_recovery_suspended(app):
         return
-    restore, auto_permission = recovery_start_options(app)
+    # A graceful stop clears this policy. A stale pane discovered during the next daemon
+    # bootstrap cannot authorize a cold relaunch ahead of the explicit start request.
+    policy = _load_start_policy(app)
+    if policy is None:
+        return
+    restore, auto_permission = recovery_start_options_impl(policy)
     reason_text = str(reason or '').strip()
     _start_runtime_supervisor(
         app,

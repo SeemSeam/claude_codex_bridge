@@ -25,11 +25,13 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 from typing import Any
 
 from agents.models import IMPLICIT_RESIDENCY, AgentSpec
 from agents.models_runtime.config_runtime.residency import resolve_agent_residency
 from provider_backends.residency import policy
+from provider_backends.residency.worker_handoff import handoff_path
 from storage.paths import PathLayout
 
 # What a worker leaves in the Agent's directory: the daemon's record of a hibernated worker and
@@ -44,6 +46,109 @@ _MAX_RECORD_BYTES = 256 * 1024
 _OPEN_FLAGS = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
 
 _MISSING, _OK, _DOUBT = 'missing', 'ok', 'doubt'
+
+
+def apply_native_residency_history(project_root, agents, *, auto):
+    """Keep a verified native launch on its route without changing the config text."""
+    from provider_backends.residency.native_pane import PROVIDERS, WORKER_HANDOFF_PROVIDERS
+
+    if (project_root is None or sys.platform != 'linux'
+            or not any(spec.provider in PROVIDERS for spec in agents.values())):
+        return agents
+    from provider_core.pathing import session_filename_for_agent
+
+    layout = PathLayout(project_root)
+    result = dict(agents)
+    for name, spec in agents.items():
+        if (spec.provider not in PROVIDERS or spec.provider_command_template is not None
+                or policy.requested(spec) not in (None, policy.AUTO)
+                or policy._protected(spec)
+                or spec.env.get(policy.LEGACY_OMP_ENV_NAME) not in (None, '1')):
+            continue
+        state, sidecar = _read_object(layout.ccb_dir / session_filename_for_agent(spec.provider, name))
+        runtime_ref = sidecar.get('provider_runtime_backend_ref') if state is _OK else None
+        reference_provider = runtime_ref.get('provider') if isinstance(runtime_ref, dict) else None
+        same_agent = (state is _OK and sidecar.get('provider', reference_provider) == spec.provider
+                      and sidecar.get('agent_name') == name
+                      and sidecar.get('ccb_project_id') == layout.project_id and sidecar.get('ccb_session_id')
+                      and sidecar.get('terminal') == 'tmux' and sidecar.get('active') is not False)
+        ordinary = same_agent and not any(key in sidecar for key in _WORKER_RECORD_KEYS)
+        if spec.provider == 'opencode' and state is _OK:
+            from provider_backends.opencode.interactive_residency import terminal_supported
+
+            if not terminal_supported(spec, sidecar):
+                continue
+        native = ordinary and sidecar.get(f'{spec.provider}_native_residency') is True
+        if auto:
+            native = (native or (spec.provider in WORKER_HANDOFF_PROVIDERS
+                                 and _present(handoff_path(layout, name, spec.provider)) is not _MISSING)
+                      or ordinary and _takes_default(spec)
+                      or spec.provider == 'omp' and same_agent and _retired_omp_worker(layout, name, sidecar))
+        if native:
+            result[name] = replace(spec, native_residency=True)
+    return result
+
+
+def _retired_omp_worker(layout: PathLayout, name: str, launch: dict) -> bool:
+    # Earlier releases discarded the sleep record on stop. The old launch's
+    # native extension log can still attest which managed transcript to reopen.
+    state, runtime = _read_object(layout.agent_runtime_path(name))
+    launch_id, work_dir = launch.get('ccb_session_id'), launch.get('work_dir')
+    if not (state is _OK and isinstance(work_dir, str) and Path(work_dir).is_absolute()
+            and isinstance(launch_id, str) and launch.get('omp_worker_signature')
+            and launch.get('omp_restore_enabled') is True and not launch.get('omp_explicit_session_control')
+            and _present(layout.agent_dir(name) / _HIBERNATION_RECORD) is _MISSING
+            and retired_omp_worker_stop(layout, name, launch, runtime)):
+        return False
+    from provider_backends.omp.session import pane_event_paths, resume_binding_for_launch
+    from provider_core.pathing import session_filename_for_agent
+
+    events, _ = pane_event_paths(layout.agent_provider_runtime_dir(name, 'omp'), launch_id)
+    try:
+        if launch.get('omp_completion_event_log') != str(events) or not stat.S_ISREG(events.lstat().st_mode):
+            return False
+    except OSError:
+        return False
+
+    binding = resume_binding_for_launch(
+        layout.ccb_dir / session_filename_for_agent('omp', name),
+        agent_name=name, project_id=layout.project_id, work_dir=Path(work_dir),
+        session_dir=layout.agent_provider_state_dir(name, 'omp') / 'sessions',
+    )
+    return binding.get('omp_resume_status') == 'exact_session_ready'
+
+
+def retired_omp_worker_stop(layout: PathLayout, name: str, launch: dict, runtime: dict) -> bool:
+    if not (runtime.get('agent_name') == name and runtime.get('project_id') == layout.project_id
+            and runtime.get('provider') == 'omp' and runtime.get('workspace_path') == launch.get('work_dir')):
+        return False
+    if runtime.get('state') == runtime.get('desired_state') == 'stopped':
+        return not any(runtime.get(field) for field in ('pane_id', 'active_pane_id', 'runtime_ref', 'pid', 'runtime_pid'))
+    # Some older daemons published one more heartbeat from the old generation
+    # while stopping. Require both records of the successful project shutdown
+    # to identify the old launch even when its runtime row still says mounted.
+    if not (runtime.get('desired_state') == 'mounted' and runtime.get('pane_id') == launch.get('pane_id')
+            and runtime.get('tmux_socket_path') == launch.get('tmux_socket_path')):
+        return False
+    ns_state, namespace = _read_object(layout.ccbd_state_path)
+    report_state, report = _read_object(layout.ccbd_shutdown_report_path)
+    if not (ns_state is _OK and report_state is _OK
+            and namespace.get('project_id') == report.get('project_id') == layout.project_id
+            and namespace.get('tmux_socket_path') == launch.get('tmux_socket_path')
+            and namespace.get('last_destroy_reason') == report.get('trigger') == 'stop_all'
+            and report.get('status') == 'ok' and report.get('forced') is False
+            and isinstance(report.get('stopped_agents'), list) and name in report['stopped_agents']
+            and isinstance(namespace.get('last_destroyed_at'), str) and isinstance(report.get('generated_at'), str)
+            and namespace['last_destroyed_at'] >= report['generated_at']):
+        return False
+
+    from provider_core.pathing import session_filename_for_agent
+
+    try:
+        sidecar = layout.ccb_dir / session_filename_for_agent('omp', name)
+        return sidecar.lstat().st_mtime_ns <= layout.ccbd_shutdown_report_path.lstat().st_mtime_ns
+    except OSError:
+        return False
 
 
 def preserve_ordinary_agents(project_root: Path | None, agents: Mapping[str, AgentSpec]) -> tuple[str, ...]:
@@ -216,4 +321,4 @@ def _read_object(path: Path) -> tuple[str, dict[str, Any] | None]:
     return (_OK, payload) if isinstance(payload, dict) else (_DOUBT, None)
 
 
-__all__ = ['preserve_ordinary_agents']
+__all__ = ['apply_native_residency_history', 'preserve_ordinary_agents']

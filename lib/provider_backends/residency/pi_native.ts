@@ -47,11 +47,13 @@
  * task is the single writer: until it is over, block submission before the
  * native editor clears the draft or queues it for a retry.
  */
-import { Socket } from "node:net";
+import { createServer, Socket, type Server } from "node:net";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import { getKeybindings, matchesKey } from "@mariozechner/pi-tui";
 
 const FD_ENV = "CCB_PI_CONTROL_FD";
+const PANE_SOCKET_ENV = "CCB_PI_RESIDENCY_SOCKET";
 const CHANNEL = Symbol.for("ccb.residency.pi_native");
 const MAX_LINE = 8 * 1024 * 1024;
 const COMPACTION_STALE_MS = 15 * 60 * 1000;
@@ -65,6 +67,7 @@ type Ui = {
   notify(message: string, type?: "info" | "warning" | "error"): void;
   onTerminalInput(handler: (data: string) => { consume?: boolean } | undefined): () => void;
   getEditorText(): string;
+  setEditorText(text: string): void;
   setWidget(key: string, content: (tui: Tui) => { render(): string[]; invalidate(): void }, options?: { placement?: "aboveEditor" | "belowEditor" }): void;
 };
 type Ctx = {
@@ -73,6 +76,7 @@ type Ctx = {
   sessionManager: {
     getSessionId(): string;
     getSessionFile(): string | undefined;
+    getLeafId(): string | null;
     buildSessionContext(): { messages: unknown[] };
   };
   model: unknown;
@@ -95,30 +99,64 @@ type Channel = {
   sessionFile: string;
   owner: ((line: string) => void) | null;
   activity: number;
+  panePath: string;
+  paneOwner: ((socket: Socket, line: string) => void) | null;
+  paneServer: Server | null;
+  instance: string;
 };
 
 const fdText = process.env[FD_ENV];
+const panePath = process.env[PANE_SOCKET_ENV] ?? "";
 delete process.env[FD_ENV];
+delete process.env[PANE_SOCKET_ENV];
 
 function openChannel(): Channel | null {
   // Only this module writes that symbol, and always a Channel.
   const existing = Reflect.get(globalThis, CHANNEL) as Channel | undefined;
   if (existing) return existing;
-  if (!fdText || !/^\d+$/.test(fdText) || Number(fdText) < 3) return null;
-  const channel: Channel = { socket: null, rest: "", queued: [], sessionFile: "", owner: null, activity: 0 };
+  const fd = fdText && /^\d+$/.test(fdText) && Number(fdText) >= 3 ? Number(fdText) : null;
+  if (fd === null && !panePath) return null;
+  const channel: Channel = {
+    socket: null, rest: "", queued: [], sessionFile: "", owner: null, activity: 0,
+    panePath: fd === null ? panePath : "", paneOwner: null, paneServer: null, instance: randomUUID(),
+  };
   try {
-    const socket = new Socket({ fd: Number(fdText), readable: true, writable: true });
-    channel.socket = socket;
-    socket.setEncoding("utf8");
-    socket.on("data", (text: string) => receive(channel, text));
-    socket.on("error", () => close(channel));
-    socket.on("close", () => close(channel));
-    socket.unref();
+    if (fd !== null) {
+      const socket = new Socket({ fd, readable: true, writable: true });
+      channel.socket = socket;
+      socket.setEncoding("utf8");
+      socket.on("data", (text: string) => receive(channel, text));
+      socket.on("error", () => close(channel));
+      socket.on("close", () => close(channel));
+      socket.unref();
+    }
   } catch {
     return null;
   }
   Reflect.set(globalThis, CHANNEL, channel, globalThis);
   return channel;
+}
+
+function openPaneServer(channel: Channel): void {
+  if (!channel.panePath || channel.paneServer) return;
+  const server = createServer((socket) => {
+    let buffer = "";
+    socket.setEncoding("utf8");
+    socket.setTimeout(2000, () => socket.destroy());
+    socket.on("error", () => socket.destroy());
+    socket.on("data", (data: string) => {
+      buffer += data;
+      if (buffer.length > MAX_LINE) return socket.destroy();
+      const end = buffer.indexOf("\n");
+      if (end < 0) return;
+      socket.pause();
+      if (channel.paneOwner) channel.paneOwner(socket, buffer.slice(0, end));
+      else socket.end();
+    });
+  });
+  server.on("error", () => { channel.paneServer = null; });
+  server.listen(channel.panePath, () => server.unref());
+  channel.paneServer = server;
 }
 
 function receive(channel: Channel, text: string): void {
@@ -214,6 +252,8 @@ export default function ccbPiNative(pi: Pi): void {
   let tui: Tui | null = null;
   let editor: Editor | null = null;
   let exiting = "user";
+  let paneExiting = false;
+  let installedDraft = '';
   let sessionId = "";
   let sessionFile = "";
   let mailbox: Mailbox | null = null;
@@ -467,12 +507,83 @@ export default function ccbPiNative(pi: Pi): void {
     }
   };
 
+  // A regular pane keeps the native keyboard. CCB submits directly to Pi so
+  // a dispatch never sends Enter over text that arrived in the editor.
+  const paneRequest = (socket: Socket, line: string): void => {
+    const result = (reply: Record<string, unknown>, done?: () => void): void => {
+      socket.end(JSON.stringify({ ...reply, pid: process.pid, instance: channel.instance }) + "\n", done);
+    };
+    const context = ctx;
+    try {
+      const value = JSON.parse(line);
+      if (context === null || !context.hasUI || value.actor !== process.env.CCB_CALLER_ACTOR
+          || value.launch !== process.env.CCB_SESSION_ID) {
+        return result({ state: "blocked", reason: "pane_conflict" });
+      }
+      const current: Record<string, unknown> = { ...state(context), leafId: context.sessionManager.getLeafId() };
+      const busy = paneExiting ? "sleep_in_progress" : refusal(context, "shutdown");
+      if (value.operation === "interactive_probe") {
+        return result({ state: busy ? "blocked" : "idle", reason: busy, ...current });
+      }
+      if (value.instance !== channel.instance
+          || value.sessionId !== current.sessionId || value.sessionFile !== current.sessionFile
+          || value.leafId !== current.leafId) {
+        return result({ state: "blocked", reason: "session_conflict" });
+      }
+      if (value.operation === "interactive_install_draft") {
+        if (busy && busy !== "draft_pending") return result({ state: "blocked", reason: busy });
+        if (typeof value.draft !== "string" || context.ui.getEditorText() !== installedDraft) {
+          return result({ state: "blocked", reason: "draft_pending" });
+        }
+        // A second transfer may include more keys received during the first.
+        // It may replace only the text this transfer installed.
+        if (value.draft !== installedDraft) {
+          context.ui.setEditorText(value.draft);
+          installedDraft = value.draft;
+          channel.activity += 1;
+        }
+        return result({ state: "draft_installed" });
+      }
+      if (value.activity !== current.activity) {
+        return result({ state: "blocked", reason: "activity_changed" });
+      }
+      if (busy) return result({ state: "blocked", reason: busy });
+      if (value.operation === "interactive_submit") {
+        if (typeof value.prompt !== "string" || !value.prompt.trim() || !context.model
+            || !context.modelRegistry.hasConfiguredAuth(context.model)) {
+          return result({ state: "blocked", reason: "prompt_unavailable" });
+        }
+        channel.activity += 1;
+        try {
+          pi.sendUserMessage(value.prompt);
+        } catch {
+          return result({ state: "unknown" });
+        }
+        return result({ state: "accepted" });
+      }
+      if (value.operation !== "interactive_exit") {
+        return result({ state: "blocked", reason: "unknown_operation" });
+      }
+      paneExiting = true;
+      exiting = "shutdown";
+      result({ state: "exiting" }, () => {
+        try {
+          context.shutdown();
+        } catch {
+          paneExiting = false;
+        }
+      });
+    } catch {
+      result({ state: "blocked", reason: "native_unknown" });
+    }
+  };
+
   // -- session ---------------------------------------------------------------
 
   pi.on("session_start", (event: { reason?: unknown }, context: Ctx) => {
     const file = context.sessionManager.getSessionFile() ?? "";
     const id = context.sessionManager.getSessionId();
-    if (channel.sessionFile !== "" && file !== channel.sessionFile) {
+    if (!channel.panePath && channel.sessionFile !== "" && file !== channel.sessionFile) {
       // An in-process child session loads this extension too; the channel belongs to the session ccb started.
       if (event.reason !== "startup") send(channel, { type: "session_changed", sessionId: id, sessionFile: file });
       return;
@@ -482,6 +593,10 @@ export default function ccbPiNative(pi: Pi): void {
     sessionFile = file;
     ctx = context;
     channel.owner = request;
+    if (channel.panePath) {
+      channel.paneOwner = paneRequest;
+      openPaneServer(channel);
+    }
     if (context.hasUI) {
       // A widget factory is the supported way to be handed the TUI. This widget renders nothing.
       context.ui.setWidget("ccb-native", (tuiRef: Tui) => {
@@ -490,6 +605,7 @@ export default function ccbPiNative(pi: Pi): void {
       }, { placement: "belowEditor" });
       context.ui.onTerminalInput((data: string) => {
         channel.activity += 1;
+        if (paneExiting) return { consume: true };
         // Use the same key matcher as the native editor, including remapped
         // submit and follow-up. Don't consume a dialog's confirmation key.
         if (mailbox && editor?.focused) {
@@ -511,6 +627,8 @@ export default function ccbPiNative(pi: Pi): void {
   pi.on("session_shutdown", (event: { reason?: unknown }) => {
     if (ctx === null || channel.owner !== request) return;
     channel.owner = null; // A reload requeues requests until the new runtime binds.
+    channel.paneOwner = null;
+    if (event.reason === "quit") channel.paneServer?.close();
     ctx = null;
     // Whatever was in flight belongs to the new runtime now; nothing more is relayed from here.
     endRetry();
@@ -523,7 +641,7 @@ export default function ccbPiNative(pi: Pi): void {
   });
 
   const refuse = (what: string, context: Ctx): { cancel: boolean } | undefined => {
-    if (ctx === null) return undefined;
+    if (ctx === null || channel.panePath) return undefined;
     try {
       if (context.hasUI) context.ui.notify(`ccb keeps this Pi session: ${what} is disabled here.`, "warning");
     } catch {

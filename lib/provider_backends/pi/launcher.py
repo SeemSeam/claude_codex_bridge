@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shlex
+import sys
 from pathlib import Path
 
 from provider_core.contracts import ProviderRuntimeLauncher
@@ -24,6 +25,7 @@ from provider_backends.pi.session import (
     render_restart_command,
     resume_binding_for_launch,
 )
+from provider_backends.residency import policy
 
 _PI_COMPLETION_SCHEMA_VERSION = 1
 _PI_EXTENSION_FILENAME = "ccb-pi-completion.ts"
@@ -91,6 +93,12 @@ def prepare_launch_context(
         )
     )
     payload["pi_session_dir"] = str(session_dir)
+    if getattr(spec, 'native_residency', False):
+        from ccbd.interactive_hibernation import record_path
+
+        payload['pi_pane_project'] = context.project.project_id
+        payload['pi_pane_lease'] = context.paths.ccbd_lease_path
+        payload['pi_pane_record'] = record_path(context.paths, spec.name)
     return payload
 
 
@@ -128,6 +136,7 @@ def _launch_config() -> NativeCliLaunchConfig:
             "PI_TELEMETRY",
             "CCB_PI_COMPLETION_EVENTS",
             "CCB_PI_DISPATCH_EVENTS",
+            "CCB_PI_RESIDENCY_SOCKET",
         ),
     )
 
@@ -156,6 +165,16 @@ def _build_start_cmd(
             launch_context["pi_resume_status"] = "fresh_restore_disabled"
         elif launch_context.get("pi_resume_status") == "exact_session_ready":
             launch_context["pi_resume_status"] = "exact_session_selected"
+    if 'CCB_PI_RESIDENCY_SOCKET' in spec.env:
+        raise ValueError('CCB_PI_RESIDENCY_SOCKET is reserved for native pane residency')
+    if (sys.platform == 'linux' and launch_context.get('ccb_backend_impl') == 'tmux'
+            and command.restore and not launch_context['pi_explicit_session_control']
+            and not spec.provider_command_template and policy.mode(spec) not in policy.WORKER_MODES):
+        from provider_backends.pi.interactive_residency import control_socket
+        from provider_backends.residency import pi_native
+
+        launch_context['pi_residency_socket'] = str(control_socket(runtime_dir, launch_session_id))
+        launch_context['pi_residency_extension'] = str(Path(pi_native.__file__).with_name('pi_native.ts'))
     _materialize_completion_extension(
         prepared_state,
         runtime_dir=runtime_dir,
@@ -180,7 +199,17 @@ def _build_start_cmd(
             exact_args = f"--session {shlex.quote(resume_path)}"
         else:
             launch_context["pi_resume_status"] = "fresh_native_session_path_missing"
-    return render_restart_command(command_template, exact_args=exact_args) or command_template
+    native_command = render_restart_command(command_template, exact_args=exact_args) or command_template
+    if launch_context.get('pi_residency_socket') and launch_context.get('pi_pane_lease'):
+        from provider_backends.residency.pane_terminal import terminal_command
+
+        launch_context['pi_pane_terminal'] = True
+        return terminal_command(
+            native_command, editor=launch_context['pi_residency_socket'], lease=launch_context['pi_pane_lease'],
+            record=launch_context['pi_pane_record'], actor=spec.name, project=launch_context['pi_pane_project'],
+            launch=launch_session_id,
+        )
+    return native_command
 
 
 def _template_parts(template: object) -> tuple[str, ...]:
@@ -246,6 +275,12 @@ def _build_session_payload(
                 ),
             }
         )
+    if prepared_state.get('pi_residency_socket'):
+        payload['pi_residency_socket'] = prepared_state['pi_residency_socket']
+        if getattr(spec, 'native_residency', False):
+            payload['pi_native_residency'] = True
+        if prepared_state.get('pi_pane_terminal'):
+            payload['pi_pane_terminal'] = True
     return payload
 
 
@@ -260,6 +295,8 @@ def _pi_visible_args(prepared_state: dict[str, object]) -> tuple[str, ...]:
         str(extension_path),
         "--no-approve",
     )
+    if extension := prepared_state.get('pi_residency_extension'):
+        args = (*args, '--extension', str(extension))
     if not bool(prepared_state.get("pi_explicit_session_control")):
         return (*args, PI_RESTART_SESSION_MARKER)
     return args
@@ -282,6 +319,8 @@ def _pi_visible_env(prepared_state: dict[str, object]) -> dict[str, str]:
         "PI_TELEMETRY": "0",
         "CCB_PI_COMPLETION_EVENTS": str(completion_events),
         "CCB_PI_DISPATCH_EVENTS": str(dispatch_events),
+        **({'CCB_PI_RESIDENCY_SOCKET': str(prepared_state['pi_residency_socket'])}
+           if prepared_state.get('pi_residency_socket') else {}),
     }
 
 
@@ -313,7 +352,20 @@ def _materialize_completion_extension(
     completion_events = completion_dir / f"pi-pane-{token}.events.jsonl"
     dispatch_events = completion_dir / f"pi-pane-{token}.dispatch.jsonl"
 
-    _write_owner_only(extension_path, _PI_COMPLETION_EXTENSION_SOURCE)
+    source = _PI_COMPLETION_EXTENSION_SOURCE
+    if prepared_state.get('pi_residency_socket'):
+        # Upstream Pi reports agent_end and does not emit agent_settled.
+        # Successful final responses have no retry continuation. Errors and
+        # tool calls remain progress until a native terminal event proves them.
+        end_event = '    appendEvent("agent_end", { assistant: latestAssistant });'
+        source = source.replace(end_event, end_event + '''
+    const endReason = latestAssistant?.stop_reason;
+    if (activeReqId && (endReason === "stop" || endReason === "length") && !ctx.hasPendingMessages()) {
+      appendEvent("agent_settled", { assistant: latestAssistant });
+      activeReqId = "";
+      latestAssistant = null;
+    }''', 1)
+    _write_owner_only(extension_path, source)
     _touch_owner_only(completion_events)
     _touch_owner_only(dispatch_events)
     prepared_state["pi_completion_schema_version"] = _PI_COMPLETION_SCHEMA_VERSION

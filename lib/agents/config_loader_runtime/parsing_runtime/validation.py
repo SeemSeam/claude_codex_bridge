@@ -319,12 +319,18 @@ def inherit_implicit_residency(
     """Resolve the implicit default of a project whose config names no ``default_mode``.
 
     Such a project inherits ``auto``, except an Agent that already holds an ordinary session:
-    that one keeps it and is named in the returned ``residency_preserved``. A table that names
-    its mode needs no history: ``ProjectConfig`` hands it to every Agent itself.
+    that one keeps it and is named in the returned ``residency_preserved``.
+    A project explicitly set to Auto also keeps supported ordinary sessions on the native route.
     """
+    from ..residency_history import apply_native_residency_history, preserve_ordinary_agents
+
+    auto = residency is None or residency.default_mode == 'auto'
+    agents = apply_native_residency_history(history_root, agents, auto=auto)
     if residency is not None and residency.default_mode_explicit:
+        if auto and history_root is not None:
+            omp_agents = {name: spec for name, spec in agents.items() if spec.provider == 'omp'}
+            return agents, preserve_ordinary_agents(history_root, omp_agents)
         return agents, ()
-    from ..residency_history import preserve_ordinary_agents
 
     preserved = tuple(preserve_ordinary_agents(history_root, agents))
     kept = frozenset(preserved)

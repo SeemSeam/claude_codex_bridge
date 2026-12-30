@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 import os
 import shlex
+import sys
 from pathlib import Path
 
 from agents.models import AgentSpec, normalize_agent_name
@@ -91,6 +92,22 @@ def prepare_launch_context(
     payload['opencode_api_version'] = int(version)
     payload['opencode_api_password_env'] = os.environ.get('CCB_OPENCODE_API_PASSWORD_ENV', '').strip()
     payload.update(_opencode_state_payload(state_dir))
+    if getattr(spec, 'native_residency', False):
+        from ccbd.interactive_hibernation import record_path
+        from provider_core.pathing import session_filename_for_agent
+        from terminal_runtime.retained_frame import read_record
+
+        previous = read_record(context.paths.ccb_dir / session_filename_for_agent('opencode', spec.name))
+        expected_cwd = Path(payload['workspace_path']).resolve()
+        if (previous.get('agent_name') != spec.name or previous.get('ccb_project_id') != context.project.project_id
+                or previous.get('active') is False or previous.get('terminal') != 'tmux'
+                or previous.get('opencode_data_home') != payload['opencode_data_home']
+                or Path(previous.get('work_dir') or '').resolve() != expected_cwd):
+            raise RuntimeError('opencode exact session is not bound to this workspace')
+        payload['opencode_previous_session_id'] = previous.get('opencode_session_id')
+        payload['opencode_pane_project'] = context.project.project_id
+        payload['opencode_pane_lease'] = context.paths.ccbd_lease_path
+        payload['opencode_pane_record'] = record_path(context.paths, spec.name)
     return payload
 
 
@@ -136,6 +153,9 @@ def build_start_cmd(
         **_opencode_memory_env(_path_or_none(launch_context.get('opencode_config_path')), profile),
     }
     cmd_parts = provider_start_parts('opencode')
+    native = _native_terminal_enabled(command, spec, launch_context)
+    if native:
+        opencode_env.update(_native_terminal_env(launch_context, spec, Path(runtime_dir), launch_session_id))
     if launch_context.get('opencode_api_version') == 2:
         from opencode_runtime.native_v2 import OpenCodeV2State
         api_url = str(launch_context.get('opencode_api_url') or '')
@@ -163,7 +183,7 @@ def build_start_cmd(
         if not server:
             cmd_parts.extend(['--server', api_url])
         launch_context['opencode_session_id'] = session_id
-    elif _should_auto_continue(command, spec, cmd_parts):
+    elif not native and _should_auto_continue(command, spec, cmd_parts):
         cmd_parts.append('--continue')
     cmd_parts.extend(spec.startup_args)
     cmd = ' '.join(shlex.quote(str(part)) for part in cmd_parts)
@@ -179,9 +199,51 @@ def build_start_cmd(
     password_env = str(launch_context.get('opencode_api_password_env') or '')
     if launch_context.get('opencode_api_version') == 2 and password_env:
         env_prefix = join_env_prefix(env_prefix, f'export OPENCODE_PASSWORD="${{{password_env}}}"')
-    if env_prefix:
-        return f'{env_prefix}; {cmd}'
-    return cmd
+    start = f'{env_prefix}; {cmd}' if env_prefix else cmd
+    if not native:
+        return start
+    from provider_backends.residency.pane_terminal import terminal_command
+
+    launch_context['opencode_restart_command'] = start
+    if selected := launch_context['opencode_session_id']:
+        start = f'{start} --session {shlex.quote(selected)}'
+    launch_context['opencode_pane_terminal'] = True
+    return terminal_command(
+        start, editor=launch_context['opencode_residency_socket'], lease=launch_context['opencode_pane_lease'],
+        record=launch_context['opencode_pane_record'], actor=spec.name, project=launch_context['opencode_pane_project'],
+        launch=launch_session_id,
+    )
+
+
+def _native_terminal_enabled(command, spec, prepared):
+    if (not getattr(spec, 'native_residency', False) or sys.platform != 'linux'
+            or prepared.get('ccb_backend_impl') != 'tmux' or not command.restore
+            or getattr(command, 'reset_context', False)):
+        return False
+    from provider_backends.opencode.interactive_residency import terminal_supported
+
+    if not terminal_supported(spec, prepared):
+        raise RuntimeError('opencode native residency requires the managed local TUI and state')
+    return True
+
+
+def _native_terminal_env(prepared, spec, runtime_dir, launch_id):
+    from provider_backends.opencode.interactive_residency import exact_session
+    from provider_backends.residency.local_editor import control_socket
+    from storage.atomic import atomic_write_json
+
+    prepared['opencode_session_id'] = exact_session(
+        Path(prepared['opencode_data_home']), Path(prepared['workspace_path']).resolve(),
+        prepared.get('opencode_resume_session_id') or prepared.get('opencode_previous_session_id'), allow_empty=True,
+    )
+    endpoint = control_socket(runtime_dir, launch_id, 'opencode')
+    config = runtime_dir / 'ccb-native-tui.json'
+    plugin = Path(__file__).with_name('native_residency.mjs')
+    atomic_write_json(config, {'plugin': [[str(plugin), {
+        'actor': spec.name, 'launch': launch_id, 'socket': str(endpoint),
+    }]]})
+    prepared['opencode_residency_socket'] = str(endpoint)
+    return {'OPENCODE_TUI_CONFIG': str(config)}
 
 
 def build_session_payload(
@@ -197,9 +259,18 @@ def build_session_payload(
     prepared_state: dict[str, object],
 ) -> dict[str, object]:
     prepared = prepared_state or {}
+    native = {}
+    if prepared.get('opencode_restart_command'):
+        native = dict(
+            opencode_restart_command=prepared['opencode_restart_command'],
+            opencode_residency_socket=prepared['opencode_residency_socket'],
+            opencode_native_residency=True,
+            opencode_pane_terminal=prepared['opencode_pane_terminal'],
+        )
     return {
         'ccb_session_id': launch_session_id,
         'agent_name': spec.name,
+        'provider': 'opencode',
         'ccb_project_id': context.project.project_id,
         'runtime_dir': str(runtime_dir),
         'completion_artifact_dir': str(runtime_dir / 'completion'),
@@ -220,6 +291,7 @@ def build_session_payload(
         'opencode_api_version': int(prepared.get('opencode_api_version') or 1),
         'opencode_api_password_env': str(prepared.get('opencode_api_password_env') or ''),
         **({'opencode_session_id': str(prepared['opencode_session_id'])} if prepared.get('opencode_session_id') else {}),
+        **native,
     }
 
 

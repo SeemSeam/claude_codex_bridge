@@ -24,7 +24,7 @@ from provider_backends.native_cli_support.launcher import (
 from provider_backends.pi.launcher import _PI_COMPLETION_EXTENSION_SOURCE
 from provider_backends.pi.launcher import _has_session_control, _template_parts
 from provider_backends.omp.session import (
-    OMP_RESTART_SESSION_MARKER, never_used, render_restart_command, resume_binding_for_launch,
+    OMP_RESTART_SESSION_MARKER, never_used, pane_event_paths, render_restart_command, resume_binding_for_launch,
 )
 from provider_core.contracts import ProviderRuntimeLauncher
 from provider_core.pathing import session_filename_for_agent
@@ -96,6 +96,14 @@ def prepare_launch_context(
     if policy.mode(spec) in policy.WORKER_MODES:
         payload['omp_worker_lease'] = str(context.paths.ccbd_lease_path)
     session_file = context.paths.ccb_dir / session_filename_for_agent("omp", spec.name)
+    if getattr(spec, 'native_residency', False):
+        from ccbd.interactive_hibernation import record_path
+        from provider_backends.pane_log_support.session import read_session_json
+
+        payload['omp_pane_project'] = context.project.project_id
+        payload['omp_pane_lease'] = context.paths.ccbd_lease_path
+        payload['omp_pane_record'] = record_path(context.paths, spec.name)
+        payload['omp_replacing_worker'] = bool(read_session_json(session_file).get('omp_worker_signature'))
     payload.update(resume_binding_for_launch(
         session_file,
         agent_name=spec.name, project_id=context.project.project_id,
@@ -150,6 +158,8 @@ def _build_start_cmd(
         prepared_state["omp_resume_status"] = "fresh_restore_disabled"
     elif prepared_state.get("omp_resume_status") == "exact_session_ready":
         prepared_state["omp_resume_status"] = "exact_session_selected"
+    if prepared_state.get('omp_replacing_worker') and prepared_state['omp_resume_status'] != 'exact_session_selected':
+        raise ValueError('native OMP migration requires the exact session binding of the retired worker')
     _materialize_completion_extension(
         prepared_state,
         runtime_dir=runtime_dir,
@@ -162,7 +172,8 @@ def _build_start_cmd(
     residency = policy.mode(spec)
     # The legacy opt-in keeps its M5 launch checks on every Agent; an explicit
     # CCB_RESIDENCY on a protected Agent stays an ordinary pane.
-    legacy = policy.requested(spec) is None and spec.env.get('CCB_OMP_WORKER') == '1'
+    legacy = (not getattr(spec, 'native_residency', False)
+              and policy.requested(spec) is None and spec.env.get('CCB_OMP_WORKER') == '1')
     if residency in policy.WORKER_MODES or legacy:
         overrides = any(arg.split('=', 1)[0] in ('--session-dir', '--no-session', '--mode', '--print', '-p', '--')
                         for arg in spec.startup_args)
@@ -221,7 +232,18 @@ def _build_start_cmd(
         raise RuntimeError("omp restart command template must preserve session marker")
     prepared_state["omp_restart_start_cmd_template"] = template
     path = prepared_state.get("omp_resume_session_path") if prepared_state.get("omp_resume_status") == "exact_session_selected" else None
-    return render_restart_command(template, path)
+    native_command = render_restart_command(template, path)
+    if (sys.platform == 'linux' and command.restore and prepared_state.get('ccb_backend_impl') == 'tmux'
+            and prepared_state.get('omp_pane_lease') and prepared_state.get('omp_collab_socket')):
+        from provider_backends.residency.pane_terminal import terminal_command
+
+        prepared_state['omp_pane_terminal'] = True
+        return terminal_command(
+            native_command, editor=prepared_state['omp_collab_socket'], lease=prepared_state['omp_pane_lease'],
+            record=prepared_state['omp_pane_record'], actor=spec.name, project=prepared_state['omp_pane_project'],
+            launch=launch_session_id, omp_collab=True,
+        )
+    return native_command
 
 
 def _build_session_payload(
@@ -282,6 +304,10 @@ def _build_session_payload(
         )
     # Native identity and CCB launch identity are different namespaces.
     payload.pop("omp_session_id", None)
+    if getattr(spec, 'native_residency', False):
+        payload['omp_native_residency'] = True
+    if prepared_state.get('omp_pane_terminal'):
+        payload['omp_pane_terminal'] = True
     for key in ("omp_resume_status", "omp_explicit_session_control", "omp_restore_enabled", "omp_restart_start_cmd_template"):
         payload[key] = prepared_state.get(key)
     if prepared_state.get("omp_resume_status") == "exact_session_selected":
@@ -428,12 +454,9 @@ def _materialize_completion_extension(
     launch_id = str(launch_session_id or "").strip()
     if not launch_id:
         raise RuntimeError("omp launch requires a launch session id")
-    completion_dir = runtime_dir / "completion"
-    completion_dir.mkdir(parents=True, exist_ok=True)
-    token = hashlib.sha256(launch_id.encode("utf-8", "replace")).hexdigest()[:16]
-    extension_path = completion_dir / _OMP_EXTENSION_FILENAME
-    completion_events = completion_dir / f"omp-pane-{token}.events.jsonl"
-    dispatch_events = completion_dir / f"omp-pane-{token}.dispatch.jsonl"
+    completion_events, dispatch_events = pane_event_paths(runtime_dir, launch_id)
+    completion_events.parent.mkdir(parents=True, exist_ok=True)
+    extension_path = completion_events.with_name(_OMP_EXTENSION_FILENAME)
 
     _write_owner_only(extension_path, _omp_completion_extension_source())
     _touch_owner_only(completion_events)

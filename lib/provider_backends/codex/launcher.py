@@ -48,6 +48,12 @@ def prepare_launch_context(
     payload['project_root'] = str(context.project.project_root)
     payload['workspace_path'] = str(prepared_state.get('run_cwd') or plan.workspace_path)
     payload['agent_events_path'] = str(context.paths.agent_events_path(spec.name))
+    if getattr(spec, 'native_residency', False):
+        from ccbd.interactive_hibernation import record_path
+
+        payload['codex_pane_project'] = context.project.project_id
+        payload['codex_pane_lease'] = context.paths.ccbd_lease_path
+        payload['codex_pane_record'] = record_path(context.paths, spec.name)
     return payload
 
 
@@ -79,6 +85,7 @@ def build_session_payload(
     artifacts = codex_runtime_artifact_layout(runtime_dir)
     profile = load_resolved_provider_profile(runtime_dir)
     layout = _resolve_codex_home_layout_impl(runtime_dir, profile)
+    start_cmd = prepared_state.get('codex_persisted_start_cmd', start_cmd)
     payload = {
         'ccb_session_id': launch_session_id,
         'agent_name': spec.name,
@@ -112,6 +119,14 @@ def build_session_payload(
         payload['ccb_continuation_launch_mode'] = 'fork'
     if 'ccb_codex_auto_restore' in prepared_state:
         payload['ccb_codex_auto_restore'] = bool(prepared_state['ccb_codex_auto_restore'])
+    if prepared_state.get('codex_pane_terminal'):
+        payload.update(provider='codex', codex_native_residency=True, codex_pane_terminal=True,
+                       codex_residency_socket=prepared_state['codex_residency_socket'],
+                       codex_resume_id=prepared_state['codex_resume_id'],
+                       codex_native_app_server=prepared_state['codex_native_app_server'],
+                       codex_native_invocation=prepared_state['codex_native_invocation'],
+                       codex_native_env=prepared_state['codex_native_env'],
+                       codex_native_unsets=prepared_state['codex_native_unsets'])
     if bool(prepared_state.get('codex_app_server_enabled')):
         payload['codex_app_server_enabled'] = True
         payload['codex_app_server_socket'] = str(prepared_state.get('codex_app_server_socket') or '')

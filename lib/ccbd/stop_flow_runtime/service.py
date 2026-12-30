@@ -50,7 +50,7 @@ def gate_workers(
             unsettled[agent_name] = TASK_IN_FLIGHT
             continue
         try:
-            worker = worker_lifecycle.inspect(workers, agent_name)
+            worker_lifecycle.inspect(workers, agent_name, project_stop=True)
         except worker_lifecycle.WorkerBusy as exc:
             unsettled[agent_name] = exc.reason
     if unsettled:
@@ -58,7 +58,7 @@ def gate_workers(
     settled: list[worker_lifecycle.SettledWorker] = []
     for agent_name in agent_names:
         try:
-            worker = worker_lifecycle.settle(workers, agent_name, defer_record_drop=True)
+            worker = worker_lifecycle.settle(workers, agent_name, defer_record_drop=True, project_stop=True)
         except worker_lifecycle.WorkerBusy as exc:
             # A worker the first pass admitted declined to close. The workers that did close
             # keep their records: their panes are not destroyed after this.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 from pathlib import Path
@@ -18,6 +19,12 @@ from provider_core.contracts import ProviderSessionBinding
 from project.identity import normalize_work_dir
 
 OMP_RESTART_SESSION_MARKER = "__CCB_OMP_EXACT_SESSION_79AC210B__"
+
+
+def pane_event_paths(runtime_dir: Path, launch_id: str) -> tuple[Path, Path]:
+    completion_dir = runtime_dir / 'completion'
+    token = hashlib.sha256(launch_id.encode('utf-8', 'replace')).hexdigest()[:16]
+    return completion_dir / f'omp-pane-{token}.events.jsonl', completion_dir / f'omp-pane-{token}.dispatch.jsonl'
 
 
 class OmpProjectSession(NativeCliProjectSession):

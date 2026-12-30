@@ -62,6 +62,20 @@ def prepare_launch_context(context, spec, plan, runtime_dir: Path, prepared_stat
     payload['project_root'] = str(context.project.project_root)
     payload['workspace_path'] = str(payload.get('run_cwd') or plan.workspace_path)
     payload['agent_events_path'] = str(context.paths.agent_events_path(spec.name))
+    if getattr(spec, 'native_residency', False):
+        from ccbd.interactive_hibernation import record_path
+        from provider_core.pathing import session_filename_for_agent
+        from terminal_runtime.retained_frame import read_record
+
+        payload['claude_pane_lease'] = context.paths.ccbd_lease_path
+        payload['claude_pane_record'] = record_path(context.paths, spec.name)
+        payload['claude_pane_project'] = context.project.project_id
+        payload['claude_managed_state'] = context.paths.agent_provider_state_dir(spec.name, 'claude')
+        previous = read_record(context.paths.ccb_dir / session_filename_for_agent('claude', spec.name))
+        if (previous.get('agent_name') == spec.name
+                and previous.get('ccb_project_id') == context.project.project_id
+                and Path(previous.get('work_dir') or '').resolve() == Path(payload['workspace_path']).resolve()):
+            payload['claude_previous_launch'] = previous
     return payload
 
 
@@ -98,6 +112,22 @@ def build_start_cmd(
         workspace_path=restore_target.run_cwd,
     )
     settings_path = write_settings_overlay_fn(runtime_dir, profile=profile)
+    native_session = _native_session(command, spec, launch_context, home_overrides)
+    if native_session:
+        from provider_backends.claude.interactive_residency import hook_settings
+        from provider_backends.residency.local_editor import control_socket
+        from storage.atomic import atomic_write_json
+
+        settings = json.loads(settings_path.read_text()) if settings_path is not None else {}
+        if settings.get('disableAllHooks') is True:
+            native_session = None
+        else:
+            hook_settings(settings)
+            if launch_context.get('claude_resume_binding_source') == 'retired_worker':
+                _prepare_inherited_interactive_home(launch_context, home_overrides)
+            settings_path = runtime_dir / 'claude-settings.json'
+            atomic_write_json(settings_path, settings)
+            launch_context['claude_residency_socket'] = str(control_socket(runtime_dir, launch_session_id, 'claude'))
     if command.auto_permission:
         settings_path = _ensure_skip_prompt_settings(runtime_dir, settings_path)
         _ensure_skip_prompt_home_settings(home_overrides)
@@ -159,6 +189,10 @@ def build_start_cmd(
                 '--fork-session',
             ]
         )
+    elif native_session:
+        from provider_backends.claude.interactive_residency import SESSION_MARKER
+
+        cmd_parts.append(SESSION_MARKER)
     elif restore_target.has_history:
         cmd_parts.append('--continue')
     launch_context['ccb_claude_auto_restore'] = bool(
@@ -168,9 +202,60 @@ def build_start_cmd(
 
     cmd = ' '.join(shlex.quote(str(part)) for part in cmd_parts)
     cmd = apply_provider_command_template(cmd, spec.provider_command_template)
+    if native_session and SESSION_MARKER in cmd:
+        command_prefix = f'{env_prefix}; exec ' if env_prefix else 'exec '
+        template = command_prefix + cmd
+        launch_context['claude_restart_command'] = _persistable_start_cmd(template, settings_path=settings_path)
+        launch_context['claude_pane_terminal'] = True
+        initial = template.replace(SESSION_MARKER, '--resume ' + shlex.quote(native_session))
+        launch_context['claude_plain_start_cmd'] = initial
+        return _wrap_native(initial, launch_context, spec.name, launch_session_id)
     if env_prefix:
         return f'{env_prefix}; {cmd}'
     return cmd
+
+
+def _native_session(command, spec, launch, env):
+    if (launch.get('ccb_backend_impl') != 'tmux' or not launch.get('claude_previous_launch')
+            or not _automatic_restore_requested(command, spec) or getattr(command, 'reset_context', False)
+            or any(arg in spec.env for arg in ('VISUAL', 'EDITOR'))
+            or not env.get('CLAUDE_PROJECTS_ROOT')):
+        return None
+    from provider_backends.claude.interactive_residency import exact_previous
+
+    previous = launch['claude_previous_launch']
+    if launch.get('claude_resume_binding_source') == 'retired_worker':
+        previous = {'claude_session_id': launch['claude_resume_session_id']}
+    return exact_previous(previous, projects=Path(env['CLAUDE_PROJECTS_ROOT']),
+                          cwd=Path(launch['workspace_path']).resolve())
+
+
+def _prepare_inherited_interactive_home(launch, env):
+    """An SDK worker has used the app without running its interactive welcome."""
+    from storage.atomic import atomic_write_json
+    from terminal_runtime.retained_frame import read_record
+
+    root = Path(launch['claude_managed_state']).resolve(strict=True)
+    config = Path(env['CLAUDE_CONFIG_DIR'])
+    if config.resolve(strict=True) != config or not config.is_relative_to(root):
+        raise ValueError('Claude native handoff requires a CCB-owned home')
+    path = config / '.claude.json'
+    try:
+        metadata = read_record(path)
+    except FileNotFoundError:
+        metadata = {}
+    if metadata.get('hasCompletedOnboarding') is not True:
+        atomic_write_json(path, {**metadata, 'hasCompletedOnboarding': True})
+
+
+def _wrap_native(command, launch, actor, launch_id):
+    from provider_backends.residency.pane_terminal import terminal_command
+
+    return terminal_command(
+        command, editor=launch['claude_residency_socket'], lease=launch['claude_pane_lease'],
+        record=launch['claude_pane_record'], actor=actor, project=launch['claude_pane_project'],
+        launch=launch_id, frontend='claude',
+    )
 
 
 def resolve_run_cwd(
@@ -205,9 +290,11 @@ def build_session_payload(
 ) -> dict[str, object]:
     layout = prepared_state.get('claude_home_layout')
     persisted_start_cmd = _persistable_start_cmd(
-        start_cmd,
+        prepared_state.get('claude_plain_start_cmd', start_cmd),
         settings_path=runtime_dir / 'claude-settings.json',
     )
+    if prepared_state.get('claude_pane_terminal'):
+        persisted_start_cmd = _wrap_native(persisted_start_cmd, prepared_state, spec.name, launch_session_id)
     payload = {
         'ccb_session_id': launch_session_id,
         'agent_name': spec.name,
@@ -224,6 +311,10 @@ def build_session_payload(
         'claude_start_cmd': persisted_start_cmd,
         'start_cmd': persisted_start_cmd,
     }
+    if prepared_state.get('claude_pane_terminal'):
+        payload.update(provider='claude', claude_native_residency=True, claude_pane_terminal=True,
+                       claude_residency_socket=prepared_state['claude_residency_socket'],
+                       claude_restart_command=prepared_state['claude_restart_command'])
     if layout is not None:
         payload['claude_home'] = str(layout.home_root)
         payload['claude_projects_root'] = str(layout.projects_root)

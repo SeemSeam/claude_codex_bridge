@@ -1608,6 +1608,21 @@ def test_ccbd_request_shutdown_does_not_unmount_replaced_lease_holder(tmp_path: 
     assert app.lifecycle_store.load() == old_lifecycle
 
 
+def test_ccbd_does_not_remount_project_before_explicit_start(tmp_path: Path, monkeypatch) -> None:
+    project_root = tmp_path / 'repo-reflow-before-start'
+    config_path = project_root / '.ccb' / 'ccb.config'
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text('codex:codex\n', encoding='utf-8')
+    bootstrap_project(project_root)
+    app = CcbdApp(project_root)
+    starts = []
+    monkeypatch.setattr(app.runtime_supervisor, 'start', lambda **kwargs: starts.append(kwargs))
+
+    app._remount_project_from_policy('pane_recovery:codex')
+
+    assert starts == []
+
+
 def test_ccbd_foreign_pane_reflow_uses_persisted_start_policy(tmp_path: Path, monkeypatch) -> None:
     project_root = tmp_path / 'repo-reflow-policy'
     project_root.mkdir()

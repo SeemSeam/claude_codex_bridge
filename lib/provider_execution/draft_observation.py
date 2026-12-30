@@ -80,6 +80,10 @@ def inspect_screen(provider: str, screen: dict, *, binding: str) -> Observation:
         bordered_empty = border_width > 0 and _codex_native_placeholder(lines, cursor_x, cursor_y)
         footer = _codex_footer(lines, styled, cursor_x, cursor_y, bordered_empty=bordered_empty)
         if footer is None:
+            if border_width and not bordered_empty and lines[cursor_y].startswith('› ') and lines[cursor_y][2:].strip():
+                # Codex hides its shortcut hint while typing in a narrow
+                # bordered composer. Visible text still blocks dispatch.
+                return result('nonempty', 'codex_draft')
             if border_width and _codex_compact_empty(lines, styled, cursor_x, cursor_y, border_width):
                 return result('empty', 'codex_placeholder')
             return result('unknown', 'composer_layout_unknown')
@@ -211,15 +215,13 @@ def _codex_footer(lines, styled, cursor_x: int, cursor_y: int, *, bordered_empty
     elif footer <= cursor_y+1 or lines[footer-1].strip():
         return None
     first_hint = footer + 1
-    if (
-        bordered_empty
-        and bottom > footer + 1
-        and ' · ' in lines[footer]
-        and all(row.startswith('  ') for row in lines[footer + 1:bottom])
-        and _CODEX_SHORTCUT_HINT.match(lines[bottom])
-    ):
-        # A long status field can wrap before the native shortcuts row.
-        first_hint = bottom
+    if bordered_empty and bottom > footer + 1 and ' · ' in lines[footer]:
+        for index in range(footer + 1, bottom + 1):
+            if _CODEX_SHORTCUT_HINT.match(lines[index]):
+                first_hint = index
+                break
+            if not lines[index].startswith('  '):
+                break
     if any(not _CODEX_SHORTCUT_HINT.match(row) for row in lines[first_hint:bottom+1]):
         return None
     row = lines[footer]

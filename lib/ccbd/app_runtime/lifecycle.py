@@ -546,7 +546,8 @@ def prepare_project_stop(
         # dispatcher's chain lock, so no job is admitted or dispatched, and no worker woken,
         # between a worker's answer and the lifecycle turning stopping, which ends both.
         dispatcher = app.dispatcher
-        with getattr(dispatcher, '_chain_transition_lock', None) or nullcontext():
+        with (getattr(app, 'start_maintenance_lock', None) or nullcontext(),
+              getattr(dispatcher, '_chain_transition_lock', None) or nullcontext()):
             settled_workers, unsettled = gate_workers(paths=app.paths, registry=app.registry, dispatcher=dispatcher)
             if unsettled:
                 # Nothing was stopped: this daemon stays mounted and keeps serving, and the

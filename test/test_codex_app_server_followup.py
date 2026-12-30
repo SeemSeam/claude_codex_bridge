@@ -624,6 +624,17 @@ def test_shutdown_cleanup_removes_dead_owner_artifacts(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux procfs zombie detection')
+def test_shutdown_cleanup_removes_zombie_owner_record(tmp_path: Path) -> None:
+    from provider_backends.codex.runtime_artifacts import cleanup_codex_app_server_shutdown_artifacts
+
+    artifacts = codex_runtime_artifact_layout(tmp_path)
+    with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        artifacts.app_server_pid.write_text(json.dumps({'pid': child.pid, 'generation': 'retired'}))
+        assert cleanup_codex_app_server_shutdown_artifacts(tmp_path) == (artifacts.app_server_pid,)
+
+
 def test_failed_start_restore_never_overwrites_live_successor_record(tmp_path: Path) -> None:
     """#345 review P1-2: a failed start must not restore an older PID
     snapshot over a live foreign generation's claim."""

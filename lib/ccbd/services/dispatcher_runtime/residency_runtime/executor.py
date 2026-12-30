@@ -36,15 +36,17 @@ class ResidencyExecutor:
         self._closed = False
         self._last_error: str | None = None
 
-    def submit(self, key: str, *, delay_s: float = 0.0) -> bool:
-        """Queue ``key``. True when this call queued it, False when a run already covers it."""
+    def submit(self, key: str, *, delay_s: float = 0.0, expedite: bool = False) -> bool:
+        """Queue a key. An explicit action may advance a delayed key to run now."""
         with self._condition:
-            if self._closed:
+            if self._closed or key in self._due:
                 return False
-            if key in self._due or key in self._delayed:
-                return False
+            if key in self._delayed:
+                if not expedite:
+                    return False
+                del self._delayed[key]
             self._start_locked()
-            if delay_s > 0.0:
+            if delay_s > 0.0 and not expedite:
                 self._delayed[key] = self._monotonic() + delay_s
             else:
                 self._due[key] = None

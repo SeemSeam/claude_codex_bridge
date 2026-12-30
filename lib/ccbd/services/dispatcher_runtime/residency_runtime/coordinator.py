@@ -347,6 +347,8 @@ class ResidencyCoordinator:
 
     def _queue_manual_locked(self, action, agent) -> str | None:
         """Mark a manual sleep or wake for the next run of its agent's key; the refusal's code when nothing was queued."""
+        from .interactive import InteractiveSlot
+
         if action not in MANUAL_ACTIONS:
             return 'invalid_action'
         if self._closed:
@@ -364,7 +366,7 @@ class ResidencyCoordinator:
         if slot.manual is not None:
             return 'busy'
         slot.manual, slot.manual_since, slot.manual_waits = action, self._monotonic(), 0
-        self._executor.submit(key)
+        self._executor.submit(key, expedite=action == 'wake' and isinstance(worker, InteractiveSlot))
         return None
 
     def _run_agent(self, agent_name: str) -> None:
@@ -379,7 +381,17 @@ class ResidencyCoordinator:
             if manual is not None:
                 slot.manual_running = True
         if manual is not None:
+            from .interactive import InteractiveSlot
+
             self._manual(agent_name, generation, manual)
+            with self._lock:
+                current = self._slots.get(agent_name)
+                if current is None or not self._current_locked(generation):
+                    return
+                if current.manual is not None and isinstance(self._workers.get(agent_name), InteractiveSlot):
+                    # The native pane operation owns confirmation and failure
+                    # rollback until its next scheduled run.
+                    return
         try:
             observation = evaluate(
                 self._dispatcher,
@@ -430,9 +442,12 @@ class ResidencyCoordinator:
             try:
                 self._activator(fresh)
             except Exception as exc:
+                from .interactive import InteractiveSlot
                 from .workers import NativeBusy
+                worker = self._workers.get(agent_name)
                 self._defer(agent_name, generation, ResidencyReason.ACTIVATION_FAILED,
-                            detail=type(exc).__name__, waiting=isinstance(exc, NativeBusy))
+                            detail=type(exc).__name__, waiting=isinstance(exc, NativeBusy),
+                            delay_limit=worker.transition_delay(exc) if isinstance(worker, InteractiveSlot) else None)
                 return
             # Post-activation truth: a head cancelled or finished while the
             # activator ran is what the next reader must see.
@@ -507,7 +522,9 @@ class ResidencyCoordinator:
 
         if not isinstance(exc, NativeBusy):
             return False
-        if action != 'wake' and not isinstance(self._workers.get(agent_name), interactive.InteractiveSlot):
+        worker = self._workers.get(agent_name)
+        native_pane = isinstance(worker, interactive.InteractiveSlot)
+        if action != 'wake' and not native_pane:
             return False
         with self._lock:
             slot = self._slots.get(agent_name)
@@ -516,8 +533,13 @@ class ResidencyCoordinator:
             if self._monotonic() - slot.manual_since >= managed.OPEN_LIMIT_S:
                 return False
             slot.manual_running = False
-            slot.manual_waits += 1
-            self._executor.submit(agent_name, delay_s=self._backoff.delay(slot.manual_waits))
+            if native_pane and (limit := worker.transition_delay(exc)) is not None:
+                slot.manual_waits = 0
+                delay = min(self._backoff.delay(1), limit)
+            else:
+                slot.manual_waits += 1
+                delay = self._backoff.delay(slot.manual_waits)
+            self._executor.submit(agent_name, delay_s=delay)
             return True
 
     def _record(self, agent_name: str, generation: int, observation: ResidencyObservation) -> bool:
@@ -565,7 +587,7 @@ class ResidencyCoordinator:
         return not self._closed and self._generation == generation
 
     def _defer(self, agent_name: str, generation: int, reason: ResidencyReason, *, detail: str,
-               waiting: bool = False) -> None:
+               waiting: bool = False, delay_limit: float | None = None) -> None:
         """Record why the attempt was deferred and schedule the backoff retry."""
         observed_at = self._clock()
         with self._lock:
@@ -576,8 +598,12 @@ class ResidencyCoordinator:
             # can outlive the launch retry window. Re-observe the mailbox at
             # capped intervals; actual startup and identity failures still park.
             waiting = waiting and agent_name in self._workers
-            slot.failures = min(slot.failures + 1, self._backoff.max_failures + 1)
-            delay = self._backoff.delay(slot.failures)
+            if delay_limit is not None:
+                slot.failures = 1
+                delay = min(self._backoff.delay(slot.failures), delay_limit)
+            else:
+                slot.failures = min(slot.failures + 1, self._backoff.max_failures + 1)
+                delay = self._backoff.delay(slot.failures)
             retry = waiting or slot.failures <= self._backoff.max_failures
             base = slot.observation or ResidencyObservation.pending(agent_name, mode=self._mode)
             slot.observation = replace(

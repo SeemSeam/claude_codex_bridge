@@ -346,6 +346,7 @@ class Supervisor:
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
         self.phase, self.detail = "cold", ""
+        self.retired_instance: _Instance | None = None
         self.opening = False
         self.instance: _Instance | None = None
         self.checkpoint = None  # held for the native session; None until its history is durable
@@ -631,8 +632,13 @@ class Supervisor:
         with self.lock:
             instance, phase = self.instance, self.phase
             if instance is None:
+                retired = self.retired_instance
+                processes_left = retired is not None and self._leftover(retired)
+                if retired is not None and not processes_left:
+                    self.retired_instance = None
                 return dict(phase=phase, child=None, born=None, probe=self._rest_probe(), checkpoint=self.checkpoint,
-                            detail=self.detail)
+                            detail='processes_left' if processes_left else self.detail, native_frame_retained=self._retained,
+                            mailbox_only=self.terminal is None)
             probe = self._probe(instance)
             self._record(instance, probe)
             result = dict(phase=phase, child=instance.child, born=instance.born, probe=probe,
@@ -699,14 +705,16 @@ class Supervisor:
             if frozen:
                 terminal.thaw()
             raise ValueError("child_alive")
+        processes_left = self._leftover(instance)
         with self.lock:
             self.instance, self.phase, self.quiescing = None, "hibernated", False
+            self.retired_instance = instance if processes_left else None
             if frozen and terminal.enabled:
                 # The pane keeps the child's last real frame until a new child actually takes
                 # over; nothing here is ever persisted into the guard.
                 self._retained = True
         return dict(phase="hibernated", child=None, born=None, probe=self._rest_probe(), checkpoint=checkpoint,
-                    detail="processes_left" if self._leftover(instance) else "")
+                    detail="processes_left" if processes_left else "")
 
     def _resume(self, checkpoint) -> None:
         with self.lock:
@@ -724,6 +732,9 @@ class Supervisor:
             proven = self.phase == "hibernated"
             if proven:
                 _require(checkpoint == self.checkpoint, "checkpoint_mismatch")
+            retired = self.retired_instance
+            _require(retired is None or not self._leftover(retired), "processes_left")
+            self.retired_instance = None
         self._launch_open(checkpoint, by_wake=True, proven=proven)
         return dict(phase="waking", child=None, born=None, probe=self._rest_probe(), checkpoint=checkpoint, detail="")
 
@@ -949,13 +960,7 @@ class Supervisor:
             return True
 
     def _leftover(self, instance: _Instance) -> bool:
-        if instance.group != instance.child:
-            return False
-        try:
-            os.killpg(instance.group, 0)
-        except OSError:
-            return False
-        return True
+        return instance.group == instance.child and transport.live_group(instance.group)
 
     def _rest_probe(self) -> dict:
         """Without a child the probe names the phase and the held checkpoint."""
