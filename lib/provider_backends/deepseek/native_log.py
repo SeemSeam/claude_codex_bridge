@@ -146,7 +146,7 @@ def _index_entries(index: object) -> list[dict[str, object]]:
         return [item for item in index if isinstance(item, dict)]
     if not isinstance(index, dict):
         return []
-    for key in ("sessions", "items", "data"):
+    for key in ("entries", "sessions", "items", "data"):
         value = index.get(key)
         if isinstance(value, list):
             return [item for item in value if isinstance(item, dict)]

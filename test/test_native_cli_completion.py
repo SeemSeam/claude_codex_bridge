@@ -938,6 +938,102 @@ def test_deepseek_permission_denied_is_incomplete(monkeypatch, tmp_path: Path) -
     assert result.decision.diagnostics["native_status"] == "permission_denied"
 
 
+def test_deepseek_real_sessions_index_entries_shape_completes_poll(monkeypatch, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    work_dir = tmp_path / "project"
+    work_dir.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    project_root = deepseek_project_root(work_dir, home=home)
+    project_root.mkdir(parents=True)
+    # DeepCode writes {version, entries, originalPath}; the entry carries the
+    # completed status and assistantReply. The jsonl only contains the user
+    # message so the reply must come from the parsed index entry.
+    (project_root / "sessions-index.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "id": "sess-1",
+                        "status": "completed",
+                        "assistantReply": "PONG",
+                        "updateTime": "2026-08-14T00:00:05.000Z",
+                    }
+                ],
+                "originalPath": str(work_dir),
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_jsonl(
+        project_root / "sess-1.jsonl",
+        [{"id": "u1", "role": "user", "content": "CCB_REQ_ID: job_native123\nhello"}],
+    )
+
+    observed = observe_deepseek_session(work_dir, "job_native123", home_candidates=[home])
+
+    assert observed is not None
+    assert observed.completed is True
+    assert observed.reply == "PONG"
+
+    result = DeepSeekProviderAdapter().poll(
+        _submission(provider="deepseek", source_kind=CompletionSourceKind.SESSION_SNAPSHOT, work_dir=work_dir),
+        now="2026-06-13T00:00:05Z",
+    )
+
+    assert result is not None
+    assert result.decision is None
+    assert result.submission.reply == "PONG"
+    assert result.items[-1].kind is CompletionItemKind.TURN_BOUNDARY
+    assert result.items[-1].payload["reason"] == "deepseek_session_completed"
+    assert result.items[-1].payload["last_agent_message"] == "PONG"
+
+
+def test_deepseek_real_sessions_index_entries_shape_surfaces_permission_denied(
+    monkeypatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    work_dir = tmp_path / "project"
+    work_dir.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    project_root = deepseek_project_root(work_dir, home=home)
+    project_root.mkdir(parents=True)
+    (project_root / "sessions-index.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "id": "sess-1",
+                        "status": "permission_denied",
+                        "failReason": "Permission denied by user",
+                    }
+                ],
+                "originalPath": str(work_dir),
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_jsonl(
+        project_root / "sess-1.jsonl",
+        [
+            {"id": "u1", "role": "user", "content": "CCB_REQ_ID: job_native123\nhello"},
+            {"id": "a1", "role": "assistant", "content": "needs permission"},
+        ],
+    )
+
+    result = DeepSeekProviderAdapter().poll(
+        _submission(provider="deepseek", source_kind=CompletionSourceKind.SESSION_SNAPSHOT, work_dir=work_dir),
+        now="2026-06-13T00:00:05Z",
+    )
+
+    assert result is not None
+    assert result.decision is not None
+    assert result.decision.status is CompletionStatus.INCOMPLETE
+    assert result.decision.reason == "deepseek_native_permission_denied"
+    assert result.decision.diagnostics["native_status"] == "permission_denied"
+
+
 def test_agy_observes_transcript_and_poll_emits_boundary(tmp_path: Path) -> None:
     home = tmp_path / "home"
     work_dir = tmp_path / "project"
