@@ -1,46 +1,55 @@
 name: Release Artifacts
 
+# Standalone replacement for .github/workflows/release-artifacts.yml on a
+# temporary build branch only. Purpose: permit a workflow_dispatch of the
+# existing registered workflow (same path/name) that builds the pinned
+# pre-release tag ccb-8.8.3-rc.1 on macOS and uploads the tarball as a
+# workflow artifact. Read-only: no push trigger, no release publication,
+# no repo writes (checkout token is not persisted).
+
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and upload"
+        description: "Release tag to build (must equal the pinned preview tag)"
         required: true
-        default: "v8.8.2"
-  push:
-    tags:
-      - "v*"
+        default: "ccb-8.8.3-rc.1"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-artifacts-${{ github.event.inputs.tag || github.ref_name }}
+  group: release-artifacts-preview-${{ github.event.inputs.tag }}
   cancel-in-progress: false
+
+env:
+  PINNED_TAG: ccb-8.8.3-rc.1
+  PINNED_COMMIT: 9a17bea445536293b2f824f8200d7447b421ff00
+  ARTIFACT_NAME: ccb-macos-universal.tar.gz
+  REQUESTED_TAG: ${{ inputs.tag }}
 
 jobs:
   build:
-    name: Build ${{ matrix.platform }} release artifact
-    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-') }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux
-            os: ubuntu-22.04
-            script: scripts/build_linux_release.py
-            artifact: ccb-linux-x86_64.tar.gz
-          - platform: macos
-            os: macos-latest
-            script: scripts/build_macos_release.py
-            artifact: ccb-macos-universal.tar.gz
+    name: Build macOS universal preview artifact
+    runs-on: macos-15
 
     steps:
-      - name: Checkout release ref
+      - name: Checkout pinned release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          ref: 9a17bea445536293b2f824f8200d7447b421ff00
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Verify pinned tag and commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$REQUESTED_TAG" = "$PINNED_TAG"
+          test "$(git rev-parse HEAD)" = "$PINNED_COMMIT"
+          test "$(git rev-parse "${PINNED_TAG}^{commit}")" = "$PINNED_COMMIT"
+          echo "Pinned checkout ok: $PINNED_TAG @ $PINNED_COMMIT"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -51,236 +60,83 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install macOS Rust targets
-        if: matrix.platform == 'macos'
         run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
 
-      - name: Build release artifact
+      - name: Build release artifact (preview channel)
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf dist-release
-          python "${{ matrix.script }}" --output-dir dist-release --git-ref HEAD
-          test -f "dist-release/${{ matrix.artifact }}"
-          tar -tzf "dist-release/${{ matrix.artifact }}" | grep -F BUILD_INFO.json
-          tar -tzf "dist-release/${{ matrix.artifact }}" | grep -F assets/weixin.png
+          python scripts/build_macos_release.py --output-dir dist-release --channel preview --git-ref HEAD
+          test -f "dist-release/${ARTIFACT_NAME}"
 
-      - name: Verify Rust helpers
+      - name: Validate SHA256
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist-release
+          shasum -a 256 -c SHA256SUMS
+          cp SHA256SUMS "${ARTIFACT_NAME}.sha256"
+
+      - name: Verify BUILD_INFO, universal helpers, and --print-version
         shell: bash
         run: |
           set -euo pipefail
           verify_dir="$(mktemp -d)"
-          tar -xzf "dist-release/${{ matrix.artifact }}" -C "$verify_dir"
-          if [ "${{ matrix.platform }}" = "macos" ]; then
-            helper="$verify_dir/ccb-macos-universal/bin/ccb-agent-sidebar"
-            rs_helper="$verify_dir/ccb-macos-universal/bin/ccb-rs-helper"
-            accelerator="$verify_dir/ccb-macos-universal/bin/ccb-runtime-accelerator"
-            file "$helper" | tee "$verify_dir/sidebar-file.txt"
-            file "$rs_helper" | tee "$verify_dir/rs-helper-file.txt"
-            file "$accelerator" | tee "$verify_dir/runtime-accelerator-file.txt"
-            grep -F 'universal binary' "$verify_dir/sidebar-file.txt"
-            grep -F 'universal binary' "$verify_dir/rs-helper-file.txt"
-            grep -F 'universal binary' "$verify_dir/runtime-accelerator-file.txt"
-          else
-            helper="$verify_dir/ccb-linux-x86_64/bin/ccb-agent-sidebar"
-            rs_helper="$verify_dir/ccb-linux-x86_64/bin/ccb-rs-helper"
-            accelerator="$verify_dir/ccb-linux-x86_64/bin/ccb-runtime-accelerator"
-          fi
-          set +e
-          "$helper" --help >/tmp/ccb-sidebar-help.out 2>/tmp/ccb-sidebar-help.err
-          rc=$?
-          set -e
-          if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
-            cat /tmp/ccb-sidebar-help.out
-            cat /tmp/ccb-sidebar-help.err >&2
-            exit "$rc"
-          fi
-          "$rs_helper" --capabilities | grep -F 'native.output.observe'
-          accelerator_socket="$("$accelerator" socket-path --project-root "$verify_dir")"
-          case "$accelerator_socket" in
-            */.ccb/runtime-accelerator/accelerator.sock|*/ccb-runtime/accelerator-*.sock)
-              ;;
-            *)
-              echo "Unexpected runtime accelerator socket path: $accelerator_socket" >&2
-              exit 1
-              ;;
-          esac
+          tar -xzf "dist-release/${ARTIFACT_NAME}" -C "$verify_dir"
+          prefix="$verify_dir/ccb-macos-universal"
+
+          expected_version="$(git show HEAD:VERSION | tr -d '[:space:]')"
+          expected_commit="$(git rev-parse --short HEAD)"
+
+          python3 - "$prefix/BUILD_INFO.json" "$expected_version" "$expected_commit" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          build_info_path, expected_version, expected_commit = sys.argv[1:4]
+          info = json.loads(Path(build_info_path).read_text(encoding="utf-8"))
+          assert info.get("version") == expected_version, (
+              f"BUILD_INFO version mismatch: {info.get('version')!r} != {expected_version!r}")
+          assert info.get("commit") == expected_commit, (
+              f"BUILD_INFO commit mismatch: {info.get('commit')!r} != {expected_commit!r}")
+          assert info.get("channel") == "preview", (
+              f"BUILD_INFO channel mismatch: {info.get('channel')!r} != 'preview'")
+          assert info.get("platform") == "macos", (
+              f"BUILD_INFO platform mismatch: {info.get('platform')!r} != 'macos'")
+          assert info.get("arch") == "universal", (
+              f"BUILD_INFO arch mismatch: {info.get('arch')!r} != 'universal'")
+          assert info.get("source_kind") == "release"
+          print(f"BUILD_INFO ok: version={info['version']} commit={info['commit']} "
+                f"channel={info['channel']} platform={info['platform']} arch={info['arch']}")
+          PY
+
+          for helper in ccb-agent-sidebar ccb-rs-helper ccb-runtime-accelerator; do
+            archs="$(lipo -archs "$prefix/bin/$helper")"
+            echo "$helper archs: $archs"
+            case " $archs " in
+              *" x86_64 "*) ;;
+              *) echo "$helper is missing the x86_64 slice" >&2; exit 1 ;;
+            esac
+            case " $archs " in
+              *" arm64 "*) ;;
+              *) echo "$helper is missing the arm64 slice" >&2; exit 1 ;;
+            esac
+          done
+
+          smoke_venv="$RUNNER_TEMP/ccb-print-version-venv"
+          python3 -m venv "$smoke_venv"
+          "$smoke_venv/bin/pip" install --disable-pip-version-check --quiet \
+            -r deploy/mobile-relay/requirements.txt
+          printed="$(CCB_PYTHON="$smoke_venv/bin/python" \
+            "$prefix/bin/_ccb-python" "$prefix/ccb.py" --print-version)"
+          echo "ccb --print-version -> $printed"
+          test "$printed" = "v$expected_version"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: dist-release/${{ matrix.artifact }}
-          if-no-files-found: error
-
-  mobile-android:
-    name: Build Android mobile APK
-    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-') }}
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout release ref
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref_name }}
-
-      - name: Set up Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: "3.44.2"
-          cache: true
-
-      - name: Prepare Android release signing
-        shell: bash
-        env:
-          CCB_MOBILE_RELEASE_KEYSTORE_B64: ${{ secrets.CCB_MOBILE_RELEASE_KEYSTORE_B64 }}
-        run: |
-          set -euo pipefail
-          if [ -z "${CCB_MOBILE_RELEASE_KEYSTORE_B64}" ]; then
-            echo "CCB_MOBILE_RELEASE_KEYSTORE_B64 secret is required for signed Android release builds." >&2
-            exit 1
-          fi
-          printf '%s' "${CCB_MOBILE_RELEASE_KEYSTORE_B64}" | base64 -d > "$RUNNER_TEMP/ccb-mobile-release.jks"
-
-      - name: Build Android APK
-        shell: bash
-        env:
-          TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
-          CCB_MOBILE_RELEASE_STORE_FILE: ${{ runner.temp }}/ccb-mobile-release.jks
-          CCB_MOBILE_RELEASE_STORE_PASSWORD: ${{ secrets.CCB_MOBILE_RELEASE_STORE_PASSWORD }}
-          CCB_MOBILE_RELEASE_KEY_ALIAS: ${{ secrets.CCB_MOBILE_RELEASE_KEY_ALIAS }}
-          CCB_MOBILE_RELEASE_KEY_PASSWORD: ${{ secrets.CCB_MOBILE_RELEASE_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          version="${TAG_NAME#v}"
-          test "$TAG_NAME" = "v$version"
-          test "$(tr -d '[:space:]' < VERSION)" = "$version"
-          app_version="$(python - <<'PY'
-          from pathlib import Path
-          for line in Path("mobile/app/pubspec.yaml").read_text(encoding="utf-8").splitlines():
-              if line.startswith("version:"):
-                  print(line.split(":", 1)[1].strip())
-                  break
-          PY
-          )"
-          test "${app_version%%+*}" = "$version"
-          cd mobile/app
-          flutter pub get
-          flutter build apk --release
-          cd ../..
-          mkdir -p dist-release
-          apk_asset="ccb-mobile-${TAG_NAME}.apk"
-          cp mobile/app/build/app/outputs/flutter-apk/app-release.apk "dist-release/${apk_asset}"
-          python - "$TAG_NAME" "$apk_asset" > "dist-release/ccb-mobile-${TAG_NAME}.json" <<'PY'
-          import hashlib
-          import json
-          from pathlib import Path
-          import sys
-
-          tag_name, apk_asset = sys.argv[1:3]
-          version = tag_name.removeprefix("v")
-          apk_path = Path("dist-release") / apk_asset
-          digest = hashlib.sha256(apk_path.read_bytes()).hexdigest()
-          pubspec_version = None
-          for line in Path("mobile/app/pubspec.yaml").read_text(encoding="utf-8").splitlines():
-              if line.startswith("version:"):
-                  pubspec_version = line.split(":", 1)[1].strip()
-                  break
-          if not pubspec_version:
-              raise SystemExit("mobile app version missing")
-          version_name, version_code = pubspec_version.split("+", 1)
-          manifest = {
-              "schema_version": 1,
-              "version": version,
-              "android": {
-                  "asset_name": apk_asset,
-                  "application_id": "io.ccb.mobile.ccb_mobile",
-                  "label": "CCB Mobile",
-                  "version_code": int(version_code),
-                  "version_name": version_name,
-                  "min_sdk": 24,
-                  "target_sdk": 36,
-                  "download_url": f"https://github.com/SeemSeam/claude_codex_bridge/releases/download/{tag_name}/{apk_asset}",
-                  "sha256": digest,
-                  "size_bytes": apk_path.stat().st_size,
-              },
-              "setup": {
-                  "desktop_command": "ccb update mobile",
-                  "route_provider": "tailnet",
-                  "gateway_binding": "loopback-only",
-                  "tailscale_funnel": False,
-              },
-          }
-          print(json.dumps(manifest, indent=2, sort_keys=False))
-          PY
-          cp "dist-release/ccb-mobile-${TAG_NAME}.json" "dist-release/ccb-mobile-latest.json"
-
-      - name: Upload mobile workflow artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: ccb-mobile-android
+          name: ${{ env.ARTIFACT_NAME }}
           path: |
-            dist-release/ccb-mobile-${{ github.event.inputs.tag || github.ref_name }}.apk
-            dist-release/ccb-mobile-${{ github.event.inputs.tag || github.ref_name }}.json
-            dist-release/ccb-mobile-latest.json
+            dist-release/ccb-macos-universal.tar.gz
+            dist-release/ccb-macos-universal.tar.gz.sha256
           if-no-files-found: error
-
-  publish:
-    name: Upload release assets
-    runs-on: ubuntu-latest
-    needs:
-      - build
-      - mobile-android
-
-    steps:
-      - name: Checkout release notes
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref_name }}
-
-      - name: Download release artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist-release
-          merge-multiple: true
-
-      - name: Verify and publish assets
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
-        run: |
-          set -euo pipefail
-          cd dist-release
-          test -f ccb-linux-x86_64.tar.gz
-          test -f ccb-macos-universal.tar.gz
-          test -f "ccb-mobile-${TAG_NAME}.apk"
-          test -f "ccb-mobile-${TAG_NAME}.json"
-          test -f "ccb-mobile-latest.json"
-          sha256sum ccb-*.tar.gz ccb-mobile-*.apk ccb-mobile-*.json | sort -k2 > SHA256SUMS
-          sha256sum -c SHA256SUMS
-          notes_file="$GITHUB_WORKSPACE/docs/releases/${TAG_NAME}.md"
-          test -s "$notes_file"
-          grep -Fx '## English' "$notes_file"
-          grep -Fx '## 中文' "$notes_file"
-          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$TAG_NAME" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$TAG_NAME" \
-              --notes-file "$notes_file"
-          else
-            gh release create "$TAG_NAME" \
-              --repo "$GITHUB_REPOSITORY" \
-              --verify-tag \
-              --fail-on-no-commits \
-              --title "$TAG_NAME" \
-              --notes-file "$notes_file"
-          fi
-          gh release upload "$TAG_NAME" ccb-linux-x86_64.tar.gz ccb-macos-universal.tar.gz "ccb-mobile-${TAG_NAME}.apk" "ccb-mobile-${TAG_NAME}.json" ccb-mobile-latest.json SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber
