@@ -20,18 +20,67 @@ from uuid import uuid4
 if __package__ in {None, ''}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from provider_backends.residency import frontend_editor, transport
+from provider_backends.residency import frontend_editor, transport, wake_receipt
+from provider_backends.residency.native_pane import NativeConflict
 from provider_backends.residency.pi_tty import NativeTerminal
 from provider_backends.residency.supervisor import listen, read_lease
 from terminal_runtime.retained_frame import read_record, repaint
 
 
 TERMINAL_SOCKET = 'terminal.sock'
-_CONTROLLING_TTY = '''
-import fcntl, os, sys, termios
-fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-os.execvp(sys.argv[1], sys.argv[1:])
-'''
+ADMIT = 'admit_human_input'
+_TTY_SHIM = 'import fcntl, os, sys, termios\nfcntl.ioctl(0, termios.TIOCSCTTY, 0)\n'
+_CONTROLLING_TTY = _TTY_SHIM + 'os.execvp(sys.argv[1], sys.argv[1:])\n'
+# The same shim held before execvp on a pipe fd passed as argv[1]. Only the
+# relay's single release byte reaches execvp; EOF (relay lost) or anything
+# else exits first, so no provider runs without ccbd's durable child receipt.
+_CONTROLLING_TTY_GATED = _TTY_SHIM + (
+    'gate = int(sys.argv[1])\n'
+    'del sys.argv[1]\n'
+    'if os.read(gate, 1) != b"1":\n'
+    '    os._exit(125)\n'
+    'os.close(gate)\n'
+    'os.execvp(sys.argv[1], sys.argv[1:])\n')
+
+
+class WakeGate:
+    """Holds a spawned provider before its exec on a pipe only this relay can release.
+
+    The child keeps the read end and the relay the write end, so the relay's
+    death is an EOF the child must exit on. ``release`` is the single action
+    that lets the provider run; ``abort`` guarantees it never does.
+    """
+
+    def __init__(self):
+        self.read_fd, self._write_fd = os.pipe()
+        self.child = None
+
+    def adopt(self, child):
+        self.child = child
+        os.close(self.read_fd)
+        self.read_fd = None
+
+    def identity(self):
+        return wake_receipt.child_identity(self.child.pid)
+
+    def release(self):
+        os.write(self._write_fd, b'1')
+        self._close()
+
+    def abort(self):
+        try:
+            if self.child is not None and self.child.poll() is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(self.child.pid, signal.SIGKILL)
+                self.child.wait(timeout=2)
+        finally:
+            self._close()
+
+    def _close(self):
+        for name in ('read_fd', '_write_fd'):
+            if getattr(self, name) is not None:
+                os.close(getattr(self, name))
+                setattr(self, name, None)
 
 
 def terminal_command(command, *, editor, lease, record, actor, project, launch, waking=False, parked=False,
@@ -58,7 +107,7 @@ class PaneTerminal:
     def __init__(self, options):
         self.options = options
         self.terminal = NativeTerminal(dict(actor=options.actor, project_id=options.project,
-                                            lease=options.lease, wake_on_input=bool(options.frontend),
+                                            lease=options.lease, wake_on_input=True,
                                             retain_draft_on_failed_wake=True,
                                             observe_title=options.frontend == 'codex'))
         if not self.terminal.enabled:
@@ -68,7 +117,7 @@ class PaneTerminal:
         self.generation = None
         self.phase = 'parked' if options.parked else 'waking' if options.waking else 'resident'
 
-    def start(self, command):
+    def start(self, command, gate=None):
         master, slave = pty.openpty()
         try:
             columns, lines = os.get_terminal_size(0)
@@ -79,18 +128,33 @@ class PaneTerminal:
                 env = frontend_editor.editor_env(self.options.editor)
                 env['CCB_NATIVE_FRONTEND_GENERATION'] = self.generation
             self.editor_digest = frontend_editor.EMPTY
+            shim, extra, fds = _CONTROLLING_TTY, [], {}
+            if gate is not None:
+                shim, extra, fds = _CONTROLLING_TTY_GATED, [str(gate.read_fd)], {'pass_fds': (gate.read_fd,)}
             self.child = subprocess.Popen(
-                [sys.executable, '-I', '-c', _CONTROLLING_TTY, '/bin/sh', '-c', command],
-                stdin=slave, stdout=slave, stderr=slave, start_new_session=True, env=env,
+                [sys.executable, '-I', '-c', shim, *extra, '/bin/sh', '-c', command],
+                stdin=slave, stdout=slave, stderr=slave, start_new_session=True, env=env, **fds,
             )
+            if gate is not None:
+                gate.adopt(self.child)
             self.terminal.attach(master)
         except BaseException:
             os.close(master)
+            # A provider spawned by a start that then failed never outlives it.
+            self._discard_child()
             raise
         finally:
             os.close(slave)
         if self.phase == 'resident':
             self.terminal.publish()
+
+    def _discard_child(self):
+        """Kill and reap the spawned child, then forget it; the relay stays as it was."""
+        if self.child is not None and self.child.poll() is None:
+            with suppress(ProcessLookupError):
+                os.killpg(self.child.pid, signal.SIGKILL)
+            self.child.wait(timeout=2)
+        self.child = None
 
     def run(self) -> int:
         with listen(terminal_socket(self.options.editor)) as server:
@@ -100,6 +164,8 @@ class PaneTerminal:
                     self.terminal.start()
                     self.restore_frame()
                 else:
+                    # An unattended --waking start is not gated and records no
+                    # ownership; recovery fences a record left by it.
                     self.start(self.options.command)
                 while True:
                     code = self.settle()
@@ -149,22 +215,86 @@ class PaneTerminal:
             transport.send(conn, dict(phase=self.phase, input_epoch=self.terminal.input_epoch,
                                       input_quiet=self.terminal.input_quiet, pending_input=self.terminal.pending,
                                       frame_ready=self.terminal.frame_ready, generation=self.generation,
-                                      child_title=self.terminal.child_title,
-                                      child=self.child.pid if self.child else None))
+                                      child_title=self.terminal.child_title, barrier=wake_receipt.BARRIER,
+                                      child=self.child.pid if self.child else None,
+                                      human_input_supported=True, human_input_admitted=self.terminal.admitted))
         elif operation == 'sleep':
             self.sleep(conn, request)
         elif operation == 'wake' and self.phase == 'parked' and self.child is None:
-            self.phase = 'waking'
             self.start(request['command'])
+            self.phase = 'waking'
             transport.send(conn, {'phase': self.phase})
+        elif operation == wake_receipt.PREPARE and self.phase == 'parked' and self.child is None:
+            self.prepare_wake(conn, request)
         elif operation == 'publish' and self.phase in {'waking', 'resident'}:
             self.publish(conn, request['native'])
+        elif operation == ADMIT and self.phase in {'waking', 'resident'}:
+            self.admit_human_input(conn, request)
         elif operation == 'repaint' and self.phase == 'wake_failed':
             self.restore_frame()
             self.phase = 'parked'
             transport.send(conn, {'phase': self.phase})
         else:
             transport.send(conn, {'error': 'pane_terminal_phase_conflict'})
+
+    def admit_human_input(self, conn, request):
+        """Open the keyboard to the child the daemon probed, before any publication.
+
+        Invariant: ``handle`` authenticated the lease, actor and launch. The request names this relay's
+        live child, its generation and the editor process the daemon probed, which must belong to the
+        child's process tree; the terminal then admits under its own lock at the probed input epoch. From
+        then on only the keys the human presses reach the child and the draft held so far waits for the
+        publication. No editor is opened and nothing is answered, approved or submitted here.
+        """
+        native, epoch = request.get('native'), request.get('input_epoch')
+        pid = native.get('pid') if isinstance(native, dict) else None
+        try:
+            editor = type(pid) is int and pid > 0 and self.owns(pid)
+            child = wake_receipt.child_identity(self.child.pid) if editor else None
+        except (ProcessLookupError, NativeConflict):
+            editor, child = False, None
+        if not editor or request.get('child') != self.child.pid or request.get('generation') != self.generation:
+            transport.send(conn, {'error': 'editor_unknown'})
+        elif type(epoch) is not int or not self.terminal.admit_input(input_epoch=epoch):
+            transport.send(conn, {'error': 'input_active'})
+        else:
+            transport.send(conn, dict(admitted=True, phase=self.phase, generation=self.generation, child=child,
+                                      input_epoch=self.terminal.input_epoch))
+
+    def prepare_wake(self, conn, request):
+        """Hold the provider behind a ``WakeGate`` until ccbd commits on this connection.
+
+        Invariant: the child is released only after the commit message naming
+        the same token arrives here. A lost connection, a timeout or any other
+        answer aborts it before it could exec anything.
+        """
+        token = request.get('token')
+        if not isinstance(token, str) or not token:
+            raise ValueError('wake_token_invalid')
+        gate = WakeGate()
+        try:
+            self.start(request['command'], gate=gate)
+            self.phase = 'waking'
+            transport.send(conn, {'phase': self.phase, 'barrier': wake_receipt.BARRIER, 'token': token,
+                                  'generation': self.generation,
+                                  'relay': wake_receipt.relay_identity(os.getpid()), 'child': gate.identity()})
+            try:
+                committed = transport.receive(conn) == dict(
+                    operation=wake_receipt.COMMIT, actor=self.options.actor, launch=self.options.launch, token=token)
+            except (OSError, ValueError):
+                committed = False
+            if not committed:
+                gate.abort()
+                self.settle()
+                transport.send(conn, {'error': 'wake_not_committed'})
+                return
+        except BaseException:
+            # Nothing short of the matching commit may leave this child alive.
+            gate.abort()
+            raise
+        gate.release()
+        transport.send(conn, {'phase': self.phase, 'barrier': wake_receipt.BARRIER, 'token': token,
+                              'committed': True})
 
     def restore_frame(self):
         frame = read_record(Path(self.options.record))['frame']

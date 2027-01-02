@@ -264,7 +264,9 @@ def handle_reload(context, command, out, services) -> int:
 def handle_restart(context, command, out, services) -> int:
     payload = services.restart_agent(context, command)
     services.write_lines(out, services.render_restart(payload))
-    return 0 if str(payload.get('restart_status') or payload.get('status') or '') == 'ok' else 1
+    # ``wake_queued`` is the named restart of a sealed sleeping native pane: the wake is the
+    # coordinator's to run, so the request succeeded and readiness is not yet anyone's to claim.
+    return 0 if str(payload.get('restart_status') or payload.get('status') or '') in {'ok', 'wake_queued'} else 1
 
 
 __all__ = [

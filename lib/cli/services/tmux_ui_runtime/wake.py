@@ -34,7 +34,10 @@ def wake_pane(tmux_socket: str, daemon_socket: str, pane_id: str) -> bool:
                 or os.path.realpath(identified.get('tmux_socket_path') or '') != os.path.realpath(tmux_socket)):
             return False
         rows = client.request('project_residency', {'action': 'status'}).get('agents', ())
-        if not any(row.get('name') == agent and row.get('state') in {'cold', 'hibernated', 'blocked'} for row in rows):
+        if not any(row.get('name') == agent and (
+            row.get('state') in {'cold', 'hibernated', 'blocked'}
+            or (row.get('state') == 'wake_failed' and row.get('action') == 'wake')
+        ) for row in rows):
             return False
         result = client.request('project_residency', {'action': 'wake', 'agent': agent})
         return result.get('status') == 'accepted'

@@ -14,10 +14,10 @@ from .budget import (
     SlotBudget,
     host_budget_directory,
 )
-from .evaluate import evaluate, hint_fingerprint
+from .evaluate import evaluate, hint_fingerprint, lifecycle_stop_state
 from .executor import ResidencyExecutor
 from .models import ACTIVATING_MODE, OBSERVE_ONLY_MODE, ResidencyObservation, ResidencyReason
-from .panel import MANUAL_ACTIONS, agent_payload, blocked_reason
+from .panel import MANUAL_ACTIONS, agent_payload, blocked_reason, mode_of, presented
 
 DEFAULT_SUMMARY_INTERVAL_S = 10.0
 
@@ -47,8 +47,13 @@ class _AgentSlot:
     last_action: str | None = None
     last_result: str | None = None
     last_reason: str | None = None
+    # The opening a refused wake gave up on; its publication or replacement withdraws the refusal.
+    last_attempt: int | None = None
     manual_since: float | None = None
     manual_waits: int = 0
+    # The wake a foreground open of the project asked for: it waits for a busy budget, and
+    # the worker it runs may only restore history the launch already holds.
+    manual_foreground: bool = False
 
 
 def _slot_key(agent_name: object) -> str:
@@ -197,7 +202,12 @@ class ResidencyCoordinator:
             pass
 
     def observation_for(self, agent_name: str) -> dict[str, Any]:
-        """Cached observation for a read path. Schedules nothing."""
+        """Cached observation for a read path. Schedules nothing.
+
+        The worker's presentation is published as it stands: a native opening's ``awaiting_user``,
+        ``wake_timeout``, ``wake_failed`` and ``wake_blocked`` are the caller's to show, while a
+        legacy worker's refused wake stays ``blocked`` as it always was.
+        """
         try:
             key = _slot_key(agent_name)
         except Exception:
@@ -205,11 +215,12 @@ class ResidencyCoordinator:
         with self._lock:
             slot = self._slots.get(key)
             observation = slot.observation if slot is not None else None
+            worker = self._workers.get(key)
         if observation is None:
             observation = ResidencyObservation.pending(key, mode=self._agent_mode(key))
         result = observation.to_payload()
-        if key in self._workers:
-            result.update(self._workers[key].summary)
+        if worker is not None:
+            result.update(presented(worker))
         return result
 
     def stats(self) -> dict[str, Any]:
@@ -345,7 +356,94 @@ class ResidencyCoordinator:
                 rows.append(agent_payload(name, spec, self._slots[key], self._workers.get(key)))
         return rows
 
-    def _queue_manual_locked(self, action, agent) -> str | None:
+    def interactive_worker(self, name) -> InteractiveSlot | None:
+        """The interactive worker bound to ``name`` right now, or None when it has none; schedules nothing.
+
+        A named restart captures it before proving the pane asleep and hands it back to
+        :meth:`queue_retained_wake`, which refuses a worker replaced in between.
+        """
+        from .interactive import InteractiveSlot
+
+        with self._lock:
+            if self._closed:
+                return None
+            try:
+                self._sync_agents_locked()
+                key = _slot_key(name)
+            except Exception:
+                return None
+            worker = self._workers.get(key)
+            return worker if isinstance(worker, InteractiveSlot) else None
+
+    def queue_retained_wake(self, name, worker) -> str | None:
+        """Admit a named restart's wake of a pane the caller proved asleep; the refusal's code, or None once queued.
+
+        Called under the maintenance and chain locks, with nothing proved slowly here: the
+        worker captured by :meth:`interactive_worker` must still be the agent's own, the
+        coordinator open and the slot idle. The wake then is the panel's own manual wake, on
+        the agent's key and under its budgets, so a hotkey wake, a restart and queued demand
+        never open the pane twice.
+        """
+        with self._lock:
+            if self._closed:
+                return 'closed'
+            try:
+                key = _slot_key(name)
+            except Exception:
+                return 'unknown_agent'
+            if key not in self._slots:
+                return 'unknown_agent'
+            if self._workers.get(key) is not worker:
+                return 'generation_changed'
+            return self._queue_manual_locked('wake', key)
+
+    def queue_foreground_open(self) -> dict[str, Any]:
+        """Admit one foreground open of the project: the panel's own wake for every Agent an ``auto`` policy keeps asleep.
+
+        Nothing is probed or started here. Each eligible Agent's wake is marked on its slot for
+        the executor key that runs it, under the budgets every wake answers to, so a hotkey
+        wake, a restart, queued demand and this open never open one instance twice. Skipped
+        without a word: an ordinary pane, which keeps its own process; an explicit ``ondemand``,
+        which only demand or a person opens; an Agent the policy stops or the lifecycle drains;
+        one whose manual operation is pending, already awake, or whose opening an earlier wake
+        owns. A slot still ``unknown`` after its mount is woken: its worker's authenticated
+        status alone says whether anything is asleep. Only history a launch already holds is
+        restored: an instance that never held a session, cold or never opened, is skipped by its
+        worker (``never_opened``) and never started fresh, because no provider here proves it can
+        put a fresh session back to sleep; such a pane waits for its first task or a person's
+        wake. The answer is the panel's, with each queued wake ``pending`` until its run ends.
+        """
+        from provider_backends.residency import policy
+
+        from .evaluate import policy_reason
+        from .interactive import WAKE_AWAITING_USER, WAKE_BLOCKED, WAKE_TIMEOUT
+
+        dispatcher = self._dispatcher
+        with self._lock:
+            if self._closed:
+                return {'status': 'blocked', 'reason': 'closed', 'agents': []}
+            try:
+                self._sync_agents_locked()
+            except Exception:
+                pass
+            stopping = lifecycle_stop_state(dispatcher)
+            if stopping != 'running':
+                return {'status': 'blocked', 'reason': f'lifecycle_{stopping}', 'agents': []}
+            agents = getattr(getattr(dispatcher, '_config', None), 'agents', None) or {}
+            # Nothing is asleep under these: an instance already awake, or an opening its own wake still owns.
+            awake = frozenset({'resident', 'waking', WAKE_AWAITING_USER, WAKE_TIMEOUT, WAKE_BLOCKED})
+            for name, spec in agents.items():
+                key = _slot_key(name)
+                slot, worker = self._slots.get(key), self._workers.get(key)
+                if (slot is None or worker is None or slot.manual is not None
+                        or (getattr(worker, 'panel_mode', None) or mode_of(spec)) != policy.AUTO
+                        or worker.summary.get('residency_state') in awake
+                        or policy_reason(dispatcher, key) is not None):
+                    continue
+                self._queue_manual_locked('wake', key, foreground=True)
+            return {'status': 'accepted', 'agents': self._panel_agents_locked()}
+
+    def _queue_manual_locked(self, action, agent, *, foreground: bool = False) -> str | None:
         """Mark a manual sleep or wake for the next run of its agent's key; the refusal's code when nothing was queued."""
         from .interactive import InteractiveSlot
 
@@ -366,6 +464,7 @@ class ResidencyCoordinator:
         if slot.manual is not None:
             return 'busy'
         slot.manual, slot.manual_since, slot.manual_waits = action, self._monotonic(), 0
+        slot.manual_foreground = foreground
         self._executor.submit(key, expedite=action == 'wake' and isinstance(worker, InteractiveSlot))
         return None
 
@@ -378,12 +477,13 @@ class ResidencyCoordinator:
             # A manual sleep or wake this run owes goes first; a demand attempt
             # queued behind it never runs beside it.
             manual = slot.manual if slot.manual is not None and not slot.manual_running else None
+            foreground = slot.manual_foreground
             if manual is not None:
                 slot.manual_running = True
         if manual is not None:
             from .interactive import InteractiveSlot
 
-            self._manual(agent_name, generation, manual)
+            self._manual(agent_name, generation, manual, foreground=foreground)
             with self._lock:
                 current = self._slots.get(agent_name)
                 if current is None or not self._current_locked(generation):
@@ -466,36 +566,48 @@ class ResidencyCoordinator:
             host_budget = host_budget or SlotBudget(host_budget_directory(), slots=HOST_ACTIVATION_SLOTS_PER_USER)
         return project_budget, host_budget
 
-    def _manual(self, agent_name: str, generation: int, action: str) -> None:
+    def _manual(self, agent_name: str, generation: int, action: str, *, foreground: bool = False) -> None:
         """Run one manual sleep or wake and record how it ended; nothing it raises reaches the run after it."""
+        from .interactive import InteractiveSlot, WAKE_TIMEOUT
         from .workers import Blocked
 
-        reason = None
+        reason, worker = None, self._workers.get(agent_name)
         try:
-            worker = self._workers.get(agent_name)
             if worker is None:
                 raise Blocked('not_worker')
             if action == 'sleep':
                 worker.sleep()
             else:
-                self._manual_wake(worker)
+                self._manual_wake(worker, restore_only=foreground)
         except Exception as exc:
             if self._wait_for_opening(agent_name, generation, action, exc):
                 return
-            reason = blocked_reason(exc)
+            if foreground and self._wait_for_budget(agent_name, generation, exc):
+                return
+            # An opening past its deadline is ``wake_timeout``, not the code of its last probe.
+            native_wake = action == 'wake' and isinstance(worker, InteractiveSlot)
+            reason = WAKE_TIMEOUT if native_wake and worker.wake_expired() else blocked_reason(exc)
         with self._lock:
             slot = self._slots.get(agent_name)
             # Closed while it ran: a late result is dropped, never recorded.
             if slot is None or not self._current_locked(generation):
                 return
             slot.manual, slot.manual_running, slot.manual_since = None, False, None
+            slot.manual_foreground = False
             slot.last_action = action
             slot.last_result = 'ok' if reason is None else 'blocked'
             slot.last_reason = reason
+            # The opening a refused wake gave up on: its late publication withdraws the refusal.
+            slot.last_attempt = worker.wake.generation if reason is not None and native_wake else None
 
-    def _manual_wake(self, worker) -> None:
-        """A wake no demand asked for, under the budgets every wake answers to."""
+    def _manual_wake(self, worker, *, restore_only: bool = False) -> None:
+        """A wake no demand asked for, under the budgets every wake answers to.
+
+        ``restore_only`` is the foreground open's: the worker may restore the history its launch
+        already holds, and may not open a fresh session for an instance that never had one.
+        """
         from .workers import Blocked
+
         project_budget, host_budget = self._budgets()
         permit = project_budget.try_acquire()
         host = host_budget.try_acquire() if permit is not None else None
@@ -505,17 +617,46 @@ class ResidencyCoordinator:
                 permit.release()
             raise Blocked(f'budget_{budget.state}')
         try:
-            worker.activate(None)
+            if restore_only:
+                worker.activate(None, restore_only=True)
+            else:
+                worker.activate(None)
         finally:
             host.release()
             permit.release()
+
+    def _wait_for_budget(self, agent_name: str, generation: int, exc: Exception) -> bool:
+        """Keep the wake a foreground open asked for queued while every budget slot is held; True means nothing is recorded yet.
+
+        A manual wake refused by a busy budget is over. A foreground open asks for every eligible
+        Agent at once, under host budgets other projects' daemons share, and would otherwise leave
+        all but the first asleep. The retry waits on the agent's own key with the backoff a parked
+        activation gets, at most ``max_failures`` times; the slot keeps its manual mark, so no
+        second wake is queued and nothing else interleaves. True means nothing is recorded yet.
+        """
+        from .workers import Blocked
+
+        if not isinstance(exc, Blocked) or not str(exc).startswith('budget_'):
+            return False
+        with self._lock:
+            slot = self._slots.get(agent_name)
+            if slot is None or not slot.manual_foreground or not self._current_locked(generation):
+                return False
+            if slot.manual_waits >= self._backoff.max_failures:
+                return False
+            slot.manual_waits += 1
+            slot.manual_running = False
+            self._executor.submit(agent_name, delay_s=self._backoff.delay(slot.manual_waits))
+            return True
 
     def _wait_for_opening(self, agent_name: str, generation: int, action: str, exc: Exception) -> bool:
         """Keep a manual wake pending while its worker is still opening the instance it acknowledged.
 
         The wake is never repeated: each retry only waits for that opening and
         publishes it. The wait ends with the opening, settled or failed, or at the
-        limit every supervised opening has. True means nothing is recorded yet.
+        limit every supervised opening has: a native pane's own deadline, which a
+        verified question suspends, or the manual operation's for any other worker.
+        True means nothing is recorded yet.
         """
         from . import interactive, managed
         from .workers import NativeBusy
@@ -530,7 +671,14 @@ class ResidencyCoordinator:
             slot = self._slots.get(agent_name)
             if slot is None or not self._current_locked(generation):
                 return True
-            if self._monotonic() - slot.manual_since >= managed.OPEN_LIMIT_S:
+            if native_pane and action == 'wake':
+                if str(exc) == 'awaiting_user':
+                    # A verified keyboard handoff is not a stalled provider start: keep observing it closely.
+                    slot.manual_waits = 0
+                expired = worker.wake_expired()
+            else:
+                expired = self._monotonic() - slot.manual_since >= managed.OPEN_LIMIT_S
+            if expired:
                 return False
             slot.manual_running = False
             if native_pane and (limit := worker.transition_delay(exc)) is not None:
@@ -541,6 +689,14 @@ class ResidencyCoordinator:
                 delay = self._backoff.delay(slot.manual_waits)
             self._executor.submit(agent_name, delay_s=delay)
             return True
+
+    def _opening_over(self, agent_name: str, generation: int) -> None:
+        """A native opening published or was replaced: a manual wake refused over that very opening is history."""
+        with self._lock:
+            slot = self._slots.get(agent_name)
+            if (slot is not None and slot.last_result == 'blocked' and slot.last_action == 'wake'
+                    and slot.last_attempt == generation):
+                slot.last_action = slot.last_result = slot.last_reason = slot.last_attempt = None
 
     def _record(self, agent_name: str, generation: int, observation: ResidencyObservation) -> bool:
         """Publish an evaluation unless the generation moved past it."""

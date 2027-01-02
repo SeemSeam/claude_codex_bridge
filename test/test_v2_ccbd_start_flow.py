@@ -704,6 +704,69 @@ def test_runtime_supervisor_start_persists_startup_report(tmp_path: Path, monkey
     assert report.timings_ms['supervisor_total'] >= 0
 
 
+def test_runtime_supervisor_records_a_partial_rollout_when_an_agent_stays_blocked(tmp_path: Path, monkeypatch) -> None:
+    from ccbd import interactive_hibernation_restart as restart
+    from ccbd import worker_lifecycle
+
+    project_root = tmp_path / 'repo-ccbd-start-blocked'
+    (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
+    (project_root / '.ccb' / 'ccb.config').write_text('cmd; demo:codex\n', encoding='utf-8')
+    bootstrap_project(project_root)
+    app = CcbdApp(project_root)
+    app.lease = app.mount_manager.mark_mounted(
+        project_id=app.project_id,
+        pid=4321,
+        socket_path=app.paths.ccbd_socket_path,
+        generation=3,
+        config_signature=str(app.config_identity['config_signature']),
+    )
+    monkeypatch.setattr(
+        app.project_namespace,
+        'ensure',
+        lambda: SimpleNamespace(
+            tmux_socket_path=str(app.paths.ccbd_tmux_socket_path),
+            tmux_session_name=app.paths.ccbd_tmux_session_name,
+            namespace_epoch=7,
+        ),
+    )
+    monkeypatch.setattr('ccbd.start_flow.TmuxBackend', _FakeNamespaceTmuxBackend)
+    monkeypatch.setattr('ccbd.start_flow.set_tmux_ui_active', lambda active: None)
+    monkeypatch.setattr(
+        'ccbd.start_flow.prepare_tmux_start_layout',
+        lambda context, config, targets, **kwargs: SimpleNamespace(cmd_pane_id=None, agent_panes={}),
+    )
+    monkeypatch.setattr('ccbd.start_flow.cleanup_project_tmux_orphans_by_socket', lambda **kwargs: ())
+
+    def blocked(**kwargs):
+        raise worker_lifecycle.WorkerWakeUnproven(restart.WAKE_UNPROVEN, 'wake_receipt_missing')
+
+    monkeypatch.setattr('ccbd.start_flow.start_agent_runtime_impl', blocked)
+
+    summary = app.runtime_supervisor.start(
+        agent_names=('demo',),
+        restore=False,
+        auto_permission=False,
+        cleanup_tmux_orphans=False,
+        interactive_tmux_layout=False,
+        startup_run_id='start_' + 'e' * 32,
+        daemon_started=True,
+    )
+    report = CcbdStartupReportStore(app.paths).load()
+
+    assert summary.status == 'partial' and summary.started == ()
+    assert report is not None
+    assert report.status == 'partial'
+    assert report.requested_agents == ('demo',)
+    assert report.actions_taken == (
+        f'ensure_namespace:epoch=7,session={app.paths.ccbd_tmux_session_name}',
+        'wake_blocked:demo:wake_receipt_missing',
+    )
+    assert [(item.agent_name, item.action, item.health, item.failure_reason) for item in report.agent_results] == [
+        ('demo', 'blocked', 'blocked', restart.WAKE_UNPROVEN),
+    ]
+    assert (report.agent_results[0].lifecycle_state, report.agent_results[0].desired_state) == ('stopped', 'stopped')
+
+
 def test_runtime_supervisor_start_defers_provider_runtime_for_herdr_namespace(
     tmp_path: Path,
     monkeypatch,

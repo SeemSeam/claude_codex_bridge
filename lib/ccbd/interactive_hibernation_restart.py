@@ -1,14 +1,18 @@
 """Validate and carry a sealed native pane across full project stop and start."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path
 import re
+import socket as unix_socket
+import stat
 from types import SimpleNamespace
 
 from agents.models import AgentState
 from ccbd.interactive_hibernation import record_path
-from ccbd.services.dispatcher_runtime.residency_runtime.workers import _read, require
+from ccbd.services.dispatcher_runtime.residency_runtime.workers import Blocked, _read, require
 from provider_backends.residency import policy
 from provider_backends.residency.native_pane import PROVIDERS, binding_for, exited
 from provider_core.pathing import session_filename_for_agent
@@ -18,6 +22,44 @@ from terminal_runtime.retained_frame import frame_rows, read_record
 
 STOPPED_UNBOUND = ('pane_id', 'active_pane_id', 'tmux_socket_path', 'tmux_socket_name', 'runtime_ref', 'session_ref',
                    'session_file', 'runtime_pid', 'pid', 'runtime_root')
+
+
+WAKE_UNPROVEN = 'interactive_waking_unproven'
+
+# What a record that is not a sealed sleep is to a wake that expects one.
+WAKE_PHASE_REASONS = {'waking': 'wake_in_progress', 'quiescing': 'sleep_in_progress'}
+
+
+class WakeUnproven(Blocked):
+    """A stopped Agent's interrupted wake must stay fenced in this start."""
+
+    def __init__(self, detail=None):
+        super().__init__(WAKE_UNPROVEN)
+        self.detail = detail
+
+
+def _stopped_unbound(rt):
+    return (rt.state == AgentState.STOPPED and rt.desired_state == 'stopped'
+            and not any(getattr(rt, field, None) for field in STOPPED_UNBOUND))
+
+
+def refuse_unproven_wake(source, name):
+    """Fence a recognized interrupted wake when start has no authenticated destination."""
+    layout, registry = source._layout, source._registry
+    rt, spec = registry.get(name), registry.spec_for(name)
+    if (not rt or rt.project_id != layout.project_id or rt.provider != spec.provider
+            or rt.provider not in PROVIDERS or not _stopped_unbound(rt)):
+        return
+    try:
+        saved = read_record(record_path(layout, name))
+        if saved.get('phase') != 'waking':
+            return
+        old = _sidecar_binding(layout, rt, _read(_sidecar_path(layout, name, rt.provider)))
+        _validate_seal(saved, old, spec, interrupted=True)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        # Keep the original launch refusal if this is not an authenticated wake.
+        return
+    raise WakeUnproven('placeholder_unproven')
 
 
 def identity(binding, spec):
@@ -56,6 +98,25 @@ def inspect_sleep(source, name):
     saved = _sealed(path, binding, source._registry.spec_for(name))
     verify_sleeping_pane(binding, path, saved, stopping=True)
     return saved['checkpoint']
+
+
+def inspect_hibernated(source, name):
+    """Authenticate the sealed, sleeping pane a same-session wake may open; nothing is changed.
+
+    ``inspect_sleep`` is the stop boundary's proof and refuses a parked relay's pending draft,
+    because a stop discards it. A wake keeps that draft with the relay, so here it is no refusal.
+    A record still quiescing or already waking is named as that, not as a sleeping pane.
+    Returns the sealed record, which the caller compares against disk again under its locks.
+    """
+    binding = mounted_binding(source, name)
+    path = record_path(source._layout, name)
+    saved = read_record(path)
+    phase = saved.get('phase')
+    if phase != 'hibernated':
+        raise Blocked(WAKE_PHASE_REASONS.get(phase, 'interactive_hibernation_active'))
+    _validate_seal(saved, binding, source._registry.spec_for(name))
+    verify_sleeping_pane(binding, path, saved)
+    return saved
 
 
 def verify_sleeping_pane(binding, path, saved, *, stopping=False):
@@ -250,10 +311,40 @@ def restore_sleep(source, name, *, socket, pane, proves_pane, namespace_ref, lis
     if mounted:
         _require_mounted(layout, rt, sidecar_path, reattaching=True)
     else:
-        require(rt.state == AgentState.STOPPED and rt.desired_state == 'stopped'
-                and not any(getattr(rt, field, None) for field in STOPPED_UNBOUND), 'interactive_hibernation_active')
+        require(_stopped_unbound(rt), 'interactive_hibernation_active')
     old = _sidecar_binding(layout, rt, launch)
-    saved = _sealed(path, old, spec, rebind=True)
+    saved = read_record(path)
+    interrupted = not mounted and saved.get('phase') == 'waking'
+    if interrupted:
+        _validate_seal(saved, old, spec, interrupted=True)
+        if old.runtime.provider == 'pi':
+            # A receiptless Pi wake is carried only by the schema-3 permit, which yields the advanced
+            # checkpoint under its full exclusion; nothing else proves such a wake is over.
+            with _pi_wake_exclusion(path, sidecar_path, old, saved) as checkpoint:
+                return _publish_retained(layout, rt, spec, path, sidecar_path, launch, old,
+                                         {**saved, 'checkpoint': checkpoint},
+                                         socket, pane, proves_pane, namespace_ref, list_panes)
+        # The exclusion yields the schema-2 permit this named start applies, else None. An advanced
+        # checkpoint lives only in the copy published below, whose first write commits it.
+        with _wake_exclusion(path, sidecar_path, old, saved) as permit:
+            checkpoint = _prove_interrupted_codex_wake(old, saved, permit)
+            if permit is not None and not _permit_in_scope(permit, old, saved, path, sidecar_path, advancing=True):
+                raise WakeUnproven('continuity_scope_mismatch')  # record or launch moved during the proof
+            return _publish_retained(layout, rt, spec, path, sidecar_path, launch, old,
+                                     {**saved, 'checkpoint': checkpoint},
+                                     socket, pane, proves_pane, namespace_ref, list_panes)
+    else:
+        require(saved.get('phase') == 'hibernated', 'interactive_hibernation_active')
+        _validate_seal(saved, old, spec, rebind=True)
+    return _publish_retained(layout, rt, spec, path, sidecar_path, launch, old, saved,
+                             socket, pane, proves_pane, namespace_ref, list_panes)
+
+
+def _publish_retained(layout, rt, spec, path, sidecar_path, launch, old, saved,
+                      socket, pane, proves_pane, namespace_ref, list_panes):
+    name = rt.agent_name
+    mounted = rt.desired_state == 'mounted'
+    interrupted = saved.get('phase') == 'waking'
     candidates = [saved['binding']]
     if 'replacement_binding' in saved:
         candidates.append(saved['replacement_binding'])
@@ -274,19 +365,26 @@ def restore_sleep(source, name, *, socket, pane, proves_pane, namespace_ref, lis
     )
     replacement = _sidecar_binding(layout, rt, moved)
     binding_id = identity(replacement, spec)
-    proven_painter = binding_id in candidates and proves_pane(socket, pane, binding_id['launch'])
-    if mounted and proven_painter and 'replacement_binding' not in saved:
-        verify_sleeping_pane(replacement, path, saved)
-        return _attached(layout, rt, pane, binding_id['launch'], launched=False)
-    placeholder = proves_pane(socket, pane)
-    require(proven_painter or placeholder, 'placeholder_unproven')
-    for candidate in candidates:
-        old_panes = list_panes(candidate['socket'])
-        require(old_panes is not None, 'pane_conflict')
-        entry = old_panes.get(candidate['pane'])
-        if entry is not None and entry[1] in ('', name) and entry[2] in ('', candidate['launch']):
-            at_destination = candidate['pane'] == pane and candidate['socket'] == socket
-            require(at_destination and (proven_painter or placeholder), 'old_pane_still_present')
+    if interrupted:
+        _prove_wake_destination(saved, socket, pane, proves_pane, list_panes)
+        # The first existing rebind write will publish the normalized phase.
+        saved['phase'] = 'hibernated'
+        saved.pop('wake_receipt', None)
+        placeholder = True
+    else:
+        proven_painter = binding_id in candidates and proves_pane(socket, pane, binding_id['launch'])
+        if mounted and proven_painter and 'replacement_binding' not in saved:
+            verify_sleeping_pane(replacement, path, saved)
+            return _attached(layout, rt, pane, binding_id['launch'], launched=False)
+        placeholder = proves_pane(socket, pane)
+        require(proven_painter or placeholder, 'placeholder_unproven')
+        for candidate in candidates:
+            old_panes = list_panes(candidate['socket'])
+            require(old_panes is not None, 'pane_conflict')
+            entry = old_panes.get(candidate['pane'])
+            if entry is not None and entry[1] in ('', name) and entry[2] in ('', candidate['launch']):
+                at_destination = candidate['pane'] == pane and candidate['socket'] == socket
+                require(at_destination and (proven_painter or placeholder), 'old_pane_still_present')
 
     if placeholder:
         # Keep both identities until the sidecar and the new pane agree.
@@ -380,6 +478,10 @@ def _sidecar_binding(layout, runtime, launch):
 def _sealed(path, binding, spec, *, rebind=False):
     saved = read_record(path)
     require(saved.get('phase') == 'hibernated', 'interactive_hibernation_active')
+    return _validate_seal(saved, binding, spec, rebind=rebind)
+
+
+def _validate_seal(saved, binding, spec, *, rebind=False, interrupted=False):
     current = identity(binding, spec)
     candidates = [saved.get('binding')]
     if rebind and 'replacement_binding' in saved:
@@ -392,10 +494,203 @@ def _sealed(path, binding, spec, *, rebind=False):
     frame_rows(frame)
     require(frame['exit_format'] is None or isinstance(frame['exit_format'], str), 'frame_unavailable')
     require(isinstance(saved['ancestry'], list) and saved['ancestry'], 'pane_process_unknown')
-    require(exited(saved['ancestry']), 'old_process_still_present')
-    require(binding.checkpoint(saved['checkpoint']) == saved['checkpoint'], 'history_changed')
-    binding.restart_command(saved['checkpoint'])
+    if interrupted:
+        require('replacement_binding' not in saved and 'handoff_from' not in saved, 'checkpoint_owner_changed')
+    else:
+        require(exited(saved['ancestry']), 'old_process_still_present')
+        require(binding.checkpoint(saved['checkpoint']) == saved['checkpoint'], 'history_changed')
+        binding.restart_command(saved['checkpoint'])
     return saved
+
+
+@contextmanager
+def _wake_exclusion(path, sidecar_path, binding, saved):
+    """Exclude every other writer while an interrupted wake is proven and republished.
+
+    Yields the schema-2 permit this named start applies to the record, else ``None``. A receipt
+    record is proven by its receipt and a legacy permit never applies to it; only schema 2, which
+    requires the receipt, adds Codex's writer locks for the proof and the publication.
+    """
+    from ccbd import interrupted_wake_continuity as continuity
+    from ccbd.legacy_wake_permit import current_permit
+    from provider_backends.residency.native_pane import NativeConflict
+
+    permit = current_permit()
+    if permit is None:
+        yield None
+        return
+    advancing = continuity.is_continuity(permit)
+    if 'wake_receipt' in saved and not advancing:
+        yield None
+        return
+    if advancing and 'wake_receipt' not in saved:
+        raise WakeUnproven('wake_receipt_missing')  # schema 2 never stands in for a missing receipt
+    if not _permit_in_scope(permit, binding, saved, path, sidecar_path, advancing=advancing):
+        raise WakeUnproven('continuity_scope_mismatch' if advancing else 'legacy_scope_mismatch')
+    try:
+        if advancing:
+            with continuity.exclusion(saved, binding.sessions_root, permit):
+                yield permit
+            return
+        from ccbd.legacy_codex_owner import legacy_exclusion
+
+        with legacy_exclusion(saved, binding.sessions_root, permit):
+            yield None
+    except NativeConflict as exc:
+        raise WakeUnproven(exc.reason) from exc
+
+
+@contextmanager
+def _pi_wake_exclusion(path, sidecar_path, binding, saved):
+    """Carry a receiptless Pi wake only by the schema-3 permit, under its full exclusion.
+
+    An ordinary start has nothing that proves such a wake is over and stays fenced. The permit
+    must name exactly this record and launch; the Pi helper then proves the journal, excludes the
+    retired cohort and every other writer and yields the advanced checkpoint, which lives only in
+    the copy published inside, under the same recheck the schema-2 path applies.
+    """
+    from ccbd import interrupted_pi_wake as pi_wake
+    from ccbd.legacy_wake_permit import current_permit
+    from provider_backends.residency.native_pane import NativeConflict
+
+    permit = current_permit()
+    if permit is None:
+        raise WakeUnproven('wake_receipt_missing')
+    if not pi_wake.is_continuity(permit) or 'wake_receipt' in saved:
+        raise WakeUnproven('pi_scope_mismatch')
+    if not _permit_in_scope(permit, binding, saved, path, sidecar_path, advancing=True, provider='pi'):
+        raise WakeUnproven('pi_scope_mismatch')
+    try:
+        with pi_wake.exclusion(binding, saved, permit) as checkpoint:
+            if not _permit_in_scope(permit, binding, saved, path, sidecar_path, advancing=True, provider='pi'):
+                raise WakeUnproven('pi_scope_mismatch')  # record or launch moved during the proof
+            yield checkpoint
+    except NativeConflict as exc:
+        raise WakeUnproven(exc.reason) from exc
+
+
+def _permit_in_scope(permit, binding, saved, path, sidecar_path, *, advancing, provider='codex'):
+    """The permit names exactly this record and, for schemas 2 and 3, this launch sidecar, byte for byte."""
+    owner = saved['binding']
+    return (binding.runtime.provider == provider and binding.uses_pane_terminal
+            and not getattr(binding, 'app_server', False)
+            and all(permit[key] == owner[key] for key in ('project_id', 'provider', 'agent', 'launch'))
+            and permit['session_id'] == saved['checkpoint']['session_id']
+            and permit['record_sha256'] == hashlib.sha256(path.read_bytes()).hexdigest()
+            and read_record(path) == saved
+            and (not advancing
+                 or permit['sidecar_sha256'] == hashlib.sha256(sidecar_path.read_bytes()).hexdigest()))
+
+
+def _prove_endpoints_closed(editor):
+    """Both private endpoints of the retired relay are absent or conclusively refused.
+
+    An endpoint that exists must be this user's socket in this user's directory; one that accepts
+    a connection is alive. Anything else that keeps an endpoint from being proven gone refuses.
+    """
+    from provider_backends.residency import transport
+    from provider_backends.residency.native_pane import NativeConflict
+    from provider_backends.residency.pane_terminal import terminal_socket
+
+    for path in (editor, terminal_socket(editor)):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        try:
+            transport.owner_directory(path.parent)
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+                raise NativeConflict('pane_endpoint_unproven')
+            with unix_socket.socket(unix_socket.AF_UNIX) as conn:
+                conn.settimeout(.25)
+                try:
+                    conn.connect(str(path))
+                except (FileNotFoundError, ConnectionRefusedError):
+                    continue
+                raise NativeConflict('pane_endpoint_alive')
+        except OSError as exc:
+            raise NativeConflict('pane_endpoint_unproven') from exc
+
+
+def _prove_interrupted_codex_wake(binding, saved, permit=None):
+    """Prove the interrupted Codex wake is over and return the checkpoint its record may seal.
+
+    ``permit`` is the schema-2 advancement being applied, else ``None``: the rollout must then
+    equal the sealed checkpoint, and an ordinary start that finds it moved is fenced rather than
+    refused so that a later named start may advance it. The receipt's abandoned-wake proof is
+    required either way.
+    """
+    from ccbd.legacy_wake_permit import current_permit
+    from provider_backends.codex.interactive_residency import _inspect_rollout
+    from provider_backends.residency.native_pane import NativeConflict
+    from provider_backends.residency.wake_receipt import verify_abandoned_wake
+
+    if binding.runtime.provider != 'codex' or not binding.uses_pane_terminal or binding.app_server:
+        raise WakeUnproven('interactive_hibernation_active')
+    try:
+        if 'wake_receipt' in saved or current_permit() is None:
+            verify_abandoned_wake(saved)
+        _prove_endpoints_closed(binding.editor)
+    except NativeConflict as exc:
+        raise WakeUnproven(exc.reason) from exc
+    checkpoint = saved['checkpoint']
+    require(binding.launch.get('codex_resume_id') == checkpoint['session_id']
+            and binding.launch.get('codex_session_id') == checkpoint['session_id']
+            and binding.launch.get('codex_session_path') == checkpoint['session_path'], 'session_conflict')
+    if permit is not None:
+        checkpoint = _advanced_checkpoint(binding, checkpoint, permit)
+    else:
+        current, active = _inspect_rollout(binding.sessions_root, binding.cwd,
+                                           checkpoint['session_id'], checkpoint['session_path'])
+        if current != checkpoint and current_permit() is None:
+            raise WakeUnproven('history_changed')  # ordinary start: fenced for a later named restore
+        require(current == checkpoint, 'history_changed')
+        if active:
+            raise WakeUnproven('provider_turn_unsettled')
+    binding.restart_command(checkpoint)
+    return checkpoint
+
+
+def _advanced_checkpoint(binding, sealed, permit):
+    """``sealed`` advanced to the permit's revision once the rollout on disk is exactly the approved
+    continuation, inspects canonically to the same settled checkpoint, and has not moved since."""
+    from ccbd import interrupted_wake_continuity as continuity
+    from provider_backends.codex.interactive_residency import _inspect_rollout
+
+    rollout = Path(sealed['session_path'])
+    before = rollout.stat()
+    advanced = continuity.advanced_checkpoint(rollout.read_bytes(), sealed, permit)
+    try:
+        current, active = _inspect_rollout(binding.sessions_root, binding.cwd,
+                                           sealed['session_id'], sealed['session_path'])
+    except Blocked as exc:
+        raise WakeUnproven(str(exc)) from exc
+    if current != advanced:
+        raise WakeUnproven('history_changed')
+    if active:
+        raise WakeUnproven('provider_turn_unsettled')
+    after = rollout.stat()
+    if (after.st_ino, after.st_size, after.st_mtime_ns) != (before.st_ino, before.st_size, before.st_mtime_ns):
+        raise WakeUnproven('history_changed')  # the rollout moved while it was being proven
+    return advanced
+
+
+def _prove_wake_destination(saved, socket, pane, proves_pane, list_panes):
+    old = saved['binding']
+    if not proves_pane(socket, pane):
+        raise WakeUnproven('placeholder_unproven')
+    for address in {old['socket'], socket}:
+        panes = list_panes(address)
+        if panes is None:
+            raise WakeUnproven('pane_conflict')
+        if address == socket and panes.get(pane) != ('0', old['agent'], ''):
+            raise WakeUnproven('placeholder_unproven')
+        for pane_id, (_, agent, launch) in panes.items():
+            if address == socket and pane_id == pane:
+                continue
+            if launch == old['launch'] or agent == old['agent'] or (
+                    address == old['socket'] and pane_id == old['pane'] and not agent):
+                raise WakeUnproven('old_pane_still_present')
 
 
 def _pane_address(pane, socket):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -713,7 +714,11 @@ def test_release_artifacts_workflow_sets_up_rust_for_sidebar_build() -> None:
     version = Path('VERSION').read_text(encoding='utf-8').strip()
 
     if '-' in version:
-        assert 'default: "v8.5.7"' in text
+        # Prerelease VERSION: workflow dispatch defaults stay pinned to the
+        # published stable tag and a hyphenated ref name cannot auto-publish.
+        workflow_default = re.search(r'default: "(v[\d.]+)"', text)
+        assert workflow_default, text
+        assert workflow_default.group(1) != f'v{version}'
         assert "!contains(github.ref_name, '-')" in text
     else:
         assert f'default: "v{version}"' in text
@@ -731,7 +736,11 @@ def test_npm_publish_workflow_skips_already_published_version() -> None:
     version = Path('VERSION').read_text(encoding='utf-8').strip()
 
     if '-' in version:
-        assert 'default: "v8.5.7"' in text
+        # Prerelease VERSION: workflow dispatch defaults stay pinned to the
+        # published stable tag and a hyphenated ref name cannot auto-publish.
+        workflow_default = re.search(r'default: "(v[\d.]+)"', text)
+        assert workflow_default, text
+        assert workflow_default.group(1) != f'v{version}'
         assert "!contains(github.ref_name, '-')" in text
     else:
         assert f'default: "v{version}"' in text
@@ -750,7 +759,11 @@ def test_release_artifacts_workflow_accepts_runtime_accelerator_socket_fallback(
 def test_release_artifacts_workflow_uses_committed_bilingual_release_notes() -> None:
     text = Path('.github/workflows/release-artifacts.yml').read_text(encoding='utf-8')
     version = Path('VERSION').read_text(encoding='utf-8').strip()
-    notes = Path(f'docs/releases/v{version}.md').read_text(encoding='utf-8')
+    if '-' in version:
+        notes_path = Path(f'docs/releases/ccb-{version}.md')
+    else:
+        notes_path = Path(f'docs/releases/v{version}.md')
+    notes = notes_path.read_text(encoding='utf-8')
 
     assert 'Checkout release notes' in text
     assert 'notes_file="$GITHUB_WORKSPACE/docs/releases/${TAG_NAME}.md"' in text

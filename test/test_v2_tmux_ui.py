@@ -50,15 +50,18 @@ def test_wake_key_uses_the_matching_project_and_only_wakes_an_asleep_agent(monke
         def request(self, operation, payload):
             assert operation == 'project_residency'
             if payload == {'action': 'status'}:
-                return {'agents': [{'name': 'coder', 'state': state[0]}]}
+                return {'agents': [{'name': 'coder', 'state': state[0], 'action': 'wake'}]}
             wakes.append(payload)
             return {'status': 'accepted'}
 
     monkeypatch.setattr(wake.subprocess, 'check_output', lambda *args, **kwargs: pane[0])
     monkeypatch.setattr(socket_client, 'CcbdClient', Client)
     assert wake.wake_pane(tmux_socket, daemon_socket, '%9')
-    state[0] = 'resident'
-    assert not wake.wake_pane(tmux_socket, daemon_socket, '%9')
+    state[0] = 'wake_failed'
+    assert wake.wake_pane(tmux_socket, daemon_socket, '%9')
+    for transient in ('resident', 'waking', 'awaiting_user', 'wake_timeout', 'wake_blocked'):
+        state[0] = transient
+        assert not wake.wake_pane(tmux_socket, daemon_socket, '%9')
     state[0] = 'hibernated'
     identity['project_id'] = 'another-project'
     assert not wake.wake_pane(tmux_socket, daemon_socket, '%9')
@@ -68,7 +71,7 @@ def test_wake_key_uses_the_matching_project_and_only_wakes_an_asleep_agent(monke
     identity['tmux_socket_path'] = tmux_socket
     pane[0] = '%9||project|coder'
     assert not wake.wake_pane(tmux_socket, daemon_socket, '%9')
-    assert wakes == [{'action': 'wake', 'agent': 'coder'}]
+    assert wakes == [{'action': 'wake', 'agent': 'coder'}] * 2
 
 
 def test_set_tmux_ui_active_runs_expected_script_from_current_install_root(monkeypatch, tmp_path: Path) -> None:

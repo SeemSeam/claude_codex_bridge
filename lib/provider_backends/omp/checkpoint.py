@@ -18,10 +18,11 @@ history, so the fingerprint leaves it out:
   itself on dispose and at process start.
 
 Everything else is exact: the managed path (no symlink, a direct child of the
-session dir named after the session), header identity, version and cwd, no
-fork or continuation lineage, well-formed records with a closed entry tree,
-and the probed leaf matching the transcript's latest real leaf under OMP's
-own replay rules. ``leaf_id`` echoes the probe; ``history_leaf_id`` is that
+session dir named after the session), header identity, version and cwd, and
+well-formed records with a closed entry tree. A native continuation must
+contain its full transcript in this file. The fingerprint includes the parent
+identity, and the probe must match the latest real leaf under OMP's replay
+rules. ``leaf_id`` echoes the probe; ``history_leaf_id`` is that
 leaf with lifecycle markers peeled, so it and ``fingerprint`` stay equal
 across sleep and wake while ``leaf_id`` may advance by those markers.
 """
@@ -32,6 +33,7 @@ import json
 import os
 from pathlib import Path
 from typing import BinaryIO
+from uuid import UUID
 
 from provider_backends.pi.session import validate_native_session_binding
 from project.identity import normalize_work_dir
@@ -40,12 +42,8 @@ _SCHEMA_VERSION = 1
 _CURRENT_SESSION_VERSION = 3
 _TITLE_SLOT_BYTES = 256
 _TITLE_SOURCES = frozenset({"auto", "user"})
-# Header fields naming another transcript: forks, rewind/edit/retry branches,
-# continuations and recorded moves are not self-contained histories.
-_LINEAGE_KEYS = (
-    "parentSession", "forkTrigger", "forkedAt", "branchOf", "continuationOf",
-    "inheritedThroughEntryId", "forkBaseline",
-)
+# A fork, inherited prefix or recorded move can depend on another file.
+_OTHER_LINEAGE_KEYS = ("forkTrigger", "forkedAt", "branchOf", "inheritedThroughEntryId", "forkBaseline")
 # OMP appends these itself on dispose and at process start; neither carries
 # conversation, and both land between a pre-exit probe and the next one.
 _LIFECYCLE_MARKERS = frozenset({"session_exit", "session_activation"})
@@ -102,11 +100,13 @@ def _identify(
             raise ValueError("omp_checkpoint_title_slot_invalid")
         _require_title_slot(record)
         record = _record(next(lines, None))
-    _require_header(record, session_id=session_id, work_dir=work_dir)
+    continuation = _require_header(record, session_id=session_id, work_dir=work_dir)
 
     digest = hashlib.sha256(_DOMAIN)
     digest.update(session_id.encode("ascii"))
     digest.update(b"\n")
+    if continuation is not None:
+        digest.update(f"continuation\n{continuation}\n".encode("ascii"))
     # entry id -> (parent id, leaf selected when this record replays, lifecycle marker)
     tree: dict[str, tuple[str | None, str | None, bool]] = {}
     replay_leaf: str | None = None
@@ -168,7 +168,7 @@ def _require_title_slot(record: dict) -> None:
         raise ValueError("omp_checkpoint_title_slot_invalid")
 
 
-def _require_header(record: dict, *, session_id: str, work_dir: Path) -> None:
+def _require_header(record: dict, *, session_id: str, work_dir: Path) -> str | None:
     if record.get("type") != "session":
         raise ValueError("omp_checkpoint_header_invalid")
     if record.get("id") != session_id:
@@ -184,10 +184,20 @@ def _require_header(record: dict, *, session_id: str, work_dir: Path) -> None:
         raise ValueError("omp_checkpoint_header_version_unsupported")
     moved = record.get("previousSessionFiles")
     if (
-        any(record.get(key) is not None for key in _LINEAGE_KEYS)
+        any(record.get(key) is not None for key in _OTHER_LINEAGE_KEYS)
         or (moved is not None and (not isinstance(moved, list) or moved))
     ):
         raise ValueError("omp_checkpoint_session_lineage")
+    parent, continuation = record.get("parentSession"), record.get("continuationOf")
+    if parent is None and continuation is None:
+        return None
+    if isinstance(parent, str) and parent == continuation and parent != session_id:
+        try:
+            if str(UUID(parent)) == parent:
+                return parent
+        except ValueError:
+            pass
+    raise ValueError("omp_checkpoint_session_lineage")
 
 
 def _entry_node(entry: dict, tree: dict[str, tuple[str | None, str | None, bool]]) -> tuple[str | None, str | None, bool]:

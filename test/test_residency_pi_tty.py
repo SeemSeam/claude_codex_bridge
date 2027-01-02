@@ -18,8 +18,10 @@ import fcntl
 import struct
 import termios
 
+from types import SimpleNamespace as NS
+
 from ccbd import socket_client
-from provider_backends.residency import pi_tty
+from provider_backends.residency import pane_terminal, pi_tty
 
 
 def eventually(predicate):
@@ -341,6 +343,78 @@ def test_retry_retains_draft_and_sleeping_frame(rig, monkeypatch):
     drafts = []
     assert tty.publish_frontend_draft(lambda draft: drafts.append(draft) or True)
     assert drafts == ['first second']
+
+
+@contextmanager
+def parked_wrapper(tmp_path, monkeypatch, **overrides):
+    """A parked PaneTerminal wrapper on real PTYs; the daemon's answer to typed keys is recorded."""
+    lease = tmp_path / 'worker-state' / 'lease.json'
+    lease.parent.mkdir()
+    path = str(tmp_path / 'relocated' / 'ccbd.sock')
+    lease.write_text(json.dumps(dict(project_id='proj', mount_state='mounted', ccbd_pid=os.getpid(),
+                                     generation=1, socket_path=path)))
+    calls = []
+
+    def wake(client, op, payload):
+        calls.append((str(client._socket_path), op, payload))
+        return {'status': 'accepted'}
+
+    monkeypatch.setattr(socket_client.CcbdClient, 'request', wake)
+    options = NS(editor=str(tmp_path / 'residency.sock'), lease=str(lease), record=str(tmp_path / 'frame'),
+                 actor='alpha', project='proj', launch='launch', omp_collab=False, frontend=None,
+                 waking=False, parked=True, command=':')
+    for key, value in overrides.items():
+        setattr(options, key, value)
+    outer, pane = os.openpty()
+    saved = [os.dup(0), os.dup(1)]
+    original = termios.tcgetattr(pane)
+    relay = None
+    try:
+        os.dup2(pane, 0)
+        os.dup2(pane, 1)
+        relay = pane_terminal.PaneTerminal(options)
+        relay.terminal.start()
+        yield relay, outer, calls, path, options
+    finally:
+        try:
+            if relay:
+                relay.close()
+            assert termios.tcgetattr(pane) == original
+        finally:
+            for fd, copy in enumerate(saved):
+                os.dup2(copy, fd)
+                os.close(copy)
+            os.close(outer)
+            os.close(pane)
+
+
+def on_wrapper(test):
+    def run(tmp_path, monkeypatch):
+        with parked_wrapper(tmp_path, monkeypatch) as bundle:
+            test(bundle)
+    return run
+
+
+@on_wrapper
+def test_pane_terminal_wrapper_wakes_on_first_complete_input(bundle):
+    relay, outer, calls, path, _ = bundle
+    assert relay.phase == 'parked' and relay.child is None
+    os.write(outer, b'hello')  # the first complete key asks the daemon to wake, before any Enter
+    eventually(lambda: calls)
+    assert calls == [(path, 'project_residency', {'action': 'wake', 'agent': 'alpha'})]
+    os.write(outer, b' again\r')  # later keys only buffer: no second request, no child, nothing sent raw
+    eventually(lambda: ''.join(relay.terminal._draft.text) == 'hello again\n')
+    assert calls == [(path, 'project_residency', {'action': 'wake', 'agent': 'alpha'})]
+    assert relay.child is None
+
+
+@on_wrapper
+def test_every_pane_terminal_wrapper_enables_typed_wake(bundle):
+    relay, _, _, _, options = bundle
+    assert relay.terminal._wake_on_input is True  # Pi and OpenCode launch without --frontend
+    assert pane_terminal.PaneTerminal(NS(**{**options.__dict__, 'omp_collab': True})).terminal._wake_on_input
+    for frontend in ('claude', 'codex'):
+        assert pane_terminal.PaneTerminal(NS(**{**options.__dict__, 'frontend': frontend})).terminal._wake_on_input
 
 
 def test_unpaired_terminal_drains_without_reading_keyboard(tmp_path):

@@ -212,8 +212,8 @@ def load(provider: str, native: bool = False):
     return module
 
 
-def listen(path):
-    """Bind the control socket; a dead predecessor's socket is removed, a live one is left alone."""
+def remove_stale_socket(path):
+    """Allow a replacement to reuse a private endpoint only after its owner exits."""
     transport.owner_directory(Path(path).parent)
     if os.path.lexists(path):
         info = Path(path).lstat()
@@ -228,6 +228,11 @@ def listen(path):
                 raise ValueError("socket_path_busy") from None
             else:
                 raise ValueError("socket_owner_alive")
+
+
+def listen(path):
+    """Bind the control socket; a dead predecessor's socket is removed, a live one is left alone."""
+    remove_stale_socket(path)
     server = socket.socket(socket.AF_UNIX)
     try:
         server.bind(str(path))

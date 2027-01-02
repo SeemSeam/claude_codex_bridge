@@ -156,12 +156,18 @@ def _text_of(message: dict) -> str:
                    if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str))
 
 
-def _history(path: str, session_id: str) -> tuple[str, str]:
-    """Return the revision and leaf of the on-disk transcript. ``ValueError``
-    means the file is not a well-formed Pi session for ``session_id``."""
+def _read_history(path: str) -> bytes:
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
     with os.fdopen(descriptor, "rb") as stream:
-        raw = stream.read()
+        return stream.read()
+
+
+def _history(path: str, session_id: str) -> tuple[str, str]:
+    """Return the revision and leaf of the on-disk transcript."""
+    return _history_bytes(_read_history(path), session_id)
+
+
+def _history_bytes(raw: bytes, session_id: str) -> tuple[str, str]:
     if not raw.endswith(b"\n"):
         raise ValueError("pi_history_partial")
     digest = hashlib.sha256(_DOMAIN)

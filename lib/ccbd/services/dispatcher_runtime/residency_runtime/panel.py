@@ -10,7 +10,8 @@ from typing import Any
 
 ALWAYS = 'always'
 MANUAL_ACTIONS = frozenset({'sleep', 'wake'})
-# A refused wake leaves the worker where it was, so a caller sees it as ``blocked``.
+# A legacy worker's refused wake leaves it where it was, so a caller sees it as ``blocked``. A
+# native opening's ``wake_blocked`` is a presentation of its own and is published as it is.
 _RENAMED_STATES = {'wake_blocked': 'blocked'}
 # A reason a caller may see: one short lowercase code, never a path, a pid or a message.
 _CODE = re.compile(r'[a-z][a-z0-9_]{0,63}')
@@ -31,6 +32,15 @@ def blocked_reason(exc: BaseException) -> str:
         return safe_code(str(exc)) or type(exc).__name__
     return type(exc).__name__
 
+def presented(worker) -> dict[str, Any]:
+    """The cached state of ``worker`` as a caller sees it, read from memory alone."""
+    from .interactive import InteractiveSlot
+
+    summary = worker.summary
+    if isinstance(worker, InteractiveSlot) or summary.get('residency_state') not in _RENAMED_STATES:
+        return summary
+    return {**summary, 'residency_state': _RENAMED_STATES[summary['residency_state']]}
+
 
 def mode_of(spec) -> str:
     """The effective residency mode of one agent; one that cannot be read is reported as ``always``."""
@@ -44,14 +54,14 @@ def mode_of(spec) -> str:
 
 def agent_payload(name: str, spec, slot, worker) -> dict[str, Any]:
     """One agent's row: its mode, the cached state of its worker (``always`` when it has none), its manual operations."""
-    summary = worker.summary if worker is not None else {'residency_state': ALWAYS}
-    # How the last manual operation was refused outlives later observations of the same slot.
-    reason = slot.last_reason if slot.last_result == 'blocked' else safe_code(summary.get('residency_reason'))
+    summary = presented(worker) if worker is not None else {'residency_state': ALWAYS}
+    # Current evidence first; how the last manual operation was refused fills a state that carries no reason of its own.
+    reason = safe_code(summary.get('residency_reason')) or (slot.last_reason if slot.last_result == 'blocked' else None)
     payload: dict[str, Any] = {
         'name': name,
         'provider': str(getattr(spec, 'provider', '') or ''),
         'mode': getattr(worker, 'panel_mode', None) or mode_of(spec),
-        'state': _RENAMED_STATES.get(summary['residency_state'], summary['residency_state']),
+        'state': summary['residency_state'],
     }
     if reason:
         payload['reason'] = reason
@@ -65,4 +75,4 @@ def agent_payload(name: str, spec, slot, worker) -> dict[str, Any]:
     return payload
 
 
-__all__ = ['ALWAYS', 'MANUAL_ACTIONS', 'agent_payload', 'blocked_reason', 'mode_of', 'safe_code']
+__all__ = ['ALWAYS', 'MANUAL_ACTIONS', 'agent_payload', 'blocked_reason', 'mode_of', 'presented', 'safe_code']

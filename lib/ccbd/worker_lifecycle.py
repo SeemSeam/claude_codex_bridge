@@ -13,7 +13,9 @@ cooperatively (the exact checkpoint is sealed first and the native child closes
 itself) and confirms that no child is left. Nothing here kills or signals. A
 worker that is busy, mid-transition, cannot be authenticated or whose daemon
 record names another binding raises :class:`WorkerBusy`, and the caller leaves
-the pane untouched.
+the pane untouched. One refusal is typed apart: a stopped, unbound agent's own
+interrupted wake (:class:`WorkerWakeUnproven`), which a start may fail closed on
+for that agent alone.
 """
 from __future__ import annotations
 
@@ -55,6 +57,19 @@ class WorkerBusy(RuntimeError):
 
 class WorkerUnproven(WorkerBusy):
     """The worker's identity could not be proven; its pane may or may not be a worker's."""
+
+
+class WorkerWakeUnproven(WorkerBusy):
+    """A stopped, unbound agent's own interrupted wake that nothing durable proves.
+
+    Nothing is launched and its pane, record and history stay as they are. A start may fail
+    closed for this one agent and keep its others; every other ``WorkerBusy`` still refuses
+    the whole operation. ``detail`` is the restart boundary's local diagnosis.
+    """
+
+    def __init__(self, reason: str, detail: str | None = None) -> None:
+        super().__init__(reason)
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -156,6 +171,9 @@ def launch_past_worker(dispatcher, agent_name: str, launch, *, placeholder: Call
 
     ``retained_pane`` supplies the destination and slot proof when a sealed
     interactive pane must be reattached without starting its provider.
+    The one refusal typed here is :class:`WorkerWakeUnproven`: the restart boundary's
+    ``WakeUnproven`` for a stopped, unbound agent's own interrupted wake, with or without a
+    ``retained_pane`` that proves a destination.
     """
     if native_launch is not None:
         from provider_backends.residency.native_pane import WORKER_HANDOFF_PROVIDERS
@@ -174,12 +192,12 @@ def launch_past_worker(dispatcher, agent_name: str, launch, *, placeholder: Call
                     socket=socket, pane=pane, proves_pane=prove, namespace_ref=namespace_ref, list_panes=_panes,
                 )
             except Exception as exc:
-                raise WorkerBusy(_reason(exc)) from exc
+                raise _refusal(exc) from exc
             if migrated is not None:
                 return migrated
     if interactive_hibernation.retained(getattr(dispatcher, '_layout', None), agent_name):
         if retained_pane is None:
-            raise WorkerBusy('interactive_hibernation_active')
+            raise _refused_without_pane(dispatcher, agent_name)
         socket, pane, namespace_ref, prove = retained_pane
         try:
             return interactive_hibernation_restart.restore_sleep(
@@ -187,7 +205,7 @@ def launch_past_worker(dispatcher, agent_name: str, launch, *, placeholder: Call
                 proves_pane=prove, namespace_ref=namespace_ref, list_panes=_panes,
             )
         except Exception as exc:
-            raise WorkerBusy(_reason(exc)) from exc
+            raise _refusal(exc) from exc
     kind = None if dispatcher is None else _owner(dispatcher, agent_name)
     if kind is None:
         return launch()
@@ -203,6 +221,26 @@ def launch_past_worker(dispatcher, agent_name: str, launch, *, placeholder: Call
     with getattr(dispatcher, '_chain_transition_lock', None) or nullcontext():
         _attempt(dispatcher, agent_name, kind, hibernate=True)
         return launch()
+
+
+def _refusal(exc: Exception) -> WorkerBusy:
+    """A restart boundary's typed wake refusal keeps its type; every other failure is an ordinary refusal."""
+    if isinstance(exc, interactive_hibernation_restart.WakeUnproven):
+        return WorkerWakeUnproven(_reason(exc), getattr(exc, 'detail', None))
+    return WorkerBusy(_reason(exc))
+
+
+def _refused_without_pane(dispatcher, agent_name: str) -> WorkerBusy:
+    """The refusal for a retained interactive record the start has no proven destination pane for.
+
+    Only the stopped, unbound agent's own interrupted wake is typed here, exactly as it is
+    through ``restore_sleep``; any other retained record keeps the ordinary refusal.
+    """
+    try:
+        interactive_hibernation_restart.refuse_unproven_wake(dispatcher, agent_name)
+    except interactive_hibernation_restart.WakeUnproven as exc:
+        return _refusal(exc)
+    return WorkerBusy('interactive_hibernation_active')
 
 
 def source_for(paths, registry):
@@ -601,6 +639,7 @@ __all__ = [
     'WORKER_NOT_SETTLED',
     'SettledWorker',
     'WorkerBusy',
+    'WorkerWakeUnproven',
     'inspect',
     'launch_past_worker',
     'owned',

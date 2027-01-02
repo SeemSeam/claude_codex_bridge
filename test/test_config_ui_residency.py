@@ -157,6 +157,13 @@ def test_residency_status_returns_only_the_contract() -> None:
     assert calls == [('status', None)]
 
 
+@pytest.mark.parametrize('state', ['awaiting_user', 'wake_timeout', 'wake_failed', 'wake_blocked'])
+def test_residency_status_preserves_current_wake_outcome(state: str) -> None:
+    row = {'name': 'coder', 'provider': 'codex', 'mode': 'auto', 'state': state}
+    outcome = sanitize_residency_payload({'status': 'ok', 'agents': [{**row, 'action': 'wake'}]})
+    assert outcome['agents'] == [{**row, 'action': 'wake'} if state == 'wake_failed' else row]
+
+
 @pytest.mark.parametrize(
     ('payload', 'expected'),
     [

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from time import monotonic
 from uuid import UUID
@@ -12,9 +13,10 @@ from provider_backends.codex.bridge_runtime.app_server import _read_pid_owner
 from provider_backends.codex.native_pane_process import OWNER_NAME
 from provider_backends.codex.runtime_artifacts import codex_runtime_artifact_layout
 from provider_backends.residency.frontend_pane import FrontendPane
-from provider_backends.residency.native_pane import _require
+from provider_backends.residency.native_pane import NativeConflict, _require
 from provider_backends.residency.transport import peer, process
 from provider_core.caller_env import export_env_clause
+from provider_profiles.codex_home_config import _read_source_config_payload
 from resource_usage.linux import LinuxSource
 from terminal_runtime.retained_frame import read_record
 
@@ -31,29 +33,34 @@ class InteractiveCodex(FrontendPane):
             _require(launch.get('codex_app_server_socket') == str(self.artifacts.app_server_socket), 'session_conflict')
 
     def frontend_ancestry(self, terminal, root):
-        if not self.app_server:
-            return super().frontend_ancestry(terminal, root)
         owner = terminal['child']
-        try:
-            state = read_record(self.runtime_dir / OWNER_NAME)
-        except FileNotFoundError:
-            _require(False, 'editor_unavailable')
-        _require(state.get('owner') == owner and state.get('generation') == terminal['generation'], 'editor_unavailable')
-        tui = state['tui']
-        server = _read_pid_owner(self.artifacts.app_server_pid)
-        _require(server is not None, 'editor_unavailable')
         source = LinuxSource()
-        _require(set(source.children(owner)) == {tui, server.pid}, 'pane_process_unknown')
+        if self.app_server:
+            try:
+                state = read_record(self.runtime_dir / OWNER_NAME)
+            except FileNotFoundError:
+                _require(False, 'editor_unavailable')
+            _require(state.get('owner') == owner and state.get('generation') == terminal['generation'],
+                     'editor_unavailable')
+            tui = state['tui']
+            server = _read_pid_owner(self.artifacts.app_server_pid)
+            _require(server is not None, 'editor_unavailable')
+            _require(set(source.children(owner)) == {tui, server.pid}, 'pane_process_unknown')
+            _require(source.info(tui).ppid == owner and source.info(server.pid).ppid == owner, 'pane_process_unknown')
+            providers = [tui, server.pid]
+        else:
+            providers = [owner]
+        _require(source.info(owner).ppid == root and source.children(root) == [owner], 'pane_process_unknown')
+        services = []
         if terminal['phase'] != 'waking':
-            # Sleep must prove the provider can exit without interrupting work.
-            # An auxiliary startup process does not change the waking editor's identity.
-            _require(not _has_live_children(source, tui) and not _has_live_children(source, server.pid),
-                     'background_work')
-        members = [source.info(pid) for pid in (tui, owner, root)]
-        _require(members[0].ppid == owner and members[1].ppid == root
-                 and source.info(server.pid).ppid == owner
-                 and source.children(root) == [owner], 'pane_process_unknown')
-        return [[info.pid, info.start] for info in members]
+            # Shutdown still requires an idle native turn and an empty editor.
+            # Record only owned stdio services alongside the CLI so sleep is
+            # confirmed after their processes exit as well.
+            commands = _configured_mcp_commands(self.sessions_root.parent / 'config.toml')
+            for pid in providers:
+                services.extend(_stdio_services(source, pid, commands))
+        members = list(dict.fromkeys([*providers, *services, owner, root]))
+        return [[pid, source.info(pid).start] for pid in members]
 
     def observe_session(self, terminal):
         sid = self.launch['codex_resume_id']
@@ -115,14 +122,73 @@ class InteractiveCodex(FrontendPane):
         return '; '.join([*unsets, export_env_clause(env), invocation])
 
 
-def _has_live_children(source, parent):
-    # The app-server can retain an already-exited Git helper in /proc.
+def _configured_mcp_commands(path):
+    servers = _read_source_config_payload(path).get('mcp_servers', {})
+    _require(isinstance(servers, dict), 'background_work')
+    return [(server['command'], server.get('args', [])) for server in servers.values()
+            if isinstance(server, dict) and server.get('enabled') is not False
+            and isinstance(server.get('command'), str) and isinstance(server.get('args', []), list)
+            and all(isinstance(arg, str) for arg in server.get('args', []))]
+
+
+def _live_children(source, parent):
     for child in source.children(parent):
         try:
             if process(child, strict=True)[0] == parent:
-                return True
+                yield child
         except ProcessLookupError:
             continue
+
+
+def _stdio_services(source, parent, commands):
+    children = list(_live_children(source, parent))
+    if not children:
+        return []
+    parent_proc = Path('/proc') / str(parent)
+    parent_pipes = set()
+    for fd in (parent_proc / 'fd').iterdir():
+        try:
+            parent_pipes.add(os.readlink(fd))
+        except FileNotFoundError:
+            continue
+    session = os.getsid(parent)
+    services = []
+    for child in children:
+        proc = Path('/proc') / str(child)
+        try:
+            stdio = {os.readlink(proc / 'fd' / str(fd)) for fd in (0, 1)}
+            _require(len(stdio) == 2 and all(pipe.startswith('pipe:[') for pipe in stdio)
+                     and stdio <= parent_pipes and os.getsid(child) == session
+                     and _is_stdio_service(proc, parent_proc, commands), 'background_work')
+            services.append(child)
+            # A daemon that left this terminal session cannot be accounted for
+            # by Codex shutdown. Keep the pane resident if it has one.
+            descendants = [child]
+            for owner in descendants:
+                for pid in _live_children(source, owner):
+                    _require(os.getsid(pid) == session, 'background_work')
+                    descendants.append(pid)
+                    services.append(pid)
+        except (FileNotFoundError, ProcessLookupError) as exc:
+            raise NativeConflict('background_work') from exc
+    return services
+
+
+def _is_stdio_service(proc, parent_proc, commands):
+    executable = Path(os.readlink(proc / 'exe'))
+    parent_executable = Path(os.readlink(parent_proc / 'exe'))
+    if executable == parent_executable.with_name('codex-code-mode-host'):
+        return True
+    argv = [os.fsdecode(arg) for arg in (proc / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')]
+    for command, args in commands:
+        name = Path(command).name
+        if argv[1:] == args and name in {executable.name, Path(argv[0]).name}:
+            return True
+        if name == 'npx' and executable.name in {'node', 'nodejs'} and len(argv) == 1:
+            # npm rewrites argv[0] after consuming its confirmation flags.
+            invocation = ' '.join(arg for arg in args if arg not in {'-y', '--yes'})
+            if invocation and argv[0] == 'npm exec ' + invocation:
+                return True
     return False
 
 

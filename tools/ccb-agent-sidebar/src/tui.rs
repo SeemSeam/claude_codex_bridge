@@ -557,7 +557,8 @@ impl SidebarApp {
     }
 
     fn scroll_tree(&mut self, delta: isize, viewport_height: u16) {
-        let max_scroll = tree_scroll_max_for_len(tree_rows(self).len(), viewport_height);
+        // The row count never depends on the row width; u16::MAX keeps every tag.
+        let max_scroll = tree_scroll_max_for_len(tree_rows(self, u16::MAX).len(), viewport_height);
         let current = self.tree_scroll.min(max_scroll);
         self.tree_scroll = offset_after_scroll(current, delta, max_scroll);
     }
@@ -1310,7 +1311,7 @@ fn draw_tree(frame: &mut Frame<'_>, area: Rect, app: &SidebarApp) {
             )
         });
     let focus_style = tree_focus_style(app);
-    let rows = tree_rows(app);
+    let rows = tree_rows(app, area.width.saturating_sub(2));
     let row_count = rows.len();
     let content_height = area.height.saturating_sub(2);
     let needs_scrollbar = content_height > 0 && row_count > usize::from(content_height);
@@ -1356,7 +1357,7 @@ fn draw_tree(frame: &mut Frame<'_>, area: Rect, app: &SidebarApp) {
     }
 }
 
-fn tree_rows(app: &SidebarApp) -> Vec<ListItem<'static>> {
+fn tree_rows(app: &SidebarApp, row_width: u16) -> Vec<ListItem<'static>> {
     let mut rows = Vec::new();
     if let Some(view) = app.view() {
         for window in &view.windows {
@@ -1369,7 +1370,7 @@ fn tree_rows(app: &SidebarApp) -> Vec<ListItem<'static>> {
                 .iter()
                 .filter(|agent| agent.window == window.name)
             {
-                rows.push(agent_row(agent, app.theme()));
+                rows.push(agent_row(agent, app.theme(), row_width));
             }
         }
     }
@@ -1475,11 +1476,19 @@ fn window_row(window: &WindowView) -> ListItem<'static> {
     ]))
 }
 
-fn agent_row(agent: &AgentView, theme: SidebarTheme) -> ListItem<'static> {
-    ListItem::new(Line::from(agent_row_spans(agent, theme)))
+fn agent_row(agent: &AgentView, theme: SidebarTheme, row_width: u16) -> ListItem<'static> {
+    ListItem::new(Line::from(agent_row_spans(
+        agent,
+        theme,
+        usize::from(row_width),
+    )))
 }
 
-pub(crate) fn agent_row_spans(agent: &AgentView, theme: SidebarTheme) -> Vec<Span<'static>> {
+pub(crate) fn agent_row_spans(
+    agent: &AgentView,
+    theme: SidebarTheme,
+    row_width: usize,
+) -> Vec<Span<'static>> {
     let drain_label = reload_drain_label(agent);
     let draining = drain_label.is_some();
     let auth_blocked = !draining && agent.reason.as_deref() == Some("provider_auth_revoked");
@@ -1526,13 +1535,21 @@ pub(crate) fn agent_row_spans(agent: &AgentView, theme: SidebarTheme) -> Vec<Spa
     if let Some(badge) = residency_badge(agent.residency_state.as_deref(), theme) {
         spans.push(badge);
     }
+    // Trailing tags are atomic: each renders only in full, and a tag that
+    // does not fit ends the row, so a narrow pane never shows a dangling
+    // '[' or a clipped provider/job fragment. Name and residency badge keep
+    // their place ahead of any dropped tag.
+    let mut tags = Vec::new();
     if auth_blocked {
-        spans.push(Span::styled(" [login]", Style::default().fg(theme.danger)));
+        tags.push(Span::styled(
+            " [login]",
+            Style::default().fg(theme.danger),
+        ));
     } else {
-        spans.push(Span::raw(format!(" [{}]", provider_display_name)));
+        tags.push(Span::raw(format!(" [{}]", provider_display_name)));
     }
     if agent.queue_depth > 0 {
-        spans.push(Span::styled(
+        tags.push(Span::styled(
             format!(" ·{}", agent.queue_depth),
             Style::default().fg(theme.muted),
         ));
@@ -1548,13 +1565,13 @@ pub(crate) fn agent_row_spans(agent: &AgentView, theme: SidebarTheme) -> Vec<Spa
         } else {
             job_id
         };
-        spans.push(Span::styled(
+        tags.push(Span::styled(
             format!(" #{suffix}"),
             Style::default().fg(theme.muted),
         ));
     }
     if let Some(label) = drain_label {
-        spans.push(Span::styled(
+        tags.push(Span::styled(
             format!(" {label}"),
             Style::default().fg(theme.warning),
         ));
@@ -1564,10 +1581,18 @@ pub(crate) fn agent_row_spans(agent: &AgentView, theme: SidebarTheme) -> Vec<Spa
             "waiting_for_provider_confirmation" => "ack",
             _ => "input",
         };
-        spans.push(Span::styled(
+        tags.push(Span::styled(
             format!(" [{label}]"),
             Style::default().fg(theme.warning),
         ));
+    }
+    let mut used: usize = spans.iter().map(Span::width).sum();
+    for tag in tags {
+        used += tag.width();
+        if used > row_width {
+            break;
+        }
+        spans.push(tag);
     }
     spans
 }
@@ -1580,6 +1605,13 @@ fn residency_badge(state: Option<&str>, theme: SidebarTheme) -> Option<Span<'sta
         "quiescing" => ("休眠中", theme.info),
         "hibernated" => ("已休眠", theme.muted),
         "waking" => ("唤醒中", theme.warning),
+        // Proven interrupted-wake outcomes (wire contract), distinct from the
+        // generic blocked state: awaiting_user needs the user, the other three
+        // are confirmed failure, deadline expiry and an unproven stall.
+        "awaiting_user" => ("等待用户", theme.warning),
+        "wake_failed" => ("唤醒失败", theme.danger),
+        "wake_timeout" => ("唤醒超时", theme.danger),
+        "wake_blocked" => ("唤醒受阻", theme.danger),
         "blocked" => ("已阻塞", theme.danger),
         _ => return None,
     };
@@ -1588,6 +1620,7 @@ fn residency_badge(state: Option<&str>, theme: SidebarTheme) -> Option<Span<'sta
         Style::default().fg(color),
     ))
 }
+
 
 fn reload_drain_label(agent: &AgentView) -> Option<String> {
     if !agent.dispatch_blocked_by_reload_drain && agent.reload_drain.is_none() {
@@ -4074,7 +4107,7 @@ mod tests {
             3,
             Some("job_7deaebaf8043"),
         );
-        let text = spans_text(&agent_row_spans(&agent, SidebarTheme::default_dark()));
+        let text = spans_text(&agent_row_spans(&agent, SidebarTheme::default_dark(), 200));
         assert!(
             text.contains("·3"),
             "should include queue depth, got: {text}"
@@ -4100,7 +4133,7 @@ mod tests {
             agent.delivery_wait = Some(crate::model::DeliveryWaitView {
                 reason: reason.into(),
             });
-            let text = spans_text(&agent_row_spans(&agent, SidebarTheme::default_dark()));
+            let text = spans_text(&agent_row_spans(&agent, SidebarTheme::default_dark(), 200));
             assert!(text.contains(label), "missing {label} in {text}");
         }
     }
@@ -4108,7 +4141,7 @@ mod tests {
     #[test]
     fn agent_row_omits_queue_depth_when_zero() {
         let agent = agent_fixture("agent1", "claude", "idle", "●", "green", 0, None);
-        let text = spans_text(&agent_row_spans(&agent, SidebarTheme::default_dark()));
+        let text = spans_text(&agent_row_spans(&agent, SidebarTheme::default_dark(), 200));
         assert!(
             !text.contains("·0"),
             "queue_depth=0 should not be shown, got: {text}"
@@ -4130,7 +4163,7 @@ mod tests {
             0,
             Some("job_xx1f9de3"),
         );
-        let text = spans_text(&agent_row_spans(&agent, SidebarTheme::default_dark()));
+        let text = spans_text(&agent_row_spans(&agent, SidebarTheme::default_dark(), 200));
         assert!(
             text.contains("#9de3"),
             "should include last-4 of current_job_id, got: {text}"
@@ -4144,7 +4177,7 @@ mod tests {
         agent.display_name = "Agent One".into();
         agent.residency_state = Some("hibernated".into());
         let theme = SidebarTheme::default_dark();
-        let spans = agent_row_spans(&agent, theme);
+        let spans = agent_row_spans(&agent, theme, 200);
         let text = spans_text(&spans);
         assert!(
             text.contains("Agent One [已休眠] [pi]"),
@@ -4176,6 +4209,10 @@ mod tests {
             ("hibernated", "已休眠", theme.muted),
             ("waking", "唤醒中", theme.warning),
             ("blocked", "已阻塞", theme.danger),
+            ("awaiting_user", "等待用户", theme.warning),
+            ("wake_failed", "唤醒失败", theme.danger),
+            ("wake_timeout", "唤醒超时", theme.danger),
+            ("wake_blocked", "唤醒受阻", theme.danger),
         ];
         for (state, label, color) in expected {
             let badge = residency_badge(Some(state), theme).expect("badgeable state renders");
@@ -4201,7 +4238,7 @@ mod tests {
             );
         }
         let agent = agent_fixture("agent1", "pi", "idle", "○", "dark_gray", 0, None);
-        let text = spans_text(&agent_row_spans(&agent, theme));
+        let text = spans_text(&agent_row_spans(&agent, theme, 200));
         assert!(
             !text.contains("休眠") && !text.contains("待唤醒"),
             "unchanged row must not gain a badge, got: {text}"
@@ -4237,5 +4274,65 @@ mod tests {
             !rendered.contains("·2") && !rendered.contains("#8043"),
             "queue and job metadata clip first, got: {rendered}"
         );
+        assert!(
+            !rendered.lines().any(|line| line.trim_end().ends_with('[')),
+            "no dangling provider bracket, got: {rendered}"
+        );
     }
+
+    #[test]
+    fn agent_row_drops_provider_tag_whole_when_it_does_not_fit() {
+        let mut agent = agent_fixture("agent1", "pi", "idle", "○", "dark_gray", 0, None);
+        agent.residency_state = Some("waking".into());
+        let theme = SidebarTheme::default_dark();
+        // Head (11 cells) plus the waking badge (9 cells) leaves 22 - 20 = 2
+        // cells, not enough for the 5-cell " [pi]": the tag is dropped whole
+        // instead of leaving a dangling '['.
+        let text = spans_text(&agent_row_spans(&agent, theme, 22));
+        assert!(
+            text.trim_end().ends_with("[唤醒中]"),
+            "row ends at the badge, got: {text}"
+        );
+        assert!(!text.contains("[pi]"), "no partial provider tag: {text}");
+        let wide = spans_text(&agent_row_spans(&agent, theme, 40));
+        assert!(
+            wide.ends_with(" [pi]"),
+            "tag renders whole when it fits, got: {wide}"
+        );
+    }
+
+    #[test]
+    fn narrow_agent_row_keeps_wake_outcome_badge_over_provider_tag() {
+        // The interrupted-wake badges are one CJK char wider than the phase
+        // badges; at the 24-column floor the wider 等待用户 must still render
+        // in full ahead of the provider tag.
+        let mut response = sample_response();
+        response.view.agents[0].provider = "pi".into();
+        response.view.agents[0].activity_symbol = Some("○".into());
+        response.view.agents[0].residency_state = Some("awaiting_user".into());
+        response.view.agents[0].queue_depth = 2;
+        response.view.agents[0].current_job_id = Some("job_7deaebaf8043".into());
+        let mut app = SidebarApp::new("main".into());
+        app.apply_response(response);
+
+        let backend = TestBackend::new(24, 14);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+
+        let rendered = terminal.backend().to_string();
+        assert!(rendered.contains("agent1"), "name survives, got: {rendered}");
+        assert!(
+            rendered.contains("[等待用户]"),
+            "wake outcome badge survives narrow width, got: {rendered}"
+        );
+        assert!(
+            !rendered.contains("[pi]"),
+            "provider tag still clips first, got: {rendered}"
+        );
+        assert!(
+            !rendered.lines().any(|line| line.trim_end().ends_with('[')),
+            "no dangling provider bracket, got: {rendered}"
+        );
+    }
+
 }

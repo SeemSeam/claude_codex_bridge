@@ -4,11 +4,13 @@ import os
 from pathlib import Path
 import time
 
+from ccbd import worker_lifecycle
 from ccbd.interactive_hibernation import retained as retains_native_pane
 from ccbd.models import CcbdStartupAgentResult
 from ccbd.services.project_namespace_pane import backend_socket_matches, same_tmux_socket_path
 from provider_backends.residency import transport
 from terminal_runtime.placeholders import pane_placeholder_argv
+from terminal_runtime.retained_frame import read_record
 
 from .binding import launch_binding_hint, relabel_project_namespace_pane
 from .service_agents import prepare_agents
@@ -295,7 +297,30 @@ def run_start_flow(
                     ),
                     **placeholder_kwargs,
                 )
+            except worker_lifecycle.WorkerWakeUnproven as exc:
+                # The one refusal a start fails closed on for this agent alone: nothing was
+                # launched, its retained record, history and pane stay as they are, and the
+                # next agent starts. Its topology slot stays its pane, so cleanup keeps it.
+                agent_results.append(_blocked_agent_result(agent_name, prepared, exc.reason))
+                actions_taken.append(f'wake_blocked:{agent_name}' + (f':{exc.detail}' if exc.detail else ''))
+                if pane_id := tmux_layout.agent_panes.get(agent_name):
+                    active_project_panes.append(pane_id)
+                continue
             except Exception as exc:
+                if (isinstance(exc, worker_lifecycle.WorkerBusy)
+                        and (kept := _retained_pane_transition(paths, runtime_service, agent_name)) is not None):
+                    # A mounted retained pane the residency coordinator is putting to sleep or opening is
+                    # not this start's to rebind: that transition owns the pane, its record and its
+                    # history, and reattaching it is refused as though the whole rollout failed.
+                    # Nothing was launched or changed: the pane stays as it is, under the binding the
+                    # registry already holds, the agent is reported with the blocked ones and the next
+                    # agent starts. Its topology slot stays its pane, so cleanup keeps it.
+                    reason, rt = kept
+                    agent_results.append(_blocked_agent_result(agent_name, prepared, reason, rt=rt))
+                    actions_taken.append(f'retained_pane_busy:{agent_name}:{reason}')
+                    if pane_id := tmux_layout.agent_panes.get(agent_name):
+                        active_project_panes.append(pane_id)
+                    continue
                 if readiness_recorder is not None:
                     completed_agents = tuple(
                         str(getattr(item, 'agent_name', '') or '').strip()
@@ -365,6 +390,8 @@ def run_start_flow(
     )
     actions_taken.extend(item.action for item in worker_control)
     timings_ms['worker_control_verify'] = _elapsed_ms(stage_started_ns)
+    blocked_agents = _blocked_agents(agent_results)
+
     if readiness_recorder is not None:
         if provider_runtime_deferred:
             t4_status, t4_source, t4_agents = (
@@ -374,6 +401,10 @@ def run_start_flow(
             )
         else:
             t4_status, t4_source, t4_agents = readiness_point(worker_control, targets)
+            if blocked_agents and t4_status == 'reached':
+                # A requested agent that stayed blocked is not ready, and nothing is fully warm past it.
+                t4_status, t4_source = 'not_reached_at_rpc_return', 'ccbd_start_flow_agent_blocked'
+                t4_agents = tuple(agent for agent in targets if agent not in blocked_agents)
         readiness_recorder.mark(
             'T4_requested_agents_ready',
             status=t4_status,
@@ -452,7 +483,7 @@ def run_start_flow(
     return StartFlowSummary(
         project_root=str(project_root),
         project_id=project_id,
-        started=targets,
+        started=tuple(agent for agent in targets if agent not in blocked_agents),
         socket_path=str(paths.ccbd_socket_path),
         cleanup_summaries=tuple(cleanup_summaries),
         actions_taken=tuple(actions_taken),
@@ -722,6 +753,61 @@ def _herdr_deferred_agent_result(agent_name: str, *, prepared) -> CcbdStartupAge
         provider_prepare_count=1 if getattr(prepared, 'provider_prepared', None) is not None else 0,
         timings_ms={},
     )
+
+
+def _blocked_agents(agent_results) -> frozenset[str]:
+    return frozenset(
+        item.agent_name for item in agent_results
+        if isinstance(item, CcbdStartupAgentResult) and item.action == 'blocked'
+    )
+
+
+def _blocked_agent_result(agent_name, prepared, reason: str, *, rt=None) -> CcbdStartupAgentResult:
+    """The per-agent record of a start that failed closed on this agent alone.
+
+    Without ``rt`` the agent stayed stopped and unbound, which is what the typed refusal of its
+    unproven interrupted wake certifies; with it, a mounted retained pane the transition owning
+    it keeps, reported exactly as its registry row stands. Nothing was launched, so there is no
+    timing to report beyond the refusal itself.
+    """
+    standing = {'lifecycle_state': 'stopped', 'desired_state': 'stopped'}
+    if rt is not None:
+        standing.update(lifecycle_state=getattr(rt, 'lifecycle_state', None),
+                        desired_state=getattr(rt, 'desired_state', None),
+                        pane_id=getattr(rt, 'pane_id', None), runtime_ref=getattr(rt, 'runtime_ref', None))
+    return CcbdStartupAgentResult(
+        agent_name=agent_name,
+        provider=prepared.spec.provider,
+        action='blocked',
+        health='blocked',
+        workspace_path=str(prepared.plan.workspace_path),
+        failure_reason=reason,
+        provider_prepare_ms=prepared.provider_prepare_ms,
+        provider_prepare_count=int(bool(prepared.provider_prepared)),
+        timings_ms={},
+        **standing,
+    )
+
+
+def _retained_pane_transition(paths, runtime_service, agent_name) -> tuple[str, object] | None:
+    """``(reason, runtime)`` of a mounted retained pane the residency coordinator is putting to sleep or opening.
+
+    ``None`` for every other pane. Read-only: the retained record's phase and the registry's
+    binding, nothing else. Only the coordinator writes those phases of a mounted pane's record,
+    and only it may finish them. A pane still stopped and unbound is the interrupted wake the
+    clause above types; a record or registry that cannot be read proves nothing.
+    """
+    from ccbd.interactive_hibernation import record_path
+    from ccbd.interactive_hibernation_restart import WAKE_PHASE_REASONS
+
+    if not retains_native_pane(paths, agent_name):
+        return None
+    try:
+        rt = runtime_service._registry.get(agent_name)
+        reason = WAKE_PHASE_REASONS.get(read_record(record_path(paths, agent_name)).get('phase'))
+    except Exception:
+        return None
+    return (reason, rt) if reason is not None and getattr(rt, 'desired_state', None) == 'mounted' else None
 
 
 __all__ = ['run_start_flow']

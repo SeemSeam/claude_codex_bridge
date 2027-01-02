@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import re
 import zipfile
 
 import pytest
@@ -154,7 +155,13 @@ def test_windows_release_workflow_handles_stable_and_beta_tags() -> None:
     version = Path("VERSION").read_text(encoding="utf-8").strip()
 
     assert "name: Native Windows Release" in text
-    assert f'default: "v{version}"' in text
+    if "-" in version:
+        # Prerelease VERSION: the workflow default stays pinned to the
+        # published stable tag; the ccb-* tag matches none of the v triggers.
+        workflow_default = re.search(r'default: "(v[\d.]+)"', text)
+        assert workflow_default is not None and workflow_default.group(1) != f"v{version}"
+    else:
+        assert f'default: "v{version}"' in text
     assert '- "v*.*.*"' in text
     assert '- "v*-beta.*"' in text
     assert "release_flags=(--latest)" in text

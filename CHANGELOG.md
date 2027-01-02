@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v8.8.3-rc.1 candidate (2027-01-02)
+
+- Publish a Linux x86_64 release-candidate preview on the dedicated tag `ccb-8.8.3-rc.1`: Pi native-residency first-turn persistence and restart repairs. Manual installation only — stable v8.8.2, npm and mobile artifacts are unchanged. [English / 中文](docs/releases/ccb-8.8.3-rc.1.md)
+- 通过专用标签 `ccb-8.8.3-rc.1` 发布 Linux x86_64 候选预览版：修复 Pi 原生常驻的首轮持久化与重启问题。仅支持手动安装——稳定版 v8.8.2、npm 与移动端产物保持不变。[English / 中文](docs/releases/ccb-8.8.3-rc.1.md)
+
 ## v8.8.2 candidate (2026-12-30)
 
 - Add native-pane hibernation and restart migration on Linux tmux for Codex, Claude, Pi, OMP and OpenCode. Preserve the original session, visible pane and unsent drafts. [English / 中文](docs/releases/v8.8.2.md)

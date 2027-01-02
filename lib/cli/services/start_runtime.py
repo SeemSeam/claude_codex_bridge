@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import time
 
 from ccbd.startup_identity import new_startup_run_id
@@ -14,6 +14,8 @@ class StartSummary:
     daemon_started: bool
     socket_path: str
     cleanup_summaries: tuple[object, ...] = ()
+    status: str = 'ok'
+    blocked_agents: dict[str, str] = field(default_factory=dict)
     worktree_warnings: tuple[object, ...] = ()
     worktree_retired: tuple[object, ...] = ()
     maintenance_heartbeat: dict | None = None
@@ -110,6 +112,11 @@ def _start_rpc_client(client, *, timeout_s: float | None):
 
 
 def _summary_from_start_payload(context, payload: dict, *, daemon_started: bool, cleanup_summary_cls) -> StartSummary:
+    blocked = {
+        str(item.get('agent_name')): str(item.get('failure_reason') or '')
+        for item in (payload.get('agent_results') or ())
+        if isinstance(item, dict) and item.get('agent_name') and str(item.get('action') or '') == 'blocked'
+    }
     return StartSummary(
         project_root=str(payload.get("project_root") or context.project.project_root),
         project_id=str(payload.get("project_id") or context.project.project_id),
@@ -117,6 +124,9 @@ def _summary_from_start_payload(context, payload: dict, *, daemon_started: bool,
         daemon_started=daemon_started,
         socket_path=str(payload.get("socket_path") or context.paths.ccbd_socket_path),
         cleanup_summaries=_cleanup_summaries(payload, cleanup_summary_cls=cleanup_summary_cls),
+        # The daemon's rollout status is the record; a daemon that sends none is judged by its blocked agents.
+        status=str(payload.get('status') or '').strip() or ('partial' if blocked else 'ok'),
+        blocked_agents=blocked,
     )
 
 

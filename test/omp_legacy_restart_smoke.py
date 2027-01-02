@@ -335,6 +335,17 @@ class LegacyRestart(Interactive):
                 checked += 1
         assert checked > 0
 
+    def ended_wake_row(self, name=WORKER):
+        """The panel row of one wake once it stopped pending, whoever typed or asked for it."""
+        rows = self.client.request('project_residency', {'action': 'status'})['agents']
+        row = next((item for item in rows if item['name'] == name), {})
+        return row if row.get('last_action') == 'wake' and not row.get('pending') else None
+
+    def blocked_keyboard_wake(self, name=WORKER):
+        """The ended panel row of the wake typed input requested when it was refused."""
+        row = self.ended_wake_row(name)
+        return row if row is not None and row.get('last_result') == 'blocked' else None
+
     def assert_attached_sleep(self, session_id, marker):
         from provider_backends.residency.native_pane import exited
 
@@ -353,17 +364,19 @@ class LegacyRestart(Interactive):
             self.assert_frame(saved['frame']['screen'])
 
             draft = 'OMP draft entered in parked terminal'
+            offset = self.events[name].stat().st_size
             os.write(keyboard, draft.encode() + b'\r')
-            self.wait('OMP terminal buffered unsent text', lambda: self.workers[name]._binding().terminal_status()[
-                'pending_input'])
+            self.wait('the keyboard wake handed OMP its unsent draft',
+                      lambda: self.native(name).get('draft_sha256') == digest(draft))
+            assert not self.workers[name]._binding().terminal_status()['pending_input']
             tokens = ['attached-omp-first-ask', 'attached-omp-second-ask']
             turns = [self.loop.expect(name, token) for token in tokens]
-            offset = self.events[name].stat().st_size
             self.ask(tokens[0])
-            wake = self.client.request('project_residency', {'action': 'wake', 'agent': name})
-            assert wake['status'] == 'accepted', wake
+            self.wait('first OMP ask is queued behind the draft', lambda: any(
+                job.request.body == tokens[0] and job.status.value == 'accepted'
+                for job in self.app.dispatcher._job_store.list_agent(name)
+            ))
             self.ask(tokens[1])
-            self.wait('OMP reopened with the unsent draft', lambda: self.native(name).get('draft_sha256') == digest(draft))
             assert all(not turn.requests for turn in turns)
             self.press(name, 'C-u')
             for turn in turns:

@@ -183,8 +183,9 @@ class OpenCodeRestart(LegacyRestart):
             self.assert_frame(saved['frame']['screen'])
             draft = 'OpenCode draft entered in parked terminal'
             os.write(keyboard, draft.encode() + b'\r')
-            self.wait('OpenCode terminal buffered unsent text', lambda: self.workers[name]._binding().terminal_status()[
-                'pending_input'])
+            self.wait('the keyboard wake handed OpenCode its unsent draft', lambda: (
+                self.probe(WORKER).get('reason') == 'editor_draft' and draft in self.screen()
+            ), timeout=40)
             self.ask_after_sleep(seed, session, model, draft, buffered=True)
             assert self.tmux('display-message', '-p', '-t', pane, '#{pane_pid}') == pid
 
@@ -211,8 +212,9 @@ class OpenCodeRestart(LegacyRestart):
         pre_wake_calls = model.history(WORKER, 'task')
         try:
             self.ask(tokens[0])
-            panel = self.client.request('project_residency', {'action': 'wake', 'agent': WORKER})
-            assert panel['status'] == 'accepted', panel
+            if not buffered:  # the attached pane is woken by its typing alone; an explicit wake could only mask it
+                panel = self.client.request('project_residency', {'action': 'wake', 'agent': WORKER})
+                assert panel['status'] == 'accepted', panel
             self.ask(tokens[1])
             if buffered:
                 self.wait('OpenCode reopened with the unsent draft', lambda: (

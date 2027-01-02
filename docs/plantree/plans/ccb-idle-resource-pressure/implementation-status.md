@@ -3,6 +3,75 @@
 Updated 2026-12-30. Worktree branch `work/native-residency-migration` is based
 on 8.8.1 candidate `b2997ddb7`.
 
+- **Interrupted wake recovery** — On Linux tmux, a terminal-backed Codex
+  Agent without a managed app-server can return to its retained screen after
+  an interrupted wake, when the prior execution is proven gone and the
+  original session checkpoint is unchanged. Ordinary startup leaves an
+  unverifiable legacy wake blocked and opens the remaining workspace.
+  A one-time, operator-authorized recovery for a single legacy Codex Agent
+  can restore its original session when both the old process and writer
+  have been excluded. If ownership is uncertain, the Agent stays blocked;
+  recovery does not reset the conversation or resubmit work.
+  Linux verification: 453 focused pytest cases passed for interrupted and
+  legacy wake recovery. A live restore reopened the original Codex session,
+  but a paused-goal question blocked keyboard handoff. A running process
+  or `idle` status alone does not prove interactive readiness.
+  An authenticated human keyboard handoff no longer depends on recognizing
+  a menu or composer. Task dispatch still requires a ready editor, and a
+  changed checkpoint still fences automatic recovery. The original session
+  was restored live, including its intervening aborted turn. A one-use
+  invocation override suppressed the goal prompt without changing the
+  saved goal or submitting work. The wake completed to `resident`; the
+  deployed candidate passed 254 focused PTY tests, with one skip.
+  The next candidate distinguishes active wake, verified user wait, timeout,
+  blocked proof, and a confirmed failed wake. Named restart of a proven
+  sleeping native pane now queues its ordinary same-session wake. A private
+  Codex/tmux run returned to resident with the same pane, relay and checkpoint
+  and no additional model call. Live generation 42 was deployed with a
+  graceful stop and accepted named restart for the original session. The
+  actual Codex goal dialog reappeared without changing the saved checkpoint.
+  The deployed sidebar then showed the actual timeout rather than an
+  indefinite wake; the unresolved dialog retained its receipt and fence.
+
+- **Native Pi and OMP typing wake** — Live named restarts showed different
+  outcomes: OMP published the original editor with an unsent draft; Pi's
+  editor started but the generic checkpoint comparison rejected its
+  message-free journal after Pi appended startup metadata. Both native
+  relays had keyboard-initiated wake disabled. The candidate uses the Pi
+  adapter's verified metadata-only continuation and restores first-typing
+  wake through the existing daemon request. Private Linux tmux runs with
+  real Pi and OMP passed restart, hibernate, named wake, then keyboard wake
+  with the original session and unsent draft. The scoped attached-pane
+  Pi, OMP and OpenCode scenarios and 430 focused tests also passed. A
+  one-use Pi recovery with a proven retired cohort and pinned journal
+  passed 338 focused checks and an isolated forced restart of the actual
+  CLI. After authorized generation 43 turnover, the original Pi session
+  was restored and passed a live sleep and named wake in the same pane.
+  OMP reopened its original session; live sleep was refused to protect
+  its unsent draft. The isolated OMP cycle remains the evidence for its
+  full sleep and keyboard-wake path.
+  A later live four-agent retest passed fresh sleep and named restart/wake
+  for Pi (`agent2`) and Codex (`agent4`) in their original sessions.
+  Codex `agent1` reopened its original session but timed out at the goal
+  confirmation dialog; its wake receipt remained intact. OMP `agent3`
+  remained resident because the editor draft correctly vetoed sleep. The
+  test used named operations, did not restart the whole project, and left
+  `demo` parked.
+
+- **Foreground project opening** — A confirmed interactive tmux attach
+  queues one wake for eligible retained Auto agents across project windows.
+  Headless starts, explicit On Demand and unverified cold sessions remain
+  unchanged. A live transition is not restarted or considered ready. The
+  staged candidate passed 235 focused checks. A private real OMP/tmux run
+  verified headless reopen stays asleep, foreground reopen wakes the same
+  session without typing, and idle sleep still works while attached. In
+  the live `ccb-v2` project, generation 44 started with the candidate's
+  launcher without replacing the global launcher. Opening the project
+  queued wake for all five original sessions. Pi `agent2`, OMP `agent3`,
+  Codex `agent4` and OMP `demo` became resident. Codex `agent1` reopened
+  the original session and displayed its native paused-goal question;
+  editor readiness was not confirmed. No tasks or replies were queued.
+
 - **All-provider retest** — The five native pane fixtures completed on
   Linux tmux. OpenCode's narrow retained-frame check failed once after an
   injected wake failure and passed in two full reruns. The other 16

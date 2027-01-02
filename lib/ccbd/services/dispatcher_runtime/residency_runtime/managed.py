@@ -531,12 +531,16 @@ class ManagedSlot(WorkerSlot):
                 raise NativeBusy('native_not_ready')
             time.sleep(OPEN_POLL_S)
 
-    def _activate(self, obs=None):
+    def _activate(self, obs=None, *, restore_only=False):
         """Wake the supervisor for a demand head, or for ``None``: a wake no demand asked for.
 
         Both run the same protected restore. Without a head the gate is fresh and the
         dispatcher and ledgers are rechecked at rest before anything is sent, and the
         instance ends resident with no claim: the next real head claims it.
+
+        ``restore_only`` is the foreground open's: a cold supervisor may then open only the
+        session whose checkpoint it or the record holds, never a fresh one, which nothing
+        could put back to sleep.
         """
         self.guard()
         b = Binding(self.d, self.name)
@@ -564,6 +568,7 @@ class ManagedSlot(WorkerSlot):
             cp = saved['checkpoint'] if saved is not None else cp
             if cp is None:
                 require(phase == 'cold' and not b.bound(), 'history_without_checkpoint')
+                require(not restore_only, 'never_opened')
             old = saved['previous'] if saved is not None else None
 
             def wake_commit():

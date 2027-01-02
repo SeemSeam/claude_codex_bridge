@@ -23,6 +23,39 @@ FIFO, process exit and private source state. The
 [implementation status](../implementation-status.md) records provider-specific
 results. Codex and Claude have native recovery probes and still need
 production sleep gates. The full 21-provider acceptance remains open.
+
+### Foreground project opening
+
+Opening a project in a terminal requests wake for every eligible Agent in
+the project, not just the selected window, once tmux lists the attaching
+client; a start that merely stays alive, a Herdr attach and a headless
+start request nothing. This is a one-time wake request, not a change to
+the project’s idle sleep policy: the Agents sleep again on the same idle
+window. Explicit on-demand Agents still wait for demand, and ordinary
+`always` panes, stopped or disabled Agents and Agents already awake or
+already opening are left alone. Each wake is the panel’s own wake, queued
+on the Agent’s key under the shared wake budgets; a busy budget is waited
+for with backoff instead of leaving the Agent asleep, and no instance is
+opened twice. Only history a launch already holds is restored: an Agent
+that never held a session stays cold for its first task or a person’s wake
+(`never_opened`), and a native pane never spends the operator’s one-time
+recovery grant (`recovery_grant_pending`). A native question or an
+unproven session remains blocked from dispatch until the existing wake
+checks succeed. Re-running `ccb` on a project whose pane is already
+waking or going to sleep reports that Agent as `wake_in_progress` or
+`sleep_in_progress` and leaves its pane, record and binding untouched.
+
+### Named restart of a sleeping pane
+
+An explicit `ccb restart <agent>` on a verified sleeping native pane queues
+the ordinary wake of the original session in place. Queue acceptance does
+not mean the editor is ready. Unverified or already-waking panes are not
+replaced or started twice; bulk restart does not take this shortcut.
+
+The sidebar distinguishes an opening in progress, a verified question waiting
+for the user, and a failed, blocked, or timed-out opening. A timeout alone
+does not release queued work or discard the retained session. If the editor
+later becomes ready, the stale wake error no longer describes the pane.
 Storage accounting remains read-only.
 
 Dedicated workers have their own Linux tmux residency policy. It covers OMP

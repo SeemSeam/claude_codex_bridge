@@ -13,6 +13,9 @@ _CODEX_COMPACT_HINT = re.compile(
     r'← for agents|(?:← for agents +)?⚠ [1-9]\d*(?: warnings? · f2 to view| · f2)?'
     r'|(?:100|[1-9]?\d)% context left'
 )
+_CODEX_GOAL_HINT = re.compile(
+    r'(?:← for agents +)?Goal (?:stalled|paused) \(/goal resume\)(?: · ⚠ [1-9]\d* · f2)?'
+)
 
 
 @dataclass(frozen=True)
@@ -188,9 +191,17 @@ def _codex_compact_empty(lines, styled, cursor_x: int, cursor_y: int, border_wid
     footer = lines[cursor_y + 2:]
     while footer and not footer[-1].strip():
         footer.pop()
-    if len(footer) not in {1, 2} or _editor_mode_in_footer(footer):
+    if not footer or _editor_mode_in_footer(footer):
         return False
     hint = footer[-1]
+    # A paused goal replaces the shortcuts, and a custom status can wrap
+    # below the border. Never infer emptiness from status text alone.
+    if hint.startswith('  ') and (_CODEX_GOAL_HINT.fullmatch(hint.strip(' '))
+                                   or len(footer) == 3 and _CODEX_COMPACT_HINT.fullmatch(hint.strip(' '))):
+        return (len(footer) in {2, 3} and footer[0].startswith('  ') and ' · ' in footer[0]
+                and all(row.startswith('  ') and row.strip() for row in footer[1:-1]))
+    if len(footer) > 2:
+        return False
     if not hint.startswith('  ') or not _CODEX_COMPACT_HINT.fullmatch(hint.strip(' ')):
         return False
     if len(footer) == 1:

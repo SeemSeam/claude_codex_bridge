@@ -926,3 +926,138 @@ def test_start_foreground_skips_refresh_when_client_tty_is_unavailable(tmp_path:
     attach_started_project_namespace(context)
 
     assert not any('refresh-client' in call for call in run_calls)
+
+
+# --- the foreground open: one wake of the project, asked for once tmux lists this client ---------------
+
+
+def _project(tmp_path: Path, name: str):
+    project_root = tmp_path / name
+    (project_root / '.ccb').mkdir(parents=True, exist_ok=True)
+    (project_root / '.ccb' / 'ccb.config').write_text('demo:codex\n', encoding='utf-8')
+    bootstrap_project(project_root)
+    return _context(project_root)
+
+
+def _tmux_namespace(context) -> dict[str, object]:
+    return {
+        'namespace_tmux_socket_path': str(context.paths.ccbd_tmux_socket_path),
+        'namespace_tmux_session_name': context.paths.ccbd_tmux_session_name,
+        'namespace_backend_impl': 'tmux',
+        'namespace_workspace_window_name': context.paths.ccbd_tmux_workspace_window_name,
+        'namespace_ui_attachable': True,
+    }
+
+
+def _attach_scripted(context, monkeypatch, *, listed: bool, exit: bool = True, answer=None) -> list[tuple[str, object]]:
+    """Attach to the tmux namespace with the daemon client and every subprocess scripted.
+
+    ``listed``: whether ``tmux list-clients`` names the attach's own pid. ``exit``: whether that
+    attach has already ended. ``answer`` is what the client's ``request`` does with the daemon;
+    ``None`` accepts. The timeline records the client refresh and every daemon request, in order.
+    """
+    timeline: list[tuple[str, object]] = []
+
+    class _FakeClient:
+        def __init__(self, socket_path, *, timeout_s=None):
+            self.socket_path = socket_path
+
+        def ping(self, target: str) -> dict[str, object]:
+            assert target == 'ccbd'
+            return _tmux_namespace(context)
+
+        def request(self, op: str, payload: dict | None = None) -> dict:
+            timeline.append(('rpc', (op, payload)))
+            return answer(op, payload) if answer is not None else {'status': 'accepted', 'agents': []}
+
+    def _run(args, **kwargs):
+        call = list(args)
+        if 'list-clients' in call:
+            row = '5151\t/dev/pts/66' if call[-1] == '#{client_pid}\t#{client_tty}' else '5151'
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout=f'{row}\n' if listed else '')
+        if 'refresh-client' in call:
+            timeline.append(('tmux', 'refresh-client'))
+        return subprocess.CompletedProcess(args=args, returncode=0)
+
+    monkeypatch.setattr('cli.services.start_foreground.shutil.which', lambda name: f'/usr/bin/{name}')
+    monkeypatch.setattr('cli.services.start_foreground.CcbdClient', _FakeClient)
+    monkeypatch.setattr('cli.services.start_foreground.subprocess.run', _run)
+    monkeypatch.setattr('cli.services.start_foreground.subprocess.Popen',
+                        lambda *args, **kwargs: _FakeAttachProcess(pid=5151, returncode=0 if exit else None))
+    return timeline
+
+
+def test_start_foreground_opens_the_project_once_its_own_client_is_listed(tmp_path: Path, monkeypatch) -> None:
+    context = _project(tmp_path, 'repo-open')
+    timeline = _attach_scripted(context, monkeypatch, listed=True)
+
+    summary = attach_started_project_namespace(context)
+
+    assert summary.backend_impl == 'tmux' and summary.project_id == context.project.project_id
+    assert timeline == [('tmux', 'refresh-client'),
+                        ('rpc', (start_foreground_service.FOREGROUND_OPEN_RPC_OP, {}))]
+
+
+def test_start_foreground_opens_nothing_while_the_attach_is_merely_still_alive(tmp_path: Path, monkeypatch) -> None:
+    context = _project(tmp_path, 'repo-open-unconfirmed')
+    timeline = _attach_scripted(context, monkeypatch, listed=False, exit=False)
+    monkeypatch.setattr(start_foreground_service, '_ATTACH_ESTABLISH_TIMEOUT_S', 0.0)
+
+    summary = attach_started_project_namespace(context)
+
+    assert summary.tmux_session_name == context.paths.ccbd_tmux_session_name
+    assert timeline == []  # no client was listed: nothing was refreshed and nothing was opened
+
+
+@pytest.mark.parametrize('failure', [
+    CcbdClientError('ccbd is unavailable: lifecycle_stopping'), OSError('connection reset'), AttributeError('request'),
+])
+def test_start_foreground_never_depends_on_the_open(tmp_path: Path, monkeypatch, failure) -> None:
+    context = _project(tmp_path, 'repo-open-refused')
+
+    def refuse(op, payload):
+        raise failure
+
+    timeline = _attach_scripted(context, monkeypatch, listed=True, answer=refuse)
+
+    summary = attach_started_project_namespace(context)
+
+    assert summary.project_id == context.project.project_id
+    assert timeline == [('tmux', 'refresh-client'), ('rpc', (start_foreground_service.FOREGROUND_OPEN_RPC_OP, {}))]
+
+
+def test_start_foreground_herdr_attach_opens_nothing(monkeypatch) -> None:
+    context = SimpleNamespace(project=SimpleNamespace(project_id='proj-herdr'))
+    requests: list[tuple[str, object]] = []
+
+    class _FakeClient:
+        def ping(self, target: str) -> dict[str, object]:
+            assert target == 'ccbd'
+            return {
+                'namespace_backend_family': 'herdr-native', 'namespace_backend_impl': 'herdr',
+                'namespace_id': 'workspace-1', 'namespace_session_name': 'ccb-herdr',
+                'namespace_ipc_kind': 'herdr_socket', 'namespace_ipc_ref': 'herdr://workspace-1',
+                'namespace_workspace_window_name': 'main', 'namespace_ui_attachable': True,
+            }
+
+        def request(self, op, payload=None):
+            requests.append((op, payload))
+            return {'status': 'accepted', 'agents': []}
+
+    class _Backend:
+        def attach_namespace(self, namespace_ref, *, window_name=None) -> None:
+            pass
+
+    def never(*args, **kwargs):
+        raise AssertionError('tmux has no part in a Herdr attach')
+
+    monkeypatch.setattr(start_foreground_service, '_foreground_attach_client', lambda _context: _FakeClient())
+    monkeypatch.setattr(start_foreground_service, '_attach_env', lambda: {})
+    monkeypatch.setattr(start_foreground_service, '_build_herdr_attach_backend', lambda **kwargs: _Backend())
+    monkeypatch.setattr(start_foreground_service, '_launch_herdr_ui', lambda _namespace_ref: None)
+    monkeypatch.setattr(start_foreground_service.shutil, 'which', never)
+    monkeypatch.setattr(start_foreground_service.subprocess, 'Popen', never)
+
+    summary = attach_started_project_namespace(context)  # type: ignore[arg-type]
+
+    assert summary.backend_impl == 'herdr' and requests == []

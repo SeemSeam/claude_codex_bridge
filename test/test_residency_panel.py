@@ -11,7 +11,7 @@ import pytest
 
 from ccbd.services.dispatcher_runtime.residency import ResidencyCoordinator
 from ccbd.services.dispatcher_runtime.residency_runtime.coordinator import BackoffPolicy
-from ccbd.services.dispatcher_runtime.residency_runtime.interactive import InteractiveSlot
+from ccbd.services.dispatcher_runtime.residency_runtime.interactive import InteractiveSlot, WakeFailed
 from ccbd.services.dispatcher_runtime.residency_runtime import managed as m
 from ccbd.services.dispatcher_runtime.residency_runtime import workers as w
 from ccbd.services.dispatcher_runtime.residency_runtime.models import ResidencyReason
@@ -790,3 +790,105 @@ def test_native_manual_wake_expedites_old_backoff_and_confirms_promptly(omp, mon
     f.executor.release_backoff()
     f.executor.run_all()
     assert len(observed) == 4 and _row(f)['last_result'] == 'ok'
+
+
+# --- a native opening's cached presentation, and a named restart's admission -----------------
+
+
+def _native(f, monkeypatch, activate):
+    """The project's one agent bound to a real interactive slot; only its pane operations are scripted."""
+    slot = InteractiveSlot(f.coordinator, 'omp')
+    f.coordinator._workers['omp'] = slot
+    monkeypatch.setattr(slot, 'activate', activate)
+    monkeypatch.setattr(slot, 'observe', lambda _observation: None)
+    return slot
+
+
+def test_a_native_opening_past_its_deadline_is_wake_timeout_until_a_question_is_verified_or_a_new_one_starts(
+        omp, monkeypatch):
+    f = omp
+    probes = []
+
+    def activate(_observation):
+        probes.append(f.clock.now)
+        if len(probes) == 1:
+            slot._save({}, 'waking')  # the opening starts here, and its deadline with it
+        slot._wake_pending('wake_in_progress')  # what the slot's own probe of the standing opening found
+        raise w.NativeBusy('wake_in_progress')
+
+    slot = _native(f, monkeypatch, activate)
+    assert f.coordinator.panel('wake', 'omp')['status'] == 'accepted'
+    f.executor.run_all()
+    assert probes == [f.clock.now] and _row(f)['pending'] == 'wake'
+    assert f.coordinator.observation_for('omp')['residency_state'] == 'waking'
+    f.clock.now += m.OPEN_LIMIT_S  # nothing opened and no question was verified within the limit
+    f.executor.release_backoff()
+    f.executor.run_all()
+    assert len(probes) == 2 and 'pending' not in _row(f)
+    assert _row(f) == dict(name='omp', provider='omp', mode='always', state='wake_timeout', reason='wake_timeout',
+                           last_action='wake', last_result='blocked')
+    assert 'action' not in _row(f)  # the record is still waking: asking again would open nothing new
+    assert f.coordinator.observation_for('omp')['residency_state'] == 'wake_timeout'
+    slot._wake_pending('wake_in_progress')  # the periodic probe meets the same opening: never back to waking
+    assert _row(f)['state'] == 'wake_timeout'
+    slot._wake_pending('awaiting_user')  # the question is verified after all
+    assert _row(f)['state'] == 'awaiting_user' and 'action' not in _row(f)
+    slot._failure(w.Blocked('resume_mismatch'))  # a safety proof refused while the opening stands
+    assert (_row(f)['state'], _row(f)['reason']) == ('wake_blocked', 'resume_mismatch') and 'action' not in _row(f)
+    slot._failure(w.Blocked('wake_failed'))  # unproved while the opening stands: fenced, not a retryable failure
+    assert (_row(f)['state'], _row(f)['reason']) == ('wake_blocked', 'wake_failed') and 'action' not in _row(f)
+    slot.wake.reset()
+    slot._failure(WakeFailed())  # confirmed after the rollback to sleep was written
+    assert _row(f) == dict(name='omp', provider='omp', mode='always', state='wake_failed', reason='wake_failed',
+                           action='wake', last_action='wake', last_result='blocked')
+    slot._phase('hibernated')  # an ordinary probe of the parked pane keeps the failure on show
+    assert _row(f)['state'] == 'wake_failed'
+    slot._save({}, 'waking')  # a fresh opening
+    assert _row(f) == dict(name='omp', provider='omp', mode='always', state='waking')
+
+
+def test_a_named_restart_admits_only_the_bound_interactive_workers_wake_while_its_slot_is_idle(omp, monkeypatch):
+    f = omp
+    assert f.coordinator.interactive_worker('omp') is None  # a legacy worker owns this pane: nothing wakes in place
+    assert f.coordinator.interactive_worker('nobody') is None
+    calls = []
+    slot = _native(f, monkeypatch, lambda _observation: calls.append(f.clock.now))
+    worker = f.coordinator.interactive_worker('omp')
+    assert worker is slot and f.executor.submissions == []  # the capture schedules nothing
+    assert f.coordinator.queue_retained_wake('omp', object()) == 'generation_changed'
+    assert f.coordinator.queue_retained_wake('nobody', slot) == 'unknown_agent'
+    assert f.executor.submissions == [] and 'pending' not in _row(f)
+    assert f.coordinator.queue_retained_wake('omp', slot) is None
+    assert f.executor.submissions == [('omp', 0.0)] and _row(f)['pending'] == 'wake'
+    assert f.coordinator.queue_retained_wake('omp', slot) == 'busy'  # a hotkey wake or a restart already owes it
+    assert f.coordinator.panel('wake', 'omp')['reason'] == 'busy'
+    f.executor.run_all()  # the wake runs on the agent's own key, never on the caller's thread
+    assert calls == [f.clock.now]
+    assert _row(f) == dict(name='omp', provider='omp', mode='always', state='unknown',
+                           last_action='wake', last_result='ok')
+    f.coordinator.close()
+    assert f.coordinator.interactive_worker('omp') is None
+    assert f.coordinator.queue_retained_wake('omp', slot) == 'closed'
+
+
+def test_a_refused_wake_is_withdrawn_only_by_the_opening_it_gave_up_on(omp):
+    f = omp
+    slot = f.coordinator._slots['omp']
+    slot.last_action, slot.last_result, slot.last_reason, slot.last_attempt = 'wake', 'blocked', 'wake_timeout', 3
+    f.coordinator._opening_over('omp', 2)  # an older opening is not the one the refusal is about
+    f.coordinator._opening_over('omp', 4)  # nor a newer one
+    assert _row(f) == dict(name='omp', provider='omp', mode='ondemand', state='unknown', reason='wake_timeout',
+                           last_action='wake', last_result='blocked')
+    f.coordinator._opening_over('omp', 3)  # published late, or replaced: the very opening it gave up on
+    assert _row(f) == dict(name='omp', provider='omp', mode='ondemand', state='unknown')
+
+
+def test_a_legacy_workers_refused_wake_is_blocked_while_a_native_one_keeps_its_own_presentation(omp, monkeypatch):
+    f = omp
+    f.slot.summary = {'residency_state': 'wake_blocked', 'residency_reason': 'history_changed'}
+    assert f.coordinator.observation_for('omp')['residency_state'] == 'blocked' and _row(f)['state'] == 'blocked'
+    slot = _native(f, monkeypatch, lambda _observation: None)
+    slot.wake.started_at = f.clock.now
+    slot._failure(w.Blocked('history_changed'))
+    assert f.coordinator.observation_for('omp')['residency_state'] == 'wake_blocked'
+    assert (_row(f)['state'], _row(f)['reason']) == ('wake_blocked', 'history_changed')

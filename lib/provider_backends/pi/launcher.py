@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shlex
+import stat
 import sys
 from pathlib import Path
 
@@ -137,6 +138,7 @@ def _launch_config() -> NativeCliLaunchConfig:
             "CCB_PI_COMPLETION_EVENTS",
             "CCB_PI_DISPATCH_EVENTS",
             "CCB_PI_RESIDENCY_SOCKET",
+            "CCB_PI_EMPTY_JOURNAL",
         ),
     )
 
@@ -165,8 +167,9 @@ def _build_start_cmd(
             launch_context["pi_resume_status"] = "fresh_restore_disabled"
         elif launch_context.get("pi_resume_status") == "exact_session_ready":
             launch_context["pi_resume_status"] = "exact_session_selected"
-    if 'CCB_PI_RESIDENCY_SOCKET' in spec.env:
-        raise ValueError('CCB_PI_RESIDENCY_SOCKET is reserved for native pane residency')
+    reserved = {'CCB_PI_RESIDENCY_SOCKET', 'CCB_PI_EMPTY_JOURNAL'} & spec.env.keys()
+    if reserved:
+        raise ValueError(f'{min(reserved)} is reserved for native pane residency')
     if (sys.platform == 'linux' and launch_context.get('ccb_backend_impl') == 'tmux'
             and command.restore and not launch_context['pi_explicit_session_control']
             and not spec.provider_command_template and policy.mode(spec) not in policy.WORKER_MODES):
@@ -180,6 +183,8 @@ def _build_start_cmd(
         runtime_dir=runtime_dir,
         launch_session_id=launch_session_id,
     )
+    if launch_context.get('pi_residency_socket') and launch_context.get('pi_pane_lease'):
+        launch_context['pi_empty_journal'] = True
     command_template = build_native_start_cmd(
         config,
         command,
@@ -199,7 +204,9 @@ def _build_start_cmd(
             exact_args = f"--session {shlex.quote(resume_path)}"
         else:
             launch_context["pi_resume_status"] = "fresh_native_session_path_missing"
-    native_command = render_restart_command(command_template, exact_args=exact_args) or command_template
+    native_command = render_restart_command(
+        command_template, exact_args=exact_args, native_residency=bool(launch_context.get('pi_residency_socket')),
+    ) or command_template
     if launch_context.get('pi_residency_socket') and launch_context.get('pi_pane_lease'):
         from provider_backends.residency.pane_terminal import terminal_command
 
@@ -287,7 +294,13 @@ def _build_session_payload(
 def _pi_visible_args(prepared_state: dict[str, object]) -> tuple[str, ...]:
     session_dir = _pi_session_dir(prepared_state)
     extension_path = _path_from_prepared(prepared_state, "pi_completion_extension")
-    session_dir.mkdir(parents=True, exist_ok=True)
+    session_dir.mkdir(parents=True, exist_ok=True, mode=0o700 if prepared_state.get('pi_empty_journal') else 0o777)
+    if prepared_state.get('pi_empty_journal'):
+        info = session_dir.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or session_dir.resolve() != session_dir:
+            raise ValueError('unsafe Pi session directory')
+        if info.st_mode & 0o022:
+            session_dir.chmod(stat.S_IMODE(info.st_mode) & ~0o022)
     args = (
         "--session-dir",
         str(session_dir),
@@ -319,6 +332,7 @@ def _pi_visible_env(prepared_state: dict[str, object]) -> dict[str, str]:
         "PI_TELEMETRY": "0",
         "CCB_PI_COMPLETION_EVENTS": str(completion_events),
         "CCB_PI_DISPATCH_EVENTS": str(dispatch_events),
+        **({'CCB_PI_EMPTY_JOURNAL': '1'} if prepared_state.get('pi_empty_journal') else {}),
         **({'CCB_PI_RESIDENCY_SOCKET': str(prepared_state['pi_residency_socket'])}
            if prepared_state.get('pi_residency_socket') else {}),
     }

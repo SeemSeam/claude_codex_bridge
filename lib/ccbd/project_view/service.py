@@ -89,11 +89,12 @@ _REPLY_DELIVERY_PROVIDER_OPTION = 'reply_delivery'
 _REPLY_DELIVERY_REPLY_ID_OPTION = 'reply_delivery_reply_id'
 # Residency phases the sidebar may show. ``resident``, ``always``, ``absent`` and
 # ``unknown`` describe states the activity row already expresses, so they project nothing.
-_RESIDENCY_BADGE_STATES = frozenset({'cold', 'quiescing', 'waking', 'hibernated', 'blocked'})
-# A refused wake leaves the worker where it was; callers see it as ``blocked`` (panel.py).
-_RESIDENCY_RENAMED_STATES = {'wake_blocked': 'blocked'}
+_RESIDENCY_BADGE_STATES = frozenset({
+    'cold', 'quiescing', 'waking', 'hibernated', 'blocked',
+    'awaiting_user', 'wake_timeout', 'wake_failed', 'wake_blocked',
+})
 # A confirmed sleeping worker's pane is frozen: nothing it shows is fresh evidence.
-_FROZEN_PANE_RESIDENCY_STATES = frozenset({'hibernated'})
+_FROZEN_PANE_RESIDENCY_STATES = frozenset({'hibernated', 'wake_failed'})
 
 
 @dataclass(frozen=True)
@@ -1013,7 +1014,6 @@ def _agent_residency_state(dispatcher: object | None, agent_name: str) -> str | 
     state = summary.get('residency_state') if isinstance(summary, dict) else None
     if not isinstance(state, str):
         return None
-    state = _RESIDENCY_RENAMED_STATES.get(state, state)
     return state if state in _RESIDENCY_BADGE_STATES else None
 
 

@@ -1,13 +1,14 @@
 """Exact reuse of an ordinary Pi terminal after a cooperative native exit."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import shlex
 
 from provider_backends.pi.session import render_restart_command, validate_native_session_binding
 from provider_backends.residency.local_editor import LocalEditorPane, control_socket as local_control_socket
 from provider_backends.residency.native_pane import _require
-from provider_backends.residency.pi import _history
+from provider_backends.residency.pi import _history_bytes, _read_history
 
 
 def control_socket(runtime_dir: Path, launch_id: str) -> Path:
@@ -58,9 +59,30 @@ class InteractivePi(LocalEditorPane):
     def checkpoint(self, probe):
         return checkpoint(probe, work_dir=self.cwd, session_dir=self.sessions)
 
+    def matches_wake_checkpoint(self, before, probe):
+        if 'empty_journal_bytes' not in before:
+            return super().matches_wake_checkpoint(before, probe)
+        after = self.checkpoint(probe)
+        if any(after.get(key) != before[key] for key in ('session_id', 'session_path')):
+            return False
+        raw = _read_history(after['session_path'])
+        size = before['empty_journal_bytes']
+        if type(size) is not int or not 0 < size <= len(raw) or after.get('empty_journal_bytes') != len(raw):
+            return False
+        revision, leaf = _history_bytes(raw[:size], before['session_id'])
+        if revision != before['revision'] or leaf != before['leaf_id']:
+            return False
+        # Pi repeats its initial model and thinking entries on startup when the
+        # original journal has no messages. Verify the whole original prefix
+        # and allow only those two native metadata types after it.
+        return all(json.loads(line)['type'] in {'model_change', 'thinking_level_change'}
+                   for line in raw[size:].splitlines())
+
     def _native_command(self, saved):
-        command = render_restart_command(self.launch.get('pi_restart_start_cmd_template') or '',
-                                         exact_args='--session ' + shlex.quote(saved['session_path']))
+        command = render_restart_command(
+            self.launch.get('pi_restart_start_cmd_template') or '',
+            exact_args='--session ' + shlex.quote(saved['session_path']), native_residency=True,
+        )
         _require(command, 'exact_resume_unavailable')
         return command
 
@@ -72,6 +94,11 @@ def checkpoint(probe, *, work_dir, session_dir):
         session_id=session_id, session_path=Path(path), work_dir=work_dir, session_dir=session_dir,
     )
     _require(valid, reason)
-    revision, persisted_leaf = _history(path, session_id)
+    raw = _read_history(path)
+    revision, persisted_leaf = _history_bytes(raw, session_id)
     _require(persisted_leaf == leaf, 'history_leaf_changed')
-    return dict(session_id=session_id, session_path=path, leaf_id=leaf, revision=revision)
+    result = dict(session_id=session_id, session_path=path, leaf_id=leaf, revision=revision)
+    if all(json.loads(line)['type'] in {'session', 'model_change', 'thinking_level_change', 'session_info'}
+           for line in raw.splitlines()):
+        result['empty_journal_bytes'] = len(raw)
+    return result

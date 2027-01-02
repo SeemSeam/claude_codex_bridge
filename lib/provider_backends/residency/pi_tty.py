@@ -9,6 +9,11 @@ raw, and child output received after the freeze is held as display output,
 bounded, replayed in order when the close is refused and discarded only once
 the exit is confirmed — so Pi's last real frame stays on the terminal and a
 surviving session keeps every byte of its screen.
+
+Human input may be admitted before publication while the native editor waits on
+a person: from then on only the keys read afterwards reach the child, raw and
+unanswered, and the complete draft held so far waits for the publication that
+reconciles it with the verified composer.
 """
 from __future__ import annotations
 
@@ -161,6 +166,8 @@ class NativeTerminal:
         self._wake = None
         self._draft = _Draft()
         self._published = self._live = self._frozen = False
+        self._admitted = False  # the human keyboard is the child's before any publication
+        self._retained = None  # the complete draft held back at admission, for the publication to reconcile
         self._preserve = True  # the frozen boundary still holds the child's display output
         self._last_key = 0.0
         self._live_paste, self._tail = False, b''
@@ -175,7 +182,8 @@ class NativeTerminal:
     @property
     def pending(self):
         with self._lock:
-            return bool(self._held or self._out or self._draft.text or self._draft.incomplete())
+            return bool(self._held or self._out or self._draft.text or self._draft.incomplete()
+                        or (self._retained is not None and self._retained.text))
 
     def start(self):
         with self._lock:
@@ -260,13 +268,45 @@ class NativeTerminal:
         with self._lock:
             return self._input_epoch
 
+    @property
+    def admitted(self):
+        with self._lock:
+            return self._admitted
+
+    def admit_input(self, *, input_epoch=None) -> bool:
+        """Make the keyboard the child's before publication; only the keys read from here on reach it.
+
+        The complete draft held so far is kept apart for the publication that reconciles it with the
+        verified composer: nothing is replayed or synthesized. Refused, changing nothing, while an input
+        boundary is unresolved (a partial escape, paste or character is pending, the keyboard is
+        readable, output is queued) or the epoch the daemon probed is no longer the current one. A
+        keyboard already the child's answers True; a fenced or detached one never admits.
+        """
+        with self._lock:
+            if self._master is None or self._eof or self._frozen:
+                return False
+            if self._live:
+                return True
+            if ((input_epoch is not None and input_epoch != self._input_epoch) or self._draft.incomplete()
+                    or self._out or self._held or self._live_paste
+                    or (self._keyboard and select.select([0], [], [], 0)[0])):
+                return False
+            self._retained, self._draft = self._draft, _Draft()
+            self._admitted = self._live = True
+            self._kick()
+            return True
+
     def publish_draft(self, install) -> bool:
         """Open keyboard input after the verified editor acknowledges its buffered draft."""
         with self._lock:
             if self._master is None or self._eof:
                 return False
-            if self._live:
+            if self._live and not self._admitted:
                 return True
+            admitted = self._admitted
+        if admitted:
+            return self._reconcile(install)
+        with self._lock:
             # The relay is paused while the native editor is updated. Keep
             # absorbing input as draft until a clean boundary is reached.
             if self._keyboard and select.select([0], [], [], 0)[0]:
@@ -306,8 +346,12 @@ class NativeTerminal:
         with self._lock:
             if self._master is None or self._eof:
                 return False
-            if self._live:
+            if self._live and not self._admitted:
                 return True
+            admitted = self._admitted
+        if admitted:
+            return self._reconcile(install)
+        with self._lock:
             if self._draft.incomplete() or (self._keyboard and select.select([0], [], [], 0)[0]):
                 return False
             epoch = self._input_epoch
@@ -321,6 +365,29 @@ class NativeTerminal:
             self._published = self._live = True
             self._kick()
             return True
+
+    def _reconcile(self, install) -> bool:
+        """Hand the publication the draft held back at admission.
+
+        The daemon verified the composer and the install keeps its own digest protection, so text the
+        human typed since admission is never overwritten; a refused install leaves the draft retained
+        for a later attempt. The keyboard is fenced as for a cooperative close, so no key reaches the
+        external editor: the keys typed meanwhile are held raw and reach the child afterwards, in order.
+        """
+        with self._lock:
+            if not self._admitted or not self.freeze():
+                return False
+            text = ''.join(self._retained.text).rstrip('\n')
+        installed = install(text)
+        with self._lock:
+            self.thaw()
+            if not self._admitted:  # the child left meanwhile; its detach kept the draft for the next wake
+                return False
+            if installed:
+                self._retained = None
+                self._published, self._admitted = True, False
+                self._kick()
+            return installed
 
     @property
     def frame_ready(self):
@@ -384,6 +451,11 @@ class NativeTerminal:
                 return
             sleeping = self._frozen  # the supervisor's confirmed cooperative close, not a teardown
             os.close(self._master)
+            if self._retained is not None:
+                # The draft held back at admission is still unsent: ahead of anything typed
+                # since, the next wake pastes it once.
+                self._draft.text[:0] = self._retained.text
+                self._retained = None
             if not self._published and not preserve_draft:
                 # A failed startup is not a hibernation. Its unsent text
                 # must not appear on some later, unrelated activation.
@@ -392,6 +464,7 @@ class NativeTerminal:
             self._epoch += 1
             self._wake = None
             self._published = self._live = self._frozen = self._eof = False
+            self._admitted = False
             self._out.clear()
             self._last_key = 0.0
             self._live_paste, self._tail = False, b''

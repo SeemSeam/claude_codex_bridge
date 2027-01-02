@@ -138,6 +138,10 @@ class NativePane:
         else:
             self._tmux(*args, 'remain-on-exit-format', frame['exit_format'])
 
+    def matches_wake_checkpoint(self, before, probe):
+        after = self.checkpoint(probe)
+        return {**after, 'leaf_id': before['leaf_id']} == before
+
     def respawn(self, saved):
         _require(self.pane()[1] and self.checkpoint(saved) == saved, 'history_changed')
         self.prepare_respawn()

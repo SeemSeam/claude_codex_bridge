@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 
+from ccbd import legacy_wake_permit
 from ccbd.startup_identity import resolve_startup_run_id
 from runtime_observability import StartupReadinessRecorder
 
@@ -31,15 +32,18 @@ def build_start_handler(app):
                 now_ns=rpc_accepted_ns,
             )
         with app.start_maintenance_lock:
-            summary = app.runtime_supervisor.start(
-                agent_names=requested,
-                restore=restore,
-                auto_permission=auto_permission,
-                terminal_size=terminal_size,
-                startup_run_id=startup_run_id,
-                daemon_started=daemon_started,
-                readiness_recorder=readiness_recorder,
-            )
+            # A provisioned legacy-wake manifest is claimed here, under this lock and the
+            # dispatcher's chain lock, and stays current only for this synchronous start.
+            with legacy_wake_permit.migration_context(app, requested if restore else ()) as claim:
+                summary = app.runtime_supervisor.start(
+                    agent_names=requested,
+                    restore=restore,
+                    auto_permission=auto_permission,
+                    terminal_size=terminal_size,
+                    startup_run_id=startup_run_id,
+                    daemon_started=daemon_started,
+                    readiness_recorder=readiness_recorder,
+                )
             app.persist_start_policy(
                 auto_permission=auto_permission,
                 recovery_restore=restore,
@@ -47,6 +51,8 @@ def build_start_handler(app):
             )
         response = summary.to_record()
         response['startup_run_id'] = startup_run_id
+        if claim.report is not None:
+            response['legacy_wake_permit'] = claim.report
         return response
 
     return handle

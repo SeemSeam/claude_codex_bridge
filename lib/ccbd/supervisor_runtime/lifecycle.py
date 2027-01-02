@@ -183,7 +183,7 @@ def start_supervisor(
         requested_agents=agent_names,
         restore=restore,
         auto_permission=auto_permission,
-        status='ok',
+        status=summary.status,
         actions_taken=summary.actions_taken,
         cleanup_summaries=summary.cleanup_summaries,
         agent_results=summary.agent_results,

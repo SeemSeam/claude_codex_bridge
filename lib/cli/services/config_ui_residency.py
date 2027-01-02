@@ -39,6 +39,7 @@ _PANEL_RESULTS = frozenset({'ok', 'accepted', 'blocked'})
 _AGENT_RESULTS = frozenset({'ok', 'blocked'})
 _AGENT_STATES = frozenset({
     'cold', 'waking', 'resident', 'quiescing', 'hibernated', 'blocked', 'unknown', 'always',
+    'awaiting_user', 'wake_timeout', 'wake_failed', 'wake_blocked',
 })
 _MAX_PANEL_AGENTS = 512
 _SAFE_CODE = re.compile(r'^[a-z][a-z0-9_]{0,63}$')
@@ -425,7 +426,7 @@ def _sanitize_agent_row(row: object) -> dict[str, object] | None:
         return None
     provider = _safe_code(row.get('provider'), _SAFE_PROVIDER) or 'unknown'
     sanitized: dict[str, object] = {'name': name, 'provider': provider, 'mode': mode, 'state': state}
-    if row.get('action') == 'wake' and state in {'blocked', 'hibernated'}:
+    if row.get('action') == 'wake' and state in {'blocked', 'hibernated', 'wake_failed'}:
         sanitized['action'] = 'wake'
     reason = _safe_code(row.get('reason'), _SAFE_CODE)
     if reason is not None:

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-
+from provider_backends.residency import codex_modal
 from provider_backends.residency.local_editor import LocalEditorPane
 from provider_backends.residency.native_pane import NativeConflict, _require
 from provider_execution.draft_observation import inspect_screen
@@ -21,9 +21,27 @@ class FrontendPane(LocalEditorPane):
     def native(self, operation):
         return self._probe(self.terminal_status())
 
-    def _probe(self, terminal):
-        pid = terminal.get('child')
-        _require(type(pid) is int and pid > 0 and isinstance(terminal['generation'], str), 'editor_unavailable')
+    def handoff(self):
+        """Identity of the editor a waking relay owns, read before anything on the screen is.
+
+        Invariant: the child pid, generation, selected session, turn activity and input epoch come
+        from the relay, the editor endpoint and the provider's own history. No menu, cursor,
+        wording, width or highlight is consulted, so an unrecognized layout never keeps the human
+        from the keyboard. Only the gated Codex route has a handoff: the daemon proves it against
+        the wake receipt before asking the relay for admission, and the composer probe decides
+        publication apart from it.
+        """
+        terminal = self.terminal_status()
+        _require(self.wake_barrier, 'editor_unavailable')
+        result, ancestry, active = self._observe(terminal)
+        return {**result, 'active': active,
+                'human_input_supported': terminal.get('human_input_supported') is True,
+                'human_input_admitted': terminal.get('human_input_admitted') is True}, ancestry
+
+    def _observe(self, terminal):
+        """The editor's identity and turn activity, apart from whatever the screen shows."""
+        child = terminal.get('child')
+        _require(type(child) is int and child > 0 and isinstance(terminal['generation'], str), 'editor_unavailable')
         root = self.pane()[0]
         try:
             ancestry = self.frontend_ancestry(terminal, root)
@@ -33,23 +51,34 @@ class FrontendPane(LocalEditorPane):
                 # Startup helpers can briefly exist after the TUI process starts.
                 raise NativeConflict('editor_unavailable') from exc
             raise
-        pid = ancestry[0][0]
-        screen = TmuxBackend(socket_path=self.runtime.tmux_socket_path).capture_composer(self.runtime.pane_id)
+        result = dict(pid=ancestry[0][0], runtime_instance_id=terminal['generation'], **identity,
+                      activity_epoch=epoch, **self._input_state(terminal))
+        return result, ancestry, active
+
+    def _probe(self, terminal):
+        result, ancestry, active = self._observe(terminal)
+        backend = TmuxBackend(socket_path=self.runtime.tmux_socket_path)
+        screen = backend.capture_composer(self.runtime.pane_id)
         if screen['blocked']:
             raise NativeConflict('editor_unavailable')
-        editor = inspect_screen(self.runtime.provider, screen, binding=screen['binding'])
-        if active or editor.reason == 'provider_busy':
-            reason = 'native_busy'
-        elif editor.state == 'nonempty':
-            reason = 'editor_draft'
-        elif editor.state != 'empty':
-            raise NativeConflict('editor_unavailable')
+        if self.wake_barrier and terminal['phase'] == 'waking' and codex_modal.awaiting_user(screen):
+            # Diagnostic evidence of a native question only the human may answer. The keyboard
+            # handoff serves it whatever the screen looks like; this authorizes nothing itself.
+            _require(screen['binding'].endswith(f':{self.runtime.pane_id}:{ancestry[-1][0]}')
+                     and screen == backend.capture_composer(self.runtime.pane_id), 'editor_unavailable')
+            reason = 'native_busy' if active else 'awaiting_user'
         else:
-            reason = ''
-        result = dict(pid=pid, runtime_instance_id=terminal['generation'], **identity,
-                      activity_epoch=epoch, state='blocked' if reason else 'idle',
-                      reason=reason, ingress_ready=not reason)
-        return {**result, **self._input_state(terminal)}, ancestry
+            editor = inspect_screen(self.runtime.provider, screen, binding=screen['binding'])
+            if active or editor.reason == 'provider_busy':
+                reason = 'native_busy'
+            elif editor.state == 'nonempty':
+                reason = 'editor_draft'
+            elif editor.state != 'empty':
+                raise NativeConflict('editor_unavailable')
+            else:
+                reason = ''
+        result.update(state='blocked' if reason else 'idle', reason=reason, ingress_ready=not reason)
+        return result, ancestry
 
     def frontend_ancestry(self, terminal, root):
         return self._ancestry(terminal['child'], root)

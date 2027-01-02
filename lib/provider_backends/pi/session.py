@@ -347,7 +347,9 @@ def prepare_restart_start_cmd(session: PiProjectSession) -> str:
     if not current_cmd or bool(data.get("pi_explicit_session_control")):
         return current_cmd
     command_template = str(data.get("pi_restart_start_cmd_template") or "")
-    fresh_cmd = render_restart_command(command_template, exact_args="") or current_cmd
+    native_residency = bool(data.get("pi_residency_socket"))
+    fresh_cmd = render_restart_command(command_template, exact_args="", native_residency=native_residency)
+    fresh_cmd = _restart_pane_command(data, fresh_cmd) if fresh_cmd else current_cmd
     if data.get("pi_restore_enabled") is False:
         _persist_fresh_restart(session, fresh_cmd, status="fresh_restore_disabled")
         return fresh_cmd
@@ -373,25 +375,48 @@ def prepare_restart_start_cmd(session: PiProjectSession) -> str:
         exact_args=" ".join(
             ("--session", shlex.quote(str(binding.get("pi_resume_session_path") or "")))
         ),
+        native_residency=native_residency,
     )
     if not exact_cmd:
         _persist_fresh_restart(session, fresh_cmd, status="fresh_restart_template_invalid")
         return fresh_cmd
+    exact_cmd = _restart_pane_command(data, exact_cmd)
     data["start_cmd"] = exact_cmd
     data["pi_resume_status"] = "exact_session_selected"
     session._write_back()
     return exact_cmd
 
 
-def render_restart_command(command_template: str, *, exact_args: str) -> str:
+def _restart_pane_command(data: dict[str, object], command: str) -> str:
+    if not data.get("pi_pane_terminal"):
+        return command
+    from ccbd.interactive_hibernation import record_path
+    from provider_backends.residency.pane_terminal import terminal_command
+    from storage.paths import PathLayout
+
+    layout = PathLayout(Path(str(data.get("project_root") or data["start_dir"])))
+    actor = str(data["agent_name"])
+    return terminal_command(
+        command, editor=data["pi_residency_socket"], lease=layout.ccbd_lease_path,
+        record=record_path(layout, actor), actor=actor, project=str(data["ccb_project_id"]),
+        launch=str(data["ccb_session_id"]),
+    )
+
+
+def render_restart_command(command_template: str, *, exact_args: str, native_residency: bool = False) -> str:
     if command_template.count(PI_RESTART_SESSION_MARKER) != 1:
         return ""
     if exact_args:
-        return command_template.replace(PI_RESTART_SESSION_MARKER, exact_args).strip()
-    without_marker = command_template.replace(f"{PI_RESTART_SESSION_MARKER} ", "", 1)
-    if without_marker == command_template:
-        without_marker = command_template.replace(f" {PI_RESTART_SESSION_MARKER}", "", 1)
-    return without_marker.strip()
+        command = command_template.replace(PI_RESTART_SESSION_MARKER, exact_args)
+    else:
+        command = command_template.replace(f"{PI_RESTART_SESSION_MARKER} ", "", 1)
+        if command == command_template:
+            command = command_template.replace(f" {PI_RESTART_SESSION_MARKER}", "", 1)
+    if native_residency:
+        # The native extension must load even when Jiti cannot write to its
+        # shared temporary cache. Apply this to stored launch templates too.
+        return f"export JITI_FS_CACHE=false; {command.strip()}"
+    return command.strip()
 
 
 def _persist_fresh_restart(session: PiProjectSession, start_cmd: str, *, status: str) -> None:

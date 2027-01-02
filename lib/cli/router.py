@@ -67,7 +67,7 @@ def print_start_help(*, file=None) -> None:
               ccb -n               Rebuild runtime state while preserving config and managed agent history.
               ccb clear [agent...]  Send provider-native /clear to managed agent panes.
               ccb compact [agent...] Compact context in managed agent panes using each provider's native command.
-              ccb restart <agent> Restart one idle configured agent pane through ccbd.
+              ccb restart <agent> Restart one idle configured agent pane, or wake its sealed native pane, through ccbd.
               ccb reload            Apply a safe additive config reload, or reject with diagnostics.
               ccb reload --dry-run  Validate and plan config reload without mutation.
               ccb config ui        Open the local project configuration panel.
@@ -415,6 +415,10 @@ _COMMAND_HELP = {
 
         Guarded single-agent runtime restart:
           ccb restart agent1   Restart one configured mounted agent pane through ccbd.
+
+        A pane sealed asleep by native residency is woken in place instead: same pane, same
+        session, nothing recreated. `restart_status: wake_queued` exits 0 and means only that the
+        wake was queued; the output says readiness is not yet confirmed.
 
         Safety:
           - Target authority comes from the current mounted daemon graph.

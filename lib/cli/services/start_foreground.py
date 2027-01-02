@@ -22,6 +22,7 @@ _ATTACH_ESTABLISH_POLL_INTERVAL_S = 0.05
 _ATTACH_TARGET_READY_TIMEOUT_S = FOREGROUND_ATTACH_TARGET_READY_TIMEOUT_S
 _ATTACH_TARGET_READY_POLL_INTERVAL_S = 0.05
 _MIN_ATTACH_RPC_TIMEOUT_S = 0.1
+FOREGROUND_OPEN_RPC_OP = 'project_foreground_open'
 
 
 @dataclass(frozen=True)
@@ -66,21 +67,25 @@ def attach_started_project_namespace(context: CliContext) -> ForegroundAttachSum
         _tmux_cmd(tmux_socket_path, 'attach-session', '-t', tmux_session_name),
         env=env,
     )
-    attached = _wait_for_attach_established(
+    established, confirmed = _wait_for_attach_established(
         attach,
         tmux_socket_path=tmux_socket_path,
         tmux_session_name=tmux_session_name,
         env=env,
     )
-    if attached:
+    if established:
         _best_effort_refresh_attached_client(
             tmux_socket_path,
             tmux_session_name,
             client_pid=attach.pid,
             env=env,
         )
+        if confirmed:
+            # Only a client tmux listed opens the project. An attach still alive at its deadline
+            # proves nothing about a terminal this process owns, and opens nothing.
+            _project_foreground_open(client)
     returncode = attach.wait()
-    if attached:
+    if established:
         return summary
     if returncode != 0 and not _tmux_has_session(tmux_socket_path, tmux_session_name, env=env):
         raise ForegroundAttachError('project namespace session exited before foreground attach completed')
@@ -93,7 +98,14 @@ def _wait_for_attach_established(
     tmux_socket_path: str,
     tmux_session_name: str,
     env: dict[str, str],
-) -> bool:
+) -> tuple[bool, bool]:
+    """``(established, confirmed)``.
+
+    ``confirmed`` once tmux lists this attach's own process as a client of the session.
+    ``established`` is that, or an attach still running when its deadline passed: on a host
+    whose tmux lists no client that is the best evidence there is, and it decides only how an
+    exit afterwards is reported. Nothing of the project is opened on it.
+    """
     deadline = time.monotonic() + _ATTACH_ESTABLISH_TIMEOUT_S
     while True:
         if _tmux_client_pid_attached(
@@ -102,12 +114,26 @@ def _wait_for_attach_established(
             client_pid=attach.pid,
             env=env,
         ):
-            return True
+            return True, True
         if attach.poll() is not None:
-            return False
+            return False, False
         if time.monotonic() >= deadline:
-            return True
+            return True, False
         time.sleep(_ATTACH_ESTABLISH_POLL_INTERVAL_S)
+
+
+def _project_foreground_open(client) -> None:
+    """Ask the daemon for one wake of every Agent the project keeps asleep; the attach never depends on it.
+
+    The daemon decides who is eligible and runs each wake itself, so this is one request with
+    nothing in it, sent once the client is listed. A daemon that refuses, is stopping or cannot
+    be reached changes nothing here: the terminal is attached either way, and the Agents sleep
+    on as they did.
+    """
+    try:
+        client.request(FOREGROUND_OPEN_RPC_OP, {})
+    except Exception:
+        return
 
 
 def _tmux_client_pid_attached(

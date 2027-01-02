@@ -790,20 +790,25 @@ class WorkerSlot:
         current = b.checkpoint(probe)
         require(dict(current, leaf_id=cp['leaf_id']) == cp, 'resume_mismatch')
 
-    def activate(self, obs):
+    def activate(self, obs, *, restore_only=False):
         self.ready = self.sample = None
         try:
-            self._activate(obs)
+            self._activate(obs, restore_only=restore_only)
         except Exception as exc:
             self._phase('wake_blocked', str(exc) if isinstance(exc, Blocked) else type(exc).__name__)
             raise
 
-    def _activate(self, obs=None):
+    def _activate(self, obs=None, *, restore_only=False):
         """Wake the pane for a demand head, or for ``None``: a wake no demand asked for.
 
         Both run the same protected restore. Without a head the gate is fresh and the
         dispatcher and ledgers are rechecked at rest before anything is sent, and the
         pane ends resident with no claim: the next real head claims it.
+
+        ``restore_only`` is the foreground open's: a cold pane may then open only the prior
+        session its launch bound, never a fresh one. A session nothing ever wrote holds no
+        durable history, and an instance that can neither be slept nor stopped is not what
+        an open nobody typed at leaves behind; that pane waits for its first task or a person.
 
         A publish hands the pane its keyboard together with the typeahead the worker held, so
         the instance is read again after one before anything is judged: readiness is never
@@ -857,6 +862,7 @@ class WorkerSlot:
             target = b.cold_launch()
             require(target is not None, 'history_without_checkpoint')
             if status['phase'] == 'cold':
+                require(target or not restore_only, 'never_opened')
                 b.call('wake', checkpoint=None, commit=commit)
             status = self._await_wake(b, fresh=not target)
             verify_cold_wake_target(status, target)

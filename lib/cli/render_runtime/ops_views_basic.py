@@ -7,6 +7,10 @@ from .common import cleanup_csv, render_tmux_cleanup_summaries
 from .ops_views_common import binding_line, herdr_surface_lines
 
 
+# What ``restart_status: wake_queued`` means: the original pane is being woken, not replaced.
+WAKE_QUEUED_NOTE = 'Wake queued for the original session; readiness not yet confirmed.'
+
+
 def render_agent_lifecycle(summary) -> tuple[str, ...]:
     payload = summary if isinstance(summary, Mapping) else {}
     lines = [
@@ -86,13 +90,17 @@ def render_config_validate(summary) -> tuple[str, ...]:
 
 def render_start(summary) -> tuple[str, ...]:
     lines = [
-        'start_status: ok',
+        f'start_status: {str(getattr(summary, "status", None) or "ok")}',
         f'project: {summary.project_root}',
         f'project_id: {summary.project_id}',
         f'ccbd_started: {str(summary.daemon_started).lower()}',
         f'socket_path: {summary.socket_path}',
         f'agents: {", ".join(summary.started)}',
     ]
+    lines.extend(
+        f'blocked_agent: name={agent} reason={reason or "unknown"}'
+        for agent, reason in sorted((getattr(summary, 'blocked_agents', None) or {}).items())
+    )
     startup_run_id = str(getattr(summary, 'startup_run_id', None) or '').strip()
     if startup_run_id:
         lines.append(f'startup_run_id: {startup_run_id}')
@@ -674,6 +682,8 @@ def render_restart(summary) -> tuple[str, ...]:
         f'restart_status: {status}',
         f'agent_name: {payload.get("agent_name", "")}',
     ]
+    if status == 'wake_queued':
+        lines.append(WAKE_QUEUED_NOTE)
     restartable = tuple(str(item) for item in (payload.get('restartable_agents') or ()) if str(item))
     if restartable:
         lines.append(f'restartable_agents: {", ".join(restartable)}')
@@ -702,7 +712,11 @@ def render_restart(summary) -> tuple[str, ...]:
         lines.append(f'new_runtime: {_runtime_evidence_text(new_runtime)}')
     result = payload.get('result')
     if isinstance(result, Mapping):
-        lines.append(f'restart_result: {_flat_mapping_text(result)}')
+        wake = result.get('wake')
+        if isinstance(wake, Mapping):
+            # The coordinator's cached presentation of the wake already under way.
+            lines.append(f'wake: {_flat_mapping_text(wake)}')
+        lines.append(f'restart_result: {_flat_mapping_text({key: value for key, value in result.items() if key != "wake"})}')
     error = str(payload.get('error') or '').strip()
     if error:
         lines.append(f'error: {error}')

@@ -87,6 +87,15 @@ def handle_config_ui(context, command, out, services) -> int:
 
 
 def handle_start(context, command, out, services) -> int:
+    """Bring the project up, then attach to it from a terminal or report it headless.
+
+    A requested agent that stayed blocked, because its own interrupted wake could not be
+    proven, does not fail the start: the daemon, the namespace and every other agent are up.
+    Interactive, the namespace attaches as always and the blocked agents are named on stderr
+    first. Headless, ``start_status`` says ``partial`` and lists each blocked agent with its
+    reason. The exit code is 0 either way: the project is up, and the output says exactly
+    what is not.
+    """
     _ensure_project_commands_approved(context, out, services)
     # When the project config selects the Herdr backend, make sure a usable
     # capability report is injected before backend selection.  The installed
@@ -108,10 +117,20 @@ def handle_start(context, command, out, services) -> int:
     else:
         summary = services.start_agents(context, command)
     if interactive_attach:
+        _warn_blocked_agents(summary)
         attach_started_project_namespace(context)
         return 0
     services.write_lines(out, services.render_start(summary))
     return 0
+
+
+def _warn_blocked_agents(summary) -> None:
+    """Interactive, no start report is shown once the namespace attaches: name what stayed blocked."""
+    blocked = getattr(summary, 'blocked_agents', None) or {}
+    if blocked:
+        print('Warning: ccb start is partial; blocked agents: '
+              + ', '.join(f'{name} ({reason or "unknown"})' for name, reason in sorted(blocked.items())),
+              file=sys.stderr)
 
 
 def _ensure_project_commands_approved(context, out, services) -> None:

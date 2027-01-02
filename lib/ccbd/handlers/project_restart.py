@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 
 from agents.models import normalize_agent_name
@@ -11,12 +12,18 @@ from provider_core.session_binding_evidence_runtime.loading import (
 from rolepacks.runtime_lookup import load_installed_role, tree_digest
 from rolepacks.sources import installed_role_metadata
 
+from ccbd import interactive_hibernation, interactive_hibernation_restart
+from ccbd.services.dispatcher_runtime.residency_runtime.panel import safe_code
+from ccbd.services.dispatcher_runtime.residency_runtime.workers import Blocked, require
 from ccbd.services.start_policy import recovery_start_options
 from ccbd.worker_lifecycle import WORKER_NOT_SETTLED, WorkerBusy, launch_past_worker
+from terminal_runtime.retained_frame import read_record
 
 
 RESTART_PANES_REASON = 'manual_restart_panes'
 RESTART_AGENT_REASON = 'manual_restart_agent'
+WAKE_QUEUED = 'wake_queued'
+WAKE_REASON = 'interactive_hibernated'
 
 
 def build_project_restart_agent_handler(app):
@@ -48,17 +55,14 @@ def build_project_restart_agent_handler(app):
         busy_gate = _restart_busy_gate(app, agent_name=agent_name)
         blockers = tuple(busy_gate.get('blockers') or ())
         if blockers:
-            return {
-                'status': 'blocked',
-                'restart_status': 'blocked',
-                'agent_name': agent_name,
-                'restartable_agents': list(_configured_agent_names(app)),
-                'busy_gate': busy_gate,
-                'blockers': list(blockers),
-                'recreate_reason': RESTART_AGENT_REASON,
-            }
+            return _restart_busy_blocked_payload(app, agent_name=agent_name, busy_gate=busy_gate, blockers=blockers)
 
         old_runtime = _runtime_evidence(app.registry.get(agent_name))
+        # Named request only: a pane sealed asleep by native residency is woken in place,
+        # never recreated. The bulk restart keeps refusing it.
+        wake = _wake_retained_pane(app, agent_name=agent_name, busy_gate=busy_gate, old_runtime=old_runtime)
+        if wake is not None:
+            return wake
         try:
             lock = getattr(app, 'start_maintenance_lock', None)
             if lock is None:
@@ -460,6 +464,109 @@ def _restart_agent_pane(app, *, agent_name: str) -> dict[str, object]:
     }
 
 
+def _restart_busy_blocked_payload(app, *, agent_name: str, busy_gate: dict[str, object], blockers) -> dict[str, object]:
+    return {
+        'status': 'blocked',
+        'restart_status': 'blocked',
+        'agent_name': agent_name,
+        'restartable_agents': list(_configured_agent_names(app)),
+        'busy_gate': busy_gate,
+        'blockers': list(blockers),
+        'recreate_reason': RESTART_AGENT_REASON,
+    }
+
+
+def _wake_retained_pane(app, *, agent_name: str, busy_gate: dict[str, object],
+                        old_runtime: dict[str, object]) -> dict[str, object] | None:
+    """The named restart of a sealed sleeping native pane: one same-session wake, queued, never a recreation.
+
+    ``None`` when the agent has no sleeping native pane, so the ordinary restart keeps its
+    contract; the bulk restart never comes here. The proof is read-only and runs before the
+    locks, so a refusal holds nothing. Under the maintenance lock, which every pane transition
+    takes, and then the chain lock, the slot's gates, the busy gate, the binding and the record
+    are checked again before the coordinator marks the wake for its executor key. Nothing is
+    started here, no pane is replaced, and the answer never says the agent was restarted.
+    """
+    dispatcher = getattr(app, 'dispatcher', None)
+    coordinator = getattr(dispatcher, '_residency', None)
+    if coordinator is None or not interactive_hibernation.retained(getattr(dispatcher, '_layout', None), agent_name):
+        return None
+    worker = coordinator.interactive_worker(agent_name)
+    if worker is None:
+        return None
+
+    def refused(detail: str, wake: dict[str, object] | None = None) -> dict[str, object]:
+        result: dict[str, object] = {'agent': agent_name, 'status': 'blocked', 'reason': WORKER_NOT_SETTLED, 'detail': detail}
+        if wake is not None:
+            result['wake'] = wake
+        return {
+            'status': 'blocked',
+            'restart_status': 'blocked',
+            'agent_name': agent_name,
+            'restartable_agents': list(_configured_agent_names(app)),
+            'reason': WORKER_NOT_SETTLED,
+            'busy_gate': busy_gate,
+            'blockers': [{'reason': WORKER_NOT_SETTLED, 'detail': detail}],
+            'old_runtime': old_runtime,
+            'new_runtime': _runtime_evidence(app.registry.get(agent_name)),
+            'result': result,
+            'recreate_reason': RESTART_AGENT_REASON,
+        }
+
+    try:
+        saved = interactive_hibernation_restart.inspect_hibernated(dispatcher, agent_name)
+    except Exception as exc:
+        return refused(_wake_detail(exc), _wake_row(coordinator, agent_name))
+    path = interactive_hibernation.record_path(dispatcher._layout, agent_name)
+    with (getattr(app, 'start_maintenance_lock', None) or nullcontext(),
+          getattr(dispatcher, '_chain_transition_lock', None) or nullcontext()):
+        try:
+            worker._guard()
+            admission = _restart_busy_gate(app, agent_name=agent_name)
+            blockers = tuple(admission.get('blockers') or ())
+            if blockers:
+                return _restart_busy_blocked_payload(app, agent_name=agent_name, busy_gate=admission, blockers=blockers)
+            binding = interactive_hibernation_restart.mounted_binding(dispatcher, agent_name)
+            require(interactive_hibernation_restart.identity(binding, dispatcher._registry.spec_for(agent_name))
+                    == saved['binding'], 'checkpoint_owner_changed')
+            try:
+                unchanged = read_record(path) == saved
+            except FileNotFoundError:
+                unchanged = False  # a wake published between the proof and the locks
+            require(unchanged, 'generation_changed')
+            refusal = coordinator.queue_retained_wake(agent_name, worker)
+        except Exception as exc:
+            refusal = _wake_detail(exc)
+        if refusal is not None:
+            return refused(refusal, _wake_row(coordinator, agent_name))
+    return {
+        'status': 'accepted',
+        'restart_status': WAKE_QUEUED,
+        'agent_name': agent_name,
+        'restartable_agents': list(_configured_agent_names(app)),
+        'reason': WAKE_REASON,
+        'busy_gate': busy_gate,
+        'old_runtime': old_runtime,
+        'new_runtime': _runtime_evidence(app.registry.get(agent_name)),
+        'result': {'agent': agent_name, 'status': WAKE_QUEUED, 'action': 'wake', 'pane_id': str(saved['binding']['pane'])},
+    }
+
+
+def _wake_detail(exc: Exception) -> str:
+    """One short lowercase code a caller may see: the refusal's own, else the exception's class."""
+    code = str(exc) if isinstance(exc, Blocked) else getattr(exc, 'reason', None)
+    return safe_code(code) or safe_code(type(exc).__name__.lower()) or 'wake_unproven'
+
+
+def _wake_row(coordinator, agent_name: str) -> dict[str, object] | None:
+    """The coordinator's cached presentation of the agent's current wake; the read schedules nothing."""
+    panel = coordinator.panel('status')
+    for row in tuple(panel.get('agents') or ()) if isinstance(panel, dict) else ():
+        if isinstance(row, dict) and normalize_agent_name(str(row.get('name') or '')) == agent_name:
+            return dict(row)
+    return None
+
+
 def _restart_start_options(app) -> tuple[bool, bool]:
     store = getattr(app, 'start_policy_store', None)
     try:
@@ -591,5 +698,6 @@ __all__ = [
     'RESTART_PANES_REASON',
     'build_project_restart_agent_handler',
     'build_project_restart_panes_handler',
+    'WAKE_QUEUED',
     'restart_project_agent_panes_in_place',
 ]

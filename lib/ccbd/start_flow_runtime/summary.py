@@ -17,8 +17,14 @@ class StartFlowSummary:
     agent_results: tuple[CcbdStartupAgentResult, ...] = ()
     timings_ms: dict[str, float] = field(default_factory=dict)
 
+    @property
+    def status(self) -> str:
+        """``partial`` once a requested agent stayed blocked while the others started; ``ok`` otherwise."""
+        return 'partial' if any(item.action == 'blocked' for item in self.agent_results) else 'ok'
+
     def to_record(self) -> dict[str, object]:
         return {
+            'status': self.status,
             'project_root': self.project_root,
             'project_id': self.project_id,
             'started': list(self.started),

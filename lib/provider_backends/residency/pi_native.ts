@@ -51,6 +51,7 @@ import { createServer, Socket, type Server } from "node:net";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { getKeybindings, matchesKey } from "@mariozechner/pi-tui";
+import { persistEmptyJournal } from "./pi_empty_journal.js";
 
 const FD_ENV = "CCB_PI_CONTROL_FD";
 const PANE_SOCKET_ENV = "CCB_PI_RESIDENCY_SOCKET";
@@ -594,6 +595,9 @@ export default function ccbPiNative(pi: Pi): void {
     ctx = context;
     channel.owner = request;
     if (channel.panePath) {
+      if (event.reason === "startup" && process.env.CCB_PI_EMPTY_JOURNAL === "1") {
+        persistEmptyJournal(context.sessionManager, process.env.PI_CODING_AGENT_SESSION_DIR);
+      }
       channel.paneOwner = paneRequest;
       openPaneServer(channel);
     }

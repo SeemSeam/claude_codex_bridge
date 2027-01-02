@@ -89,7 +89,10 @@ class InteractiveOmp(LocalEditorPane):
         raise NativeConflict('pane_process_unknown')
 
     def checkpoint(self, probe):
-        return checkpoint(probe, work_dir=self.cwd, session_dir=self.sessions)
+        try:
+            return checkpoint(probe, work_dir=self.cwd, session_dir=self.sessions)
+        except ValueError as exc:
+            raise NativeConflict(str(exc)) from exc
 
     def _native_command(self, saved):
         command = render_restart_command(self.launch.get('omp_restart_start_cmd_template') or '',

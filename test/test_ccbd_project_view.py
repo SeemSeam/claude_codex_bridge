@@ -5501,16 +5501,16 @@ def test_project_view_omits_residency_state_without_coordinator_or_worker(tmp_pa
     assert all('residency_state' not in agent for agent in response['view']['agents'])
 
 
-def test_project_view_projects_residency_states_and_refused_wake_as_blocked(tmp_path: Path) -> None:
+@pytest.mark.parametrize('wake_state', ['blocked', 'awaiting_user', 'wake_timeout', 'wake_failed', 'wake_blocked'])
+def test_project_view_projects_cached_wake_outcomes(tmp_path: Path, wake_state: str) -> None:
     deps, dispatcher = _residency_view_setup(tmp_path, 'repo-residency-states')
     dispatcher._residency = _CachedResidencyCoordinator(
-        {'agent1': 'wake_blocked', 'agent2': 'quiescing', 'agent3': 'waking'}
+        {'agent1': wake_state, 'agent2': 'quiescing', 'agent3': 'waking'}
     )
 
     response = ProjectViewService(deps).build_response()
     agents = {agent['name']: agent for agent in response['view']['agents']}
-    # A refused wake leaves the worker where it was: callers see blocked (panel rename).
-    assert agents['agent1']['residency_state'] == 'blocked'
+    assert agents['agent1']['residency_state'] == wake_state
     assert agents['agent2']['residency_state'] == 'quiescing'
     assert agents['agent3']['residency_state'] == 'waking'
 

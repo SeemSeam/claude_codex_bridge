@@ -76,6 +76,7 @@ class PiNativeRestart(LegacyRestart):
         assert self.native(n)['session_id'] == session_id
         self.stage('Pi draft stayed unsent and queued asks were delivered once in FIFO order')
         self.assert_single_wake()
+        self.assert_keyboard_wake()
         self.assert_narrow_frame(session_id)
         self.assert_automatic_sleep(session_id)
 
@@ -99,18 +100,19 @@ class PiNativeRestart(LegacyRestart):
             self.assert_frame(saved['frame']['screen'])
 
             slot = self.workers[n]
-            os.write(keyboard, b'Pi draft typed ')
-            self.wait('sleeping Pi terminal held the first part of the draft',
-                      lambda: slot._binding().terminal_status()['pending_input'])
+            from provider_backends.pi.interactive_residency import InteractivePi
+
+            # The forced startup failure is armed before the first keystroke: the
+            # typed draft itself must start the wake whose editor then fails.
+            with patch.object(InteractivePi, '_native_command', return_value='exit 7'):
+                os.write(keyboard, b'Pi draft typed ')
+                failed = self.wait('typed Pi input alone woke into the failing Pi editor',
+                                   lambda: self.blocked_keyboard_wake(n))
+            assert failed['reason'] == 'wake_failed', failed
+            assert slot._binding().terminal_status()['pending_input']
             stop = self.client.request('shutdown')
             assert stop['state'] == 'worker_not_settled', stop
             assert stop['unsettled_workers'] == [{'agent_name': n, 'reason': 'draft_pending'}], stop
-            from provider_backends.pi.interactive_residency import InteractivePi
-
-            with patch.object(InteractivePi, '_native_command', return_value='exit 7'):
-                failed = self.manual('wake', n)
-            assert failed['last_result'] == 'blocked' and failed['reason'] == 'wake_failed', failed
-            assert slot._binding().terminal_status()['pending_input']
             assert self.checkpoint(n)['checkpoint'] == saved['checkpoint']
             self.assert_frame(saved['frame']['screen'])
 
@@ -166,6 +168,39 @@ class PiNativeRestart(LegacyRestart):
             assert [turn.turn.marker for turn in self.loop.history(n, 'task')][-2:] == tokens
             assert all(draft not in turn.primary.shape.raw for turn in turns)
         self.stage('Pi kept the same attached pane and dispatched once in FIFO after its buffered draft cleared')
+
+    def assert_keyboard_wake(self):
+        from provider_backends.residency.native_pane import exited
+
+        n = WORKER
+        with self.attached_terminal() as keyboard:
+            self.wait('ordinary Pi editor settled for the keyboard wake', self.ready_to_sleep)
+            pane = self.panes[n]
+            pane_pid = self.tmux('display-message', '-p', '-t', pane, '#{pane_pid}')
+            self.set_idle(n, 1)
+            try:
+                self.wait('Auto slept Pi for its keyboard wake cycle', lambda: self.state(n) == 'hibernated')
+            finally:
+                self.set_idle(n, self.idle)
+            saved = self.checkpoint(n)
+            assert exited(saved['ancestry'])
+            offset = self.events[n].stat().st_size
+            draft = 'Pi typed wake draft'
+            os.write(keyboard, draft.encode())
+            self.wait('the keyboard wake published the held Pi draft',
+                      lambda: self.native(n).get('draft_sha256') == digest(draft))
+            assert self.state(n) == 'resident'
+            assert self.checkpoint(n) is None
+            probe = self.probe(n)
+            assert probe['session_id'] == saved['checkpoint']['session_id']
+            assert probe['runtime_instance_id'] != saved['runtime_instance_id']
+            assert self.tmux('display-message', '-p', '-t', pane, '#{pane_pid}') == pane_pid
+            woke_instances = {row['runtime_instance_id'] for row in self.events_since(n, offset)
+                              if row['type'] == 'extension_ready'}
+            assert len(woke_instances) == 1
+            self.press(n, 'C-u')
+            self.wait('Pi editor released the typed draft', self.ready_to_sleep)
+            self.stage('Pi first typing alone reopened the same native session and kept the text unsent')
 
     def assert_narrow_frame(self, session_id):
         from omp_interactive_residency_smoke import visible_cells

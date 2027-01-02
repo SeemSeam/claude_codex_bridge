@@ -2663,12 +2663,17 @@
         residencyWhy_restart_required: "restart required",
         residencyWhy_residency_off: "residency control is off",
         residencyWhy_daemon_busy: "daemon busy",
+        residencyWhy_awaiting_user: "wake is waiting for your input in the native pane",
         residencyState_cold: "cold",
         residencyState_waking: "waking",
         residencyState_resident: "resident",
         residencyState_quiescing: "quiescing",
         residencyState_hibernated: "hibernated",
         residencyState_blocked: "blocked",
+        residencyState_awaiting_user: "awaiting user",
+        residencyState_wake_failed: "wake failed",
+        residencyState_wake_timeout: "wake timeout",
+        residencyState_wake_blocked: "wake blocked",
         residencyState_unknown: "unknown",
         residencyState_always: "always resident",
         residencyPanelTitle: "Agent residency (live)",
@@ -3509,12 +3514,17 @@
         residencyWhy_restart_required: "需要重启",
         residencyWhy_residency_off: "常驻控制未启用",
         residencyWhy_daemon_busy: "daemon 忙碌",
+        residencyWhy_awaiting_user: "唤醒正在等待你在原生面板中输入",
         residencyState_cold: "冷（未启动）",
         residencyState_waking: "唤醒中",
         residencyState_resident: "常驻",
         residencyState_quiescing: "静默中",
         residencyState_hibernated: "已休眠",
         residencyState_blocked: "受阻",
+        residencyState_awaiting_user: "等待用户",
+        residencyState_wake_failed: "唤醒失败",
+        residencyState_wake_timeout: "唤醒超时",
+        residencyState_wake_blocked: "唤醒受阻",
         residencyState_unknown: "未知",
         residencyState_always: "始终常驻",
         residencyPanelTitle: "Agent 常驻状态（实时）",
@@ -4533,7 +4543,9 @@
     const RESIDENCY_ENV_NAME = "CCB_RESIDENCY";
     const RESIDENCY_LEGACY_OMP_ENV_NAME = "CCB_OMP_WORKER";
     const RESIDENCY_STATE_BADGE = {
-      resident: "ok", waking: "info", quiescing: "info", hibernated: "", cold: "", blocked: "danger", unknown: "", always: "ok"
+      resident: "ok", waking: "info", quiescing: "info", hibernated: "", cold: "", blocked: "danger", unknown: "", always: "ok",
+      // Interrupted-wake outcomes; wake_blocked stays distinct from blocked.
+      awaiting_user: "warn", wake_failed: "danger", wake_timeout: "danger", wake_blocked: "danger"
     };
 
     function residencyRecord() {

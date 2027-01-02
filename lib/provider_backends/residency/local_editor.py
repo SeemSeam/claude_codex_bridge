@@ -11,9 +11,9 @@ import subprocess
 import tempfile
 from time import monotonic, sleep
 
-from provider_backends.residency import transport
+from provider_backends.residency import recovery_goal, transport, wake_receipt
 from provider_backends.residency.native_pane import NativeConflict, NativePane, _require
-from provider_backends.residency.pane_terminal import terminal_command, terminal_socket
+from provider_backends.residency.pane_terminal import ADMIT, terminal_command, terminal_socket
 from resource_usage.linux import LinuxSource
 
 
@@ -102,10 +102,111 @@ class LocalEditorPane(NativePane):
         native = dict(pid=probe['pid'], **self._editor_identity(probe))
         return self.terminal_call('publish', native=native)['state'] == 'published'
 
-    def wake_terminal(self, saved):
+    def admit_human_input(self, probe) -> bool:
+        """Ask the relay to open the keyboard to the child the daemon probed, before publication.
+
+        Invariant: the relay authenticates the mounted lease, actor and launch and admits only its live
+        child of the probed generation at the probed input epoch, with no input boundary unresolved.
+        ``True`` once admitted or already admitted: from then on only the keys the human presses reach
+        the child and the draft held so far waits for the normal publication. ``False`` when input moved
+        since the probe or the relay refused; the daemon probes again and never publishes instead. A
+        relay without the capability, or of another generation than the probe's, refuses with a reason.
+        """
+        _require(self.uses_pane_terminal, 'human_input_unsupported')
+        pid, epoch, instance = probe['pid'], probe['terminal_input_epoch'], probe['runtime_instance_id']
+        _require(type(pid) is int and pid > 0 and type(epoch) is int, 'editor_unavailable')
+        terminal = self.terminal_status()
+        _require(terminal.get('human_input_supported') is True, 'human_input_unsupported')
+        if self.runtime.provider == 'codex':
+            # The handoff belongs to the actual waking child of a nonempty generation,
+            # the ones the daemon probed, whether or not the relay already admitted.
+            _require(type(terminal.get('child')) is int and terminal['child'] == pid
+                     and isinstance(terminal['generation'], str) and terminal['generation']
+                     and terminal['generation'] == instance, 'generation_changed')
+        else:
+            _require(type(terminal.get('child')) is int and (terminal['generation'] is None
+                     or terminal['generation'] == instance), 'generation_changed')
+        if terminal.get('human_input_admitted') is True:
+            return True
+        if terminal['input_epoch'] != epoch:
+            return False
+        with self._terminal_connection() as conn:
+            self._terminal_send(conn, ADMIT, native=dict(instance=instance, pid=pid), child=terminal['child'],
+                                generation=terminal['generation'], input_epoch=epoch)
+            answer = transport.receive(conn, limit=16384)
+        if 'error' in answer:
+            return False
+        _require(answer.get('admitted') is True and list(answer.get('child') or ())[:1] == [terminal['child']]
+                 and answer.get('generation') == terminal['generation'] and answer.get('input_epoch') == epoch,
+                 'native_unknown')
+        return True
+
+    @property
+    def wake_barrier(self):
+        """Only a terminal-backed Codex without a managed app-server is admitted to
+        the gated wake. Every other route keeps the unrecorded legacy wake and
+        an interrupted one stays fenced."""
+        return (self.runtime.provider == 'codex' and self.uses_pane_terminal
+                and self.launch.get('codex_native_app_server') is not True)
+
+    def wake_terminal(self, saved, *, persist=None):
+        """Wake the parked relay; with ``persist`` the daemon's durable callback owns every record write.
+
+        Invariant: the gated path writes nothing before its versioned intent and
+        the legacy path writes its unversioned ``waking`` record, through
+        ``persist(None)``, before any provider can start. A failed negotiation
+        leaves the record untouched. Only the barrier-capable Codex route may
+        spend the operator's one-shot recovery grant, before anything is
+        persisted, and that wake alone resumes with goals disabled. A wake
+        running inside ``recovery_goal.withheld`` never spends it: a grant
+        addressed to that very wake refuses it, whole, for the wake it names.
+        """
         _require(self.checkpoint(saved) == saved, 'history_changed')
+        command = self._native_command(saved)
+        if persist is not None:
+            if self.terminal_status().get('barrier') == wake_receipt.BARRIER:
+                relay = None
+                if recovery_goal.withheld_here():
+                    _require(not self.wake_barrier or not recovery_goal.pending(self), 'recovery_grant_pending')
+                elif self.wake_barrier and (grant := recovery_goal.claim(self, saved, relay=self.relay_identity)):
+                    relay = [grant['relay_pid'], grant['relay_ticks']]
+                    command = recovery_goal.disable_goals(command, self.launch['codex_native_invocation'],
+                                                          saved['session_id'])
+                self._gated_wake(command, persist, relay=relay)
+                return
+            # A relay without the barrier keeps the legacy wake, which records
+            # no ownership; an interruption of it is never recovered automatically.
+            persist(None)
         self.prepare_respawn()
-        _require(self.terminal_call('wake', command=self._native_command(saved))['phase'] == 'waking', 'wake_failed')
+        _require(self.terminal_call('wake', command=command)['phase'] == 'waking', 'wake_failed')
+
+    def relay_identity(self):
+        """``[pid, start_ticks]`` of the authenticated relay peer behind the terminal socket."""
+        with self._terminal_connection() as conn:
+            return wake_receipt.relay_identity(transport.peer(conn))
+
+    def _gated_wake(self, command, persist, *, relay=None):
+        """Wake through ``prepare_wake`` and ``commit_wake`` on one authenticated connection.
+
+        Invariant: ``persist`` is the daemon's durable callback. The relay holds
+        its child before the provider exec until the second callback, which
+        records that child's identity, has returned. Any failure before the
+        commit closes the connection and the relay aborts the child; nothing
+        here falls back to an unrecorded wake. A wake that spent a recovery
+        grant names the relay that grant pinned: the connection must reach it.
+        """
+        token = wake_receipt.new_token()
+        with self._terminal_connection() as conn:
+            peer = wake_receipt.relay_identity(transport.peer(conn))
+            _require(relay is None or relay == peer, 'generation_changed')
+            receipt = wake_receipt.intent(token, peer, wake_receipt.boot_id())
+            persist(receipt)
+            self.prepare_respawn()
+            self._terminal_send(conn, wake_receipt.PREPARE, token=token, command=command)
+            receipt = wake_receipt.prepared(receipt, self._terminal_receive(conn), relay_pid=receipt['relay'][0])
+            persist(receipt)
+            self._terminal_send(conn, wake_receipt.COMMIT, token=token)
+            _require(self._terminal_receive(conn).get('committed') is True, 'wake_failed')
 
     def restart_command(self, saved):
         command = self._native_command(saved)

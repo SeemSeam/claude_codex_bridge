@@ -1,12 +1,18 @@
-"""``project_residency``: the memory panel of the project this daemon serves.
+"""``project_residency`` and ``project_foreground_open``: the residency ops of the project this daemon serves.
 
 The local control plane authenticates a caller only as whoever may reach the
 project's control plane, the standing every project operator op grants, so the
-op is held to the project's own Agents: a request names no project, path or
-id, and a manual sleep or wake names one configured Agent. A status read is
-from the residency coordinator's cache and touches no worker; a manual sleep
-or wake is queued there and reported as ``pending`` until its run ends. While
-one is pending the Agent takes no other (``busy``).
+ops are held to the project's own Agents: a request names no project, path or
+id. ``project_residency`` is the memory panel: a status read is from the
+residency coordinator's cache and touches no worker; a manual sleep or wake
+names one configured Agent, is queued on the coordinator and reported as
+``pending`` until its run ends, and while one is pending the Agent takes no
+other (``busy``). ``project_foreground_open`` is what ``ccb`` sends once its
+tmux client is listed on the namespace: it carries nothing at all, and the
+coordinator queues the panel's own wake for every Agent an ``auto`` policy
+keeps asleep, each on its own key, so no caller can pick a subset or repeat
+one. Only history a launch already holds is restored: an Agent that never
+held a session is left cold for its first task or a person's wake.
 
 A malformed request is refused here, before the coordinator, and nothing of it
 is echoed back.
@@ -28,6 +34,15 @@ def build_project_residency_handler(dispatcher):
         except ValueError:
             return {'status': 'blocked', 'reason': 'invalid_request', 'agents': []}
         return _bounded(dispatcher._residency.panel(action, agent))
+
+    return handle
+
+
+def build_project_foreground_open_handler(dispatcher):
+    def handle(payload: dict) -> dict:
+        if not isinstance(payload, dict) or payload:
+            return {'status': 'blocked', 'reason': 'invalid_request', 'agents': []}
+        return _bounded(dispatcher._residency.queue_foreground_open())
 
     return handle
 
@@ -61,4 +76,4 @@ def _bounded(answer: dict) -> dict:
     return answer
 
 
-__all__ = ['MAX_PANEL_AGENTS', 'build_project_residency_handler']
+__all__ = ['MAX_PANEL_AGENTS', 'build_project_foreground_open_handler', 'build_project_residency_handler']
